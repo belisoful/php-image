@@ -288,6 +288,14 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   `\InvalidArgumentException` — a different SPL hierarchy, so a caller catching the
   documented type would have missed the throw. It now throws `\UnexpectedValueException`,
   matching every other throw in the file and both public docblocks.
+- Text conversions asked iconv for `//IGNORE`, which musl's iconv does not have, so on Alpine
+  every converted string came back empty. Each is asked for plainly first, and with the suffix
+  only when that fails. `ext-dom`, which is suggested and not required, was used unchecked: a
+  file with XMP ended `getXMP()`, `clearPrivateData()` and `validate()` in an undefined class.
+  Without it a packet now reads as absent, is reported by `getUnreadData()` and removed by a
+  full scrub, and making one throws. And the test suite assumed GD: without it the tests that
+  draw or decode a picture now skip, and a CI job with no graphics library keeps it so.
+  ([php-image#3](https://github.com/belisoful/php-image/issues/3))
 - One IPTC dataset with no definition made the whole block read as absent, and a rewrite of
   the file then dropped it: byline, copyright and all. A dataset in records 1 to 9 that
   `IPTC` does not define is kept as its bytes and written back where it stood.

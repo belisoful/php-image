@@ -1521,7 +1521,14 @@ class EXIFTags
 	 */
 	protected static function convertCharset(string $from, string $to, string $text): false|string
 	{
-		return static::hasIconv() ? @iconv($from, $to, $text) : false;
+		if (!static::hasIconv()) {
+			return false;
+		}
+		// Asked plainly first: the `//IGNORE` suffix, which drops what cannot be converted
+		// instead of failing, is not part of iconv everywhere (musl has none), and there a
+		// conversion asked for with it fails outright, however clean the text.
+		$converted = @iconv($from, $to, $text);
+		return $converted !== false ? $converted : @iconv($from, $to . '//IGNORE', $text);
 	}
 
 	/**
@@ -1545,10 +1552,10 @@ class EXIFTags
 			throw new \RuntimeException(sprintf('Encoding %s text requires the iconv extension.', $charset));
 		}
 		if ($charset === 'UNICODE') {
-			$encoded = static::convertCharset('UTF-8', 'UTF-16BE//IGNORE', $text);
+			$encoded = static::convertCharset('UTF-8', 'UTF-16BE', $text);
 			return "UNICODE\0" . ($encoded === false ? '' : $encoded);
 		}
-		$encoded = static::convertCharset('UTF-8', 'ISO-2022-JP//IGNORE', $text);
+		$encoded = static::convertCharset('UTF-8', 'ISO-2022-JP', $text);
 		return "JIS\0\0\0\0\0" . ($encoded === false ? '' : $encoded);
 	}
 
@@ -1580,11 +1587,11 @@ class EXIFTags
 			}
 			// A payload truncated mid-character cannot be decoded at all: iconv answers
 			// false and the cast leaves nothing, which is the documented behaviour.
-			$decoded = static::convertCharset($charset, 'UTF-8//IGNORE', $text);
+			$decoded = static::convertCharset($charset, 'UTF-8', $text);
 			return trim(rtrim((string) $decoded, "\0"));
 		}
 		if (str_starts_with($signature, 'JIS')) {
-			$decoded = static::convertCharset('ISO-2022-JP', 'UTF-8//IGNORE', $text);
+			$decoded = static::convertCharset('ISO-2022-JP', 'UTF-8', $text);
 			return trim(rtrim($decoded === false ? $text : $decoded, "\0"));
 		}
 		return trim(rtrim($data, "\0"));

@@ -151,6 +151,7 @@ class JFIFJFXXTest extends PHPUnit\Framework\TestCase
 
 	public function testJfxxSizelessThumbnailsHaveNoImage()
 	{
+		TestGraphics::requireLibrary();
 		// A color thumbnail with pixels but no dimensions cannot be laid out.
 		$jfxx = new JFXX();
 		$jfxx->setFormat(JFXX::COLOR_THUMB);
@@ -173,6 +174,7 @@ class JFIFJFXXTest extends PHPUnit\Framework\TestCase
 
 	public function testJfxxUndecodableJpegThumbnailBuildsNoImage()
 	{
+		TestGraphics::requireLibrary();
 		$jfxx = new JFXX();
 		$jfxx->setFormat(JFXX::JPEG_THUMB);
 		$jfxx->setThumbnail('this is not a JPEG');

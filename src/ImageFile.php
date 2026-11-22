@@ -792,7 +792,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 
 		// What the container does not read goes first, while it is still what was found:
 		// once the first of two copies is cleaned away, the second is no longer a second.
-		foreach ($this->findUnreadData() as [$category, , $remove]) {
+		foreach ($this->findUnreadPacket() + $this->findUnreadData() as [$category, , $remove]) {
 			if ($types & $category) {
 				$remove();
 				$removed++;
@@ -851,12 +851,32 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 				}
 			}
 		}
-		foreach ($this->findUnreadData() as $name => [$category, $what]) {
+		foreach ($this->findUnreadPacket() + $this->findUnreadData() as $name => [$category, $what]) {
 			if ($types & $category) {
 				$unread[$name] = $what;
 			}
 		}
 		return $unread;
+	}
+
+	/**
+	 * Finds an XMP packet the file holds that does not read as one: text that is not a
+	 * packet, or any packet at all where ext-dom is not loaded.  A scrub by category has
+	 * nothing to clean, so the packet is an unread carrier like any other.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> The packet, in the form
+	 *   {@see findUnreadData()} gives; empty when there is none or it reads.
+	 */
+	protected function findUnreadPacket(): array
+	{
+		$text = method_exists($this, 'getXmpText') ? call_user_func([$this, 'getXmpText']) : null;
+		if ($text === null || $text === '' || $this->getXMP() !== null) {
+			return [];
+		}
+		return ['XMP packet not read' => [
+			PrivacyCategory::UnreadCarrier,
+			sprintf('%d bytes that do not parse as a packet', strlen($text)),
+			fn () => call_user_func([$this, 'setXmpText'], null),
+		]];
 	}
 
 	/**

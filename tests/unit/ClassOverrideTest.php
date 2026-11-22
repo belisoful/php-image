@@ -336,6 +336,7 @@ class ClassOverrideTest extends PHPUnit\Framework\TestCase
 
 	public function testTheGraphicsFacadeAndItsLibraries()
 	{
+		TestGraphics::requireGd();
 		// A facade names the library created for each mode...
 		self::assertInstanceOf(TOwnGd::class, TOwnGraphics::getLibrary(ImageGraphicsMode::GD));
 		self::assertSame(ImageGraphicsGD::class, ImageGraphics::getLibrary(ImageGraphicsMode::GD)::class);

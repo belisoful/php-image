@@ -702,6 +702,7 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 
 	public function testFrameWithLocalTableRendersAgainstIt()
 	{
+		TestGraphics::requireLibrary();
 		$gif = GIFImage::fromString($this->richGif());
 		self::assertSame(self::LocalTable, $gif->getFramePalette(1));
 		self::assertSame(self::GlobalTable, $gif->getFramePalette(0));
@@ -715,6 +716,7 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 
 	public function testIndexesPastTheEndOfTheTableRenderAsEntryZero()
 	{
+		TestGraphics::requireGd();
 		// A frame may hold indexes its table has no entry for — a code size of two allows
 		// four indexes against a two-color table.  Those pixels take entry zero rather
 		// than reading past the table.
@@ -732,6 +734,7 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 
 	public function testAPaletteTooShortForOneColorRendersFromWhatItHas()
 	{
+		TestGraphics::requireGd();
 		// Less than a whole triplet is not a color table; every index then takes what
 		// stands at the start of it.  GD warns about the bytes the triplet is missing;
 		// the point of the test is that the render is attempted, not abandoned.
@@ -858,6 +861,7 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 
 	public function testAFrameTooLargeForTheLibraryIsRejected()
 	{
+		TestGraphics::requireGd();
 		// The image descriptor's size fields are 16 bits, so a frame may legally declare
 		// 65535x65535 — more than GD will allocate.  The renderer must say so rather than
 		// hand back a broken image.  getPixels() is overridden only to keep the test from

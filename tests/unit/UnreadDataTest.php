@@ -18,6 +18,21 @@ use Belisoful\Image\TIFF\TIFFDataType;
 use Belisoful\Image\TIFFImage;
 use Belisoful\Image\WebPImage;
 
+/** Stands in for an installation without ext-dom, which is suggested and not required. */
+class TNoDomXMP extends XMP
+{
+	protected static function hasDom(): bool
+	{
+		return false;
+	}
+}
+
+/** A JPEG whose packets are read by a class that has no DOM to read them with. */
+class TNoDomJPEG extends JPEGImage
+{
+	public const XmpClass = TNoDomXMP::class;
+}
+
 /**
  * What a file holds that the library does not read.  A scrub by category cleans what is
  * read; the rest it cannot look inside, so it is reported ({@see ImageFile::getUnreadData()})
@@ -57,6 +72,15 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			. "\xFF\xDB" . pack('n', 67) . "\0" . str_repeat("\x01", 64)
 			. "\xFF\xC0" . pack('nCnnC', 11, 8, 1, 1, 1) . "\x01\x11\x00"
 			. "\xFF\xDA" . pack('nC', 8, 1) . "\x01\x00\x00\x3F\x00" . "\x00\xFF\xD9" . $trailing;
+	}
+
+	/**
+	 * Returns an XMP packet that holds nothing: one the library reads.
+	 * @return string The packet text.
+	 */
+	private function packet(): string
+	{
+		return (new XMP())->toPacketText();
 	}
 
 	private function segment(int $marker, string $payload): string
@@ -140,7 +164,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$jpeg = $this->jpeg(
 			$this->segment(0xE1, $this->exif('first', true))
 			. $this->segment(0xE1, $this->exif('SECRET-exif2', true))
-			. $this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . '<x:xmpmeta xmlns:x="adobe:ns:meta/"/>')
+			. $this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . $this->packet())
 			. $this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . '<x:xmpmeta xmlns:x="adobe:ns:meta/">SECRET-xmp2</x:xmpmeta>')
 			. $this->segment(0xE3, EXIF::MetaSignature . 'SECRET-badmeta')
 			. $this->segment(0xE6, "GoPro\0SECRET-vendor")
@@ -189,7 +213,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 
 		// The same fields in a TIFF file are read by the file, and are not reported.
 		$tiff = new TIFFImage();
-		$tiff->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>');
+		$tiff->setXmpText($this->packet());
 		self::assertSame([], TIFFImage::fromString($tiff->toBinary())->getUnreadData());
 		self::assertSame([], $tiff->getEXIF()->getUnreadData());
 		$directory = $tiff->getEXIF();
@@ -239,6 +263,42 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		]);
 	}
 
+	public function testAPacketThatDoesNotParseIsAnUnreadCarrier()
+	{
+		// Text where a packet belongs: nothing in it can be cleaned by category, so it is
+		// reported, and removed whole when asked.  A packet that reads is not reported.
+		$jpeg = $this->jpeg($this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . '<x:xmpmeta>not RDF, SECRET-notxmp</x:xmpmeta>'));
+		self::assertNull(JPEGImage::fromString($jpeg)->getXMP());
+		$this->assertUnread($jpeg, ['XMP packet not read' => PrivacyCategory::UnreadCarrier]);
+		self::assertSame(
+			['XMP packet not read' => '45 bytes that do not parse as a packet'],
+			JPEGImage::fromString($jpeg)->getUnreadData(),
+		);
+		$jpeg = $this->jpeg($this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . $this->packet()));
+		self::assertSame([], JPEGImage::fromString($jpeg)->getUnreadData());
+	}
+
+	public function testWithoutTheDomExtensionAPacketReadsAsAbsentAndIsStillRemoved()
+	{
+		// The extension is suggested: without it a packet cannot be read, which is no
+		// reason for opening the file or scrubbing it to end in an undefined class.
+		self::assertFalse(TNoDomXMP::parse($this->packet()));
+		try {
+			new TNoDomXMP();
+			self::fail('a packet was made without the DOM');
+		} catch (\RuntimeException $e) {
+			self::assertStringContainsString('dom extension', $e->getMessage());
+		}
+		$jpeg = TNoDomJPEG::fromString($this->jpeg($this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . str_replace('<rdf:RDF', '<!-- SECRET-packet --><rdf:RDF', $this->packet()))));
+		self::assertNull($jpeg->getXMP());
+		self::assertSame(['XMP packet not read'], array_keys($jpeg->getUnreadData()));
+		self::assertSame(0, $jpeg->clearPrivateData(PrivacyCategory::Location));
+		self::assertStringContainsString('SECRET-packet', $jpeg->toBinary());
+		self::assertSame(1, $jpeg->clearPrivateData());
+		self::assertStringNotContainsString('SECRET-packet', $jpeg->toBinary());
+		self::assertNull($jpeg->getXmpText());
+	}
+
 	public function testIptcDatasetsWithNoDefinition()
 	{
 		$block = "\x1C\x02\x69\x00\x04kept" . "\x1C\x02\x63\x00\x0ESECRET-dataset";
@@ -260,7 +320,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$packet = static fn (string $xmp): string => "!\xFF\x0BXMP DataXMP" . $xmp . $magic;
 		$gif = 'GIF89a' . pack('vvCCC', 1, 1, 0x80, 0, 0) . "\0\0\0\xFF\xFF\xFF"
 			. $application('NETSCAPE2.0', "\x01\x00\x00")
-			. $packet('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>')
+			. $packet($this->packet())
 			. $packet('<x:xmpmeta xmlns:x="adobe:ns:meta/">SECRET-xmp2</x:xmpmeta>')
 			. $application('MGKIPTC0000', 'SECRET-mgk')
 			. $application('VENDORAPP10', 'SECRET-vendor')
@@ -282,7 +342,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$png = $this->png(
 			$this->pngChunk('eXIf', $this->exif('first'))
 			. $this->pngChunk('eXIf', $this->exif('SECRET-exif2'))
-			. $xmp('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>')
+			. $xmp($this->packet())
 			. $xmp('<x:xmpmeta xmlns:x="adobe:ns:meta/">SECRET-xmp2</x:xmpmeta>')
 			. $text('Raw profile type exif', "\nexif\n      14\n" . bin2hex('SECRET-rawexif') . "\n")
 			. $text('Raw profile type icc', "\nicc\n       8\n" . bin2hex('KEEP-icc') . "\n")
@@ -314,7 +374,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$bytes = $webp($vp8x
 			. $chunk('EXIF', $this->exif('first'))
 			. $chunk('EXIF', $this->exif('SECRET-exif2'))
-			. $chunk('XMP ', '<x:xmpmeta xmlns:x="adobe:ns:meta/"/>')
+			. $chunk('XMP ', $this->packet())
 			. $chunk('XMP ', '<x:xmpmeta xmlns:x="adobe:ns:meta/">SECRET-xmp2</x:xmpmeta>')
 			. $chunk('VNDR', 'SECRET-vendor'));
 		$round = $this->assertUnread($bytes, [
@@ -336,7 +396,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 	{
 		$chunk = [ContainerFixtures::class, 'chunk'];
 		$info = static fn (string $artist): string => $chunk('LIST', 'INFO' . $chunk('IART', $artist . "\0"));
-		$avi = ContainerFixtures::avi($info('first'), $info('SECRET-info2'), $chunk('_PMX', '<x/>'), $chunk('_PMX', '<x>SECRET-xmp2</x>'), $chunk('vndr', 'SECRET-vendor'));
+		$avi = ContainerFixtures::avi($info('first'), $info('SECRET-info2'), $chunk('_PMX', $this->packet()), $chunk('_PMX', '<x>SECRET-xmp2</x>'), $chunk('vndr', 'SECRET-vendor'));
 		$round = $this->assertUnread($avi, [
 			'metadata chunks not read' => PrivacyCategory::UnreadCarrier,
 			'chunks of unknown purpose' => PrivacyCategory::UnknownBlock,
@@ -375,7 +435,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$heif->addItem(BMFFItem::ExifType, pack('N', 0) . $this->exif('SECRET-exif2'));
 		$heif->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/">SECRET-xmpitem</x:xmpmeta>');
 		$bytes = $heif->toBinary()
-			. ContainerFixtures::box('uuid', BMFFFile::XmpUuid . '<x:xmpmeta xmlns:x="adobe:ns:meta/"/>')
+			. ContainerFixtures::box('uuid', BMFFFile::XmpUuid . $this->packet())
 			. ContainerFixtures::box('uuid', str_repeat("\xAB", 16) . 'SECRET-uuid');
 		$round = $this->assertUnread($bytes, [
 			'metadata items not read' => PrivacyCategory::UnreadCarrier,

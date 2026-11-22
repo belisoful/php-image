@@ -75,6 +75,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testModeDetection()
 	{
+		TestGraphics::requireGd();
 		self::assertSame(extension_loaded('gd'), ImageGraphics::hasGd());
 		self::assertSame(extension_loaded('imagick'), ImageGraphics::hasImagick());
 		self::assertSame(ImageGraphics::hasGd(), ImageGraphics::hasMode(ImageGraphicsMode::GD));
@@ -85,6 +86,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testDefaultMode()
 	{
+		TestGraphics::requireGd();
 		self::assertSame(ImageGraphicsMode::GD, ImageGraphics::getDefaultMode());
 
 		ImageGraphics::setDefaultMode(ImageGraphicsMode::GD);
@@ -118,6 +120,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testRgbRoundTripGd()
 	{
+		TestGraphics::requireGd();
 		$rgb = "\xFF\x00\x00" . "\x00\xFF\x00" . "\x00\x00\xFF" . "\x10\x20\x30";
 		$image = ImageGraphics::fromRgbPixels($rgb, 2, 2, ImageGraphicsMode::GD);
 		self::assertInstanceOf(\GdImage::class, $image);
@@ -187,6 +190,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testLibraryResolution()
 	{
+		TestGraphics::requireGd();
 		$gd = ImageGraphics::getLibrary(ImageGraphicsMode::GD);
 		self::assertInstanceOf(ImageGraphicsGD::class, $gd);
 		self::assertInstanceOf(ImageGraphicsLibraryInterface::class, $gd);
@@ -211,6 +215,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testCapabilities()
 	{
+		TestGraphics::requireGd();
 		// GD's format support follows how the extension was built.
 		self::assertSame(function_exists('imagejpeg'), ImageGraphics::supports(ImageGraphicsLibraryInterface::CapabilityJpeg, ImageGraphicsMode::GD));
 		self::assertSame(function_exists('imagewebp'), ImageGraphics::supports(ImageGraphicsLibraryInterface::CapabilityWebP, ImageGraphicsMode::GD));
@@ -429,6 +434,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testCmykPixelsRoundTrip()
 	{
+		TestGraphics::requireGd();
 		foreach ([ImageGraphicsMode::GD, ImageGraphicsMode::Imagick] as $mode) {
 			if (!ImageGraphics::hasMode($mode)) {
 				continue;
@@ -456,6 +462,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testCmykSeparationOfKnownColors()
 	{
+		TestGraphics::requireGd();
 		// The straightforward separation GD performs: no ink for white, black only for
 		// black, and one full primary ink for each secondary.
 		$image = ImageGraphics::fromRgbPixels("\xFF\xFF\xFF" . "\x00\x00\x00" . "\x00\xFF\xFF" . "\xFF\x00\xFF", 4, 1, ImageGraphicsMode::GD);
@@ -467,6 +474,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testGetCapableLibrary()
 	{
+		TestGraphics::requireGd();
 		// The default library answers when it can do the job.
 		self::assertSame(
 			ImageGraphics::getLibrary(ImageGraphicsMode::GD),
@@ -537,6 +545,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testDefaultModeFollowsTheAvailableLibraries()
 	{
+		TestGraphics::requireGd();
 		// The extension detection is the seam every resolution routes through, so a
 		// subclass reporting a library missing stands in for an installation without it.
 		if (ImageGraphics::hasImagick()) {
@@ -578,6 +587,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 
 	public function testGdReportsAnImpossibleAllocationAsFailure()
 	{
+		TestGraphics::requireGd();
 		// GD refuses an allocation whose size overflows; both entry points answer false
 		// rather than handing back a broken image.
 		$huge = 200000000;
