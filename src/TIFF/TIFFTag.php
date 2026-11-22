@@ -48,7 +48,7 @@ class TIFFTag
 	/** @var bool Whether the writer must keep the value at its original offset. */
 	private bool $_preserveOffset = false;
 
-	/** @var ?string[] The captured data blocks of an offsets tag (strips/tiles), or null. */
+	/** @var null|array<int, \Belisoful\Image\Stream\SourceRange|string> The captured data blocks of an offsets tag (strips/tiles), or null. */
 	private ?array $_externalData = null;
 
 	/**
@@ -237,8 +237,9 @@ class TIFFTag
 	/**
 	 * Returns the captured external data blocks of an offsets tag: the strip or tile
 	 * bytes each value element points at.  The writer re-emits the blocks and rewrites
-	 * the offsets (and the paired byte-counts tag) accordingly.
-	 * @return ?string[] The data blocks, or null when the tag carries none.
+	 * the offsets (and the paired byte-counts tag) accordingly.  A document that was scanned
+	 * with its strips deferred holds each as a window into the source instead of as bytes.
+	 * @return null|array<int, \Belisoful\Image\Stream\SourceRange|string> The data blocks, or null when the tag carries none.
 	 */
 	public function getExternalData(): ?array
 	{
@@ -247,7 +248,7 @@ class TIFFTag
 
 	/**
 	 * Sets (or clears, when null) the external data blocks of an offsets tag.
-	 * @param ?string[] $blocks The data blocks, one per value element, or null.
+	 * @param null|array<int, \Belisoful\Image\Stream\SourceRange|string> $blocks The data blocks, one per value element, or null.
 	 */
 	public function setExternalData(?array $blocks): void
 	{

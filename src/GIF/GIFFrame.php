@@ -377,7 +377,7 @@ class GIFFrame
 	public function setDataSubBlocks(array $value): void
 	{
 		// A sub-block of no bytes is the terminator, so it is never one of the data's.
-		$this->_dataSubBlocks = array_values(array_filter($value, 'strlen'));
+		$this->_dataSubBlocks = array_values(array_filter($value, static fn (string $block): bool => $block !== ''));
 		$this->_dataRange = null;
 	}
 

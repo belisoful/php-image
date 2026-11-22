@@ -405,10 +405,11 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	}
 
 	/**
-	 * Creates a reader from a raw byte string.
+	 * Creates a reader from a raw byte string.  Called on this class, the format is told
+	 * from the bytes and the container that reads it is returned.
 	 * @param string $bytes The image bytes.
 	 * @throws \UnexpectedValueException When the bytes are longer than the
-	 *   {@see getMaxFileSize() file ceiling}.
+	 *   {@see getMaxFileSize() file ceiling}, or are in no format this library reads.
 	 * @return static The parsed image reader.
 	 */
 	public static function fromString(string $bytes): self
@@ -444,7 +445,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 			static::JxlClass::isJXL($bytes) => static::JxlClass,
 			static::BmffClass::isBMFF($bytes) => static::BmffClass,
 			static::TiffClass::isTIFF($bytes) => static::TiffClass,
-			default => throw new \UnexpectedValueException('The bytes are not a recognized image format (JPEG, PNG, GIF, WebP, or TIFF).'),
+			default => throw new \UnexpectedValueException('The bytes are not a recognized image format (JPEG, PNG, GIF, WebP, TIFF, AVI, ISO BMFF or JPEG XL).'),
 		};
 	}
 
@@ -453,7 +454,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 * (a seekable stream is rewound first).
 	 * @param mixed $stream The image {@see StreamInterface} or PHP stream resource.
 	 * @throws \UnexpectedValueException When the stream is longer than the
-	 *   {@see getMaxFileSize() file ceiling}.
+	 *   {@see getMaxFileSize() file ceiling}, or is in no format this library reads.
 	 * @return static The parsed image reader.
 	 */
 	public static function fromStream(mixed $stream): self
@@ -467,7 +468,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 * @param string $path The file path.
 	 * @throws \RuntimeException When the file cannot be read.
 	 * @throws \UnexpectedValueException When the file is longer than the
-	 *   {@see getMaxFileSize() file ceiling}.
+	 *   {@see getMaxFileSize() file ceiling}, or is in no format this library reads.
 	 * @return static The parsed image reader.
 	 */
 	public static function fromFile(string $path): self

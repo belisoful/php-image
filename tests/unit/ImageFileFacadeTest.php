@@ -76,6 +76,7 @@ class ImageFileFacadeTest extends PHPUnit\Framework\TestCase
 				self::fail('An unrecognized byte string should be rejected.');
 			} catch (\UnexpectedValueException $e) {
 				self::assertStringContainsString('not a recognized image format', $e->getMessage());
+				self::assertStringContainsString('AVI, ISO BMFF or JPEG XL', $e->getMessage(), 'every format that is read is named');
 			}
 		}
 	}
