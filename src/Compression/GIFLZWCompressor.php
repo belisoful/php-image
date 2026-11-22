@@ -118,12 +118,16 @@ class GIFLZWCompressor implements CompressorInterface
 	 * encoders rely on the block framing alone.
 	 * @param string $data The LZW-encoded bytes.
 	 * @param int $minCodeSize The GIF minimum code size (2..8). Default 8.
+	 * @param ?int $maxLength The most bytes to decode — a frame's width times its height —
+	 *   so data that would decode to more is cut off there instead of held.  Null for no
+	 *   limit. Default null.
 	 * @throws \UnexpectedValueException When the minimum code size is out of range or the data contains a
 	 *   code beyond the dictionary (corrupt input).
 	 * @return string The decoded pixel-index bytes.
 	 */
-	public static function decompress(string $data, int $minCodeSize = self::MaxMinCodeSize): string
+	public static function decompress(string $data, int $minCodeSize = self::MaxMinCodeSize, ?int $maxLength = null): string
 	{
+		$limit = $maxLength ?? PHP_INT_MAX;
 		self::assertMinCodeSize($minCodeSize);
 		$clear = 1 << $minCodeSize;
 		$eoi = $clear + 1;
@@ -140,6 +144,9 @@ class GIFLZWCompressor implements CompressorInterface
 			$buf |= ord($data[$i]) << $cnt;   // least-significant-bit first
 			$cnt += 8;
 			while ($cnt >= $width) {
+				if (strlen($out) >= $limit) {
+					return substr($out, 0, $limit);
+				}
 				$code = $buf & ((1 << $width) - 1);
 				$buf >>= $width;
 				$cnt -= $width;
@@ -181,7 +188,7 @@ class GIFLZWCompressor implements CompressorInterface
 				$prev = $code;
 			}
 		}
-		return $out;
+		return substr($out, 0, $limit);
 	}
 
 	/**

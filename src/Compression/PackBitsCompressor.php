@@ -45,11 +45,12 @@ class PackBitsCompressor implements CompressorInterface
 
 	/**
 	 * Returns a fresh incremental decoder context (like {@see inflate_init()}).
+	 * @param ?int $maxLength The most bytes to decode; null for no limit. Default null.
 	 * @return PackBitsDecoder The decoder engine.
 	 */
-	public static function decoder(): PackBitsDecoder
+	public static function decoder(?int $maxLength = null): PackBitsDecoder
 	{
-		return new PackBitsDecoder();
+		return new PackBitsDecoder($maxLength);
 	}
 
 	/**
@@ -68,11 +69,14 @@ class PackBitsCompressor implements CompressorInterface
 	 * the literal bytes it carries; a truncated repeat packet (no run byte) yields nothing.
 	 * RLE carries no end marker, so this tolerance matches the format.
 	 * @param string $data The PackBits-encoded bytes.
+	 * @param ?int $maxLength The most bytes to decode, for a caller whose format states how
+	 *   long the data is: decoding stops there, so data that would decode to more is cut
+	 *   off instead of held.  Null for no limit. Default null.
 	 * @return string The decoded bytes.
 	 */
-	public static function decompress(string $data): string
+	public static function decompress(string $data, ?int $maxLength = null): string
 	{
-		$decoder = new PackBitsDecoder();
+		$decoder = new PackBitsDecoder($maxLength);
 		return $decoder->add($data) . $decoder->finish();
 	}
 }

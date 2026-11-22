@@ -147,6 +147,7 @@ class TIFFImage extends ImageFile
 	 */
 	public function getEXIF(): ?EXIF
 	{
+		$this->_exif?->setIsTiffFile(true);   // its first directory is the file's, strips in it or not
 		return $this->_exif;
 	}
 
@@ -264,9 +265,8 @@ class TIFFImage extends ImageFile
 		$this->setIptcDirect($this->_exif->getIPTC() ?? $this->_exif->getIRB()?->getIPTC());
 		$this->_iptcBytes = $this->getIptcDirect()?->toBinary(null, false);
 		$icc = $ifd0->getTag(self::ICCTag);
-		if ($icc !== null) {
-			$data = $icc->getValues();
-			$this->setICCProfileDirect(is_array($data) ? implode('', array_map('chr', $data)) : (string) $data);
+		if ($icc !== null && ($bytes = $icc->getBytes()) !== '') {
+			$this->setICCProfileDirect($bytes);   // a tag stored as rationals or floats holds no profile
 		}
 	}
 
@@ -426,11 +426,6 @@ class TIFFImage extends ImageFile
 	}
 
 	/**
-	 * Recomposes the TIFF: the live IPTC and ICC profile are synced into their tags,
-	 * every offset is recomputed, and the captured strip/tile data is re-emitted.
-	 * @return string The composed TIFF bytes.
-	 */
-	/**
 	 * Returns the XMP packet text of IFD0's tag 700.
 	 * @return ?string The packet text, or null when absent.
 	 */
@@ -546,6 +541,11 @@ class TIFFImage extends ImageFile
 		}
 	}
 
+	/**
+	 * Recomposes the TIFF: the live IPTC and ICC profile are synced into their tags,
+	 * every offset is recomputed, and the captured strip/tile data is re-emitted.
+	 * @return string The composed TIFF bytes.
+	 */
 	protected function compose(): string
 	{
 		if ($this->_exif === null) {

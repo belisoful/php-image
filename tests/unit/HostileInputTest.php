@@ -1,0 +1,836 @@
+<?php
+
+use Belisoful\Image\BMFF\BMFFBox;
+use Belisoful\Image\BMFFFile;
+use Belisoful\Image\Compression\GIFLZWCompressor;
+use Belisoful\Image\Compression\LZWCompressor;
+use Belisoful\Image\Compression\PackBitsCompressor;
+use Belisoful\Image\GIFImage;
+use Belisoful\Image\ICC\ICCProfile;
+use Belisoful\Image\ImageFile;
+use Belisoful\Image\ImageGraphics;
+use Belisoful\Image\JPEGImage;
+use Belisoful\Image\Meta\EXIF;
+use Belisoful\Image\Meta\IPTC;
+use Belisoful\Image\Meta\Makernote\CanonMakernote;
+use Belisoful\Image\Meta\Makernote\KonicaMinoltaMakernote;
+use Belisoful\Image\Meta\Makernote\Makernote;
+use Belisoful\Image\PNGImage;
+use Belisoful\Image\Stream\BinaryReader;
+use Belisoful\Image\Stream\StreamIO;
+use Belisoful\Image\TIFF\TIFFDataType;
+use Belisoful\Image\TIFF\TIFFDocument;
+use Belisoful\Image\TIFF\TIFFIfd;
+use Belisoful\Image\TIFF\TIFFRaster;
+use Belisoful\Image\TIFF\TIFFTag;
+use Belisoful\Image\TIFFImage;
+use Belisoful\Image\WebPImage;
+
+/**
+ * Files made to cost far more than their size, and files that state one thing and hold
+ * another.  Each is built here the way an attacker would build it — a few hundred bytes
+ * that claim gigabytes, a thousand pointers at one value, a field stored in a type its tag
+ * does not take — and must be read, refused or decoded for what it actually holds: with an
+ * exception a caller can catch, in time and memory that follow the bytes of the file and
+ * not what the file says about itself.
+ *
+ * The sizes are chosen so that the work a file used to cause would take minutes or exhaust
+ * the memory limit, while the work it may cause takes no time to speak of; nothing here
+ * measures a clock.
+ */
+class HostileInputTest extends PHPUnit\Framework\TestCase
+{
+	/** @var string The memory limit the suite runs under, which the tests here move. */
+	private string $_memoryLimit;
+
+	protected function setUp(): void
+	{
+		// The ceilings follow the memory limit, so each test starts from none.
+		$this->_memoryLimit = (string) ini_set('memory_limit', '-1');
+	}
+
+	protected function tearDown(): void
+	{
+		ImageFile::setMemoryBudget(null);
+		ImageFile::setMaxParts(null);
+		ImageGraphics::setMaxPixels(null);
+		ini_set('memory_limit', $this->_memoryLimit);
+		restore_error_handler();
+		TestIOHelper::removeTempFiles();
+	}
+
+	/**
+	 * Turns every warning, notice and deprecation into an exception for the rest of the
+	 * test, the way an application that runs PHP strictly does.
+	 */
+	private function failOnAnyWarning(): void
+	{
+		set_error_handler(static function (int $level, string $message): bool {
+			throw new \ErrorException($message, 0, $level);
+		});
+	}
+
+	/**
+	 * Builds a little-endian TIFF from fields given as [id, type, count, value], where the
+	 * value is the four bytes of the entry or, for a string longer than four, bytes placed
+	 * after the directory and pointed at.  An integer value is an offset used as given.
+	 * @param array $fields The fields.
+	 * @param string $tail Bytes appended after the values.
+	 * @return string The TIFF bytes.
+	 */
+	private function tiff(array $fields, string $tail = ''): string
+	{
+		$at = 8 + 2 + 12 * count($fields) + 4;
+		$entries = '';
+		$values = '';
+		foreach ($fields as [$id, $type, $count, $value]) {
+			if (is_int($value)) {
+				$field = pack('V', $value);
+			} elseif (strlen($value) > 4) {
+				$field = pack('V', $at + strlen($values));
+				$values .= $value . (strlen($value) & 1 ? "\0" : '');
+			} else {
+				$field = str_pad($value, 4, "\0");
+			}
+			$entries .= pack('vvV', $id, $type, $count) . $field;
+		}
+		return "II*\0" . pack('V', 8) . pack('v', count($fields)) . $entries . pack('V', 0) . $values . $tail;
+	}
+
+	/**
+	 * Builds a TIFF raster whose blocks follow the directory.
+	 * @param array $fields The fields other than the block offsets and byte counts, as id => value.
+	 * @param string[] $blocks The strips or tiles.
+	 * @param int $offsetsTag The offsets tag: 273 for strips, 324 for tiles.
+	 * @return TIFFIfd The parsed image directory.
+	 */
+	private function raster(array $fields, array $blocks, int $offsetsTag = 273): TIFFIfd
+	{
+		$list = [];
+		foreach ($fields as $id => $value) {
+			$list[] = is_array($value)
+				? [$id, TIFFDataType::UShort, count($value), pack('v*', ...$value)]
+				: [$id, TIFFDataType::ULong, 1, pack('V', $value)];
+		}
+		$count = count($blocks);
+		$at = 8 + 2 + 12 * (count($list) + 2) + 4;
+		foreach ($list as [, , , $value]) {
+			$at += strlen($value) > 4 ? strlen($value) + (strlen($value) & 1) : 0;
+		}
+		$at += $count > 1 ? 8 * $count : 0;
+		$offsets = '';
+		$lengths = '';
+		foreach ($blocks as $block) {
+			$offsets .= pack('V', $at);
+			$lengths .= pack('V', strlen($block));
+			$at += strlen($block);
+		}
+		$list[] = [$offsetsTag, TIFFDataType::ULong, $count, $offsets];
+		$list[] = [$offsetsTag === 273 ? 279 : 325, TIFFDataType::ULong, $count, $lengths];
+		return TIFFDocument::fromString($this->tiff($list, implode('', $blocks)))->getIfd(0);
+	}
+
+	/**
+	 * Wraps an Exif block in the smallest JPEG that holds one.
+	 * @param string $segments The segments to place after the start of image.
+	 * @return string The JPEG bytes.
+	 */
+	private function jpeg(string $segments): string
+	{
+		return "\xFF\xD8" . $segments
+			. "\xFF\xDB" . pack('n', 67) . "\0" . str_repeat("\x01", 64)
+			. "\xFF\xC0" . pack('nCnnC', 11, 8, 1, 1, 1) . "\x01\x11\x00"
+			. "\xFF\xDA" . pack('nC', 8, 1) . "\x01\x00\x00\x3F\x00" . "\x00\xFF\xD9";
+	}
+
+	/**
+	 * Packs LZW codes the way a TIFF stores them: most significant bit first, the width
+	 * growing a code early.  Every code after the first names the entry the decoder is
+	 * about to add, so each decodes to a string one byte longer than the last.
+	 * @param int $extra The codes to add once the dictionary is full, each naming its last entry.
+	 * @return string The LZW bytes: a megabyte or so of output from a few kilobytes.
+	 */
+	private function tiffLzwBomb(int $extra = 0): string
+	{
+		$out = '';
+		$buffer = 0;
+		$bits = 0;
+		$emit = static function (int $code, int $width) use (&$out, &$buffer, &$bits): void {
+			$buffer = ($buffer << $width) | $code;
+			$bits += $width;
+			while ($bits >= 8) {
+				$bits -= 8;
+				$out .= chr(($buffer >> $bits) & 0xFF);
+			}
+			$buffer &= (1 << $bits) - 1;
+		};
+		$width = 9;
+		$emit(256, $width);
+		$emit(0, $width);
+		for ($next = 258; $next < 4096;) {
+			$emit($next, $width);
+			$next++;
+			if ($next + 1 === (1 << $width) && $width < 12) {
+				$width++;
+			}
+		}
+		for ($i = 0; $i < $extra; $i++) {
+			$emit(4095, 12);
+		}
+		$emit(257, 12);
+		return $out . chr(($buffer << (8 - $bits)) & 0xFF);
+	}
+
+	// ---- decoders stop at the length their caller's format states --------------------
+
+	public function testLzwDecodingStopsAtTheLengthAskedFor()
+	{
+		$data = LZWCompressor::compress(str_repeat("\x80", 20000));
+		self::assertLessThan(1000, strlen($data));
+		self::assertSame(str_repeat("\x80", 20000), LZWCompressor::decompress($data));
+		self::assertSame(str_repeat("\x80", 1000), LZWCompressor::decompress($data, 1000));
+		self::assertSame("\x80", LZWCompressor::decompress($data, 1));   // the very first code is enough
+		self::assertSame('', LZWCompressor::decompress($data, 0));
+
+		// The limit holds across the pieces a stream arrives in, and nothing follows it.
+		$decoder = LZWCompressor::decoder(1500);
+		$out = $decoder->add(substr($data, 0, 20));
+		$out .= $decoder->add(substr($data, 20));
+		self::assertSame(str_repeat("\x80", 1500), $out);
+		self::assertSame('', $decoder->add($data));
+	}
+
+	public function testAFullLzwDictionaryTakesNoMoreEntries()
+	{
+		// 3838 codes fill the dictionary; the hundred after them name its last entry, which
+		// is 3839 bytes long.  A decoder that went on adding entries would hold a longer
+		// string for each of them: the output is the same, and only the memory differs.
+		$data = $this->tiffLzwBomb(100);
+		$filled = 1 + (3839 * 3840 / 2 - 1);
+		self::assertSame($filled + 100 * 3839, strlen(LZWCompressor::decompress($data)));
+		self::assertSame(4096, strlen(LZWCompressor::decompress($data, 4096)));
+	}
+
+	public function testPackBitsDecodingStopsAtTheLengthAskedFor()
+	{
+		$data = str_repeat("\x81\x41", 500);   // each two bytes are a run of 128
+		self::assertSame(64000, strlen(PackBitsCompressor::decompress($data)));
+		self::assertSame(str_repeat('A', 300), PackBitsCompressor::decompress($data, 300));
+		self::assertSame('', PackBitsCompressor::decompress($data, 0));
+
+		$decoder = PackBitsCompressor::decoder(200);
+		self::assertSame(str_repeat('A', 200), $decoder->add($data));
+		self::assertSame('', $decoder->add($data));   // nothing more is looked at
+		self::assertSame('', $decoder->finish());
+
+		// A literal packet cut short gives the bytes it has, and no more of them than were asked for.
+		$decoder = PackBitsCompressor::decoder(2);
+		self::assertSame('', $decoder->add("\x05abc"));
+		self::assertSame('ab', $decoder->finish());
+	}
+
+	public function testGifLzwDecodingStopsAtTheLengthAskedFor()
+	{
+		$data = GIFLZWCompressor::compress(str_repeat("\x01", 8000), 2);
+		self::assertSame(8000, strlen(GIFLZWCompressor::decompress($data, 2)));
+		self::assertSame(str_repeat("\x01", 100), GIFLZWCompressor::decompress($data, 2, 100));
+		// Data that ends with no end code is cut at the limit all the same.
+		self::assertSame(str_repeat("\x01", 100), GIFLZWCompressor::decompress(substr($data, 0, 12), 2, 100));
+		self::assertSame('', GIFLZWCompressor::decompress($data, 2, 0));
+	}
+
+	public function testAOnePixelGifFrameDecodesOnePixel()
+	{
+		$lzw = GIFLZWCompressor::compress(str_repeat("\x01", 20000), 2);
+		$blocks = implode('', array_map(static fn (string $b): string => chr(strlen($b)) . $b, str_split($lzw, 255))) . "\0";
+		$gif = 'GIF89a' . pack('vvCCC', 1, 1, 0x80, 0, 0) . "\0\0\0\xFF\xFF\xFF"
+			. ',' . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02" . $blocks . ';';
+		self::assertSame("\x01", GIFImage::fromString($gif)->getFrame(0)->getPixels());
+	}
+
+	// ---- a raster is sized by its samples and tiles, not its pixels alone -------------
+
+	public function testARasterOfManySamplesAPixelIsRefused()
+	{
+		ImageGraphics::setMaxPixels(1 << 22);
+		$chunky = $this->raster([256 => 2048, 257 => 2048, 258 => array_fill(0, 40, 8), 262 => 1, 277 => 40, 278 => 2048], ['x']);
+		try {
+			TIFFRaster::toRgb($chunky, 2048, 2048, false);
+			self::fail('forty samples a pixel were decoded');
+		} catch (\UnexpectedValueException $e) {
+			self::assertStringContainsString('40 bytes a pixel', $e->getMessage());
+		}
+		$planar = $this->raster([256 => 2048, 257 => 2048, 258 => [8, 8], 262 => 1, 277 => 60000, 278 => 2048, 284 => 2], ['x']);
+		$this->expectException(\UnexpectedValueException::class);
+		TIFFRaster::toRgb($planar, 2048, 2048, false);
+	}
+
+	public function testSixteenBitSamplesCountDouble()
+	{
+		// Eight megapixels of sixteen-bit RGB are forty-eight megabytes of samples: half
+		// again what a ceiling of eight megapixels allows.
+		ImageGraphics::setMaxPixels(1 << 23);
+		$ifd = $this->raster([256 => 4096, 257 => 2048, 258 => [16, 16, 16], 262 => 2, 277 => 3, 278 => 2048], ['x']);
+		$this->expectException(\UnexpectedValueException::class);
+		TIFFRaster::toRgb($ifd, 4096, 2048, false);
+	}
+
+	public function testATileFarLargerThanThePictureIsRefused()
+	{
+		ImageGraphics::setMaxPixels(1 << 22);
+		$ifd = $this->raster([256 => 1, 257 => 1, 258 => [8], 262 => 1, 277 => 1, 322 => 0x7FFFFFFF, 323 => 1], ['x'], 324);
+		$this->expectException(\UnexpectedValueException::class);
+		TIFFRaster::toRgb($ifd, 1, 1, false);
+	}
+
+	public function testATileOfManySamplesIsRefusedEvenInASmallPicture()
+	{
+		ImageGraphics::setMaxPixels(1 << 16);
+		$ifd = $this->raster([256 => 16, 257 => 16, 258 => [8, 8, 8, 8, 8, 8, 8, 8], 262 => 1, 277 => 8, 322 => 256, 323 => 256], ['x'], 324);
+		try {
+			TIFFRaster::toRgb($ifd, 16, 16, false);
+			self::fail('a tile of half a megabyte was decoded under a ceiling of a quarter');
+		} catch (\UnexpectedValueException $e) {
+			self::assertStringContainsString('256x256', $e->getMessage());
+		}
+	}
+
+	public function testAStripDecodesNoFurtherThanItsRows()
+	{
+		$bomb = $this->tiffLzwBomb();
+		$ifd = $this->raster([256 => 1, 257 => 1, 258 => [8], 259 => 5, 262 => 1, 277 => 1, 278 => 1], [$bomb]);
+		self::assertSame("\0\0\0", TIFFRaster::toRgb($ifd, 1, 1, false));
+
+		$ifd = $this->raster([256 => 2, 257 => 1, 258 => [8], 259 => 32773, 262 => 1, 277 => 1, 278 => 1], [str_repeat("\x81\x41", 2000)]);
+		self::assertSame('AAAAAA', TIFFRaster::toRgb($ifd, 2, 1, false));
+	}
+
+	public function testAStripOfOneByteCostsOneRow()
+	{
+		// A picture of four million bilevel pixels whose only strip is one byte: the rows
+		// the strip does not reach are filled, not walked.
+		$ifd = $this->raster([256 => 2048, 257 => 2048, 258 => [1], 262 => 1, 277 => 1, 278 => 2048], ["\xFF"]);
+		$rgb = TIFFRaster::toRgb($ifd, 2048, 2048, false);
+		self::assertSame(2048 * 2048 * 3, strlen($rgb));
+		self::assertSame(str_repeat("\xFF", 24), substr($rgb, 0, 24));
+		self::assertSame("\0\0\0", substr($rgb, 24, 3));
+	}
+
+	public function testStripsOfOneRowAreLaidDownInOrder()
+	{
+		// A strip to a row: placing each by rewriting the whole raster is the square of the rows.
+		$rows = [];
+		for ($y = 0; $y < 300; $y++) {
+			$rows[] = chr($y & 0xFF) . chr(($y >> 8) & 0xFF) . "\x07\x09";
+		}
+		$ifd = $this->raster([256 => 4, 257 => 300, 258 => [8], 262 => 1, 277 => 1, 278 => 1], $rows);
+		$rgb = TIFFRaster::toRgb($ifd, 4, 300, false);
+		self::assertSame(4 * 300 * 3, strlen($rgb));
+		self::assertSame("\x2B\x2B\x2B\x01\x01\x01\x07\x07\x07\x09\x09\x09", substr($rgb, 299 * 12, 12));
+
+		// More strips than the picture has rows for are not decoded, and a strip left out is black.
+		$ifd = $this->raster([256 => 2, 257 => 2, 258 => [8], 262 => 1, 277 => 1, 278 => 1], ['ab', 'cd', 'ef', 'gh']);
+		self::assertSame('aaabbbcccddd', TIFFRaster::toRgb($ifd, 2, 2, false));
+		$ifd = $this->raster([256 => 2, 257 => 3, 258 => [8], 262 => 1, 277 => 1, 278 => 1], ['ab', '', 'ef']);
+		self::assertSame("aaabbb\0\0\0\0\0\0eeefff", TIFFRaster::toRgb($ifd, 2, 3, false));
+		$ifd = $this->raster([256 => 2, 257 => 3, 258 => [8], 262 => 1, 277 => 1, 278 => 1], ['ab']);
+		self::assertSame("aaabbb" . str_repeat("\0", 12), TIFFRaster::toRgb($ifd, 2, 3, false));
+	}
+
+	public function testTilesAreWrittenIntoPlace()
+	{
+		// Two tiles across and two down, each 2 by 2, over a 3 by 3 picture: the right and
+		// lower tiles hang over the edge.
+		$tiles = ['abcd', 'efgh', 'ijkl', 'mnop'];
+		$ifd = $this->raster([256 => 3, 257 => 3, 258 => [8], 262 => 1, 277 => 1, 322 => 2, 323 => 2], $tiles, 324);
+		$gray = static fn (string $s): string => implode('', array_map(static fn (string $c): string => $c . $c . $c, str_split($s)));
+		self::assertSame($gray('abe' . 'cdg' . 'ijm'), TIFFRaster::toRgb($ifd, 3, 3, false));
+
+		// One tile across, wider than the picture, is cut to it a row at a time; a tile
+		// past the last the picture has room for is not decoded.
+		$ifd = $this->raster([256 => 3, 257 => 2, 258 => [8], 262 => 1, 277 => 1, 322 => 4, 323 => 1], ['abcd', 'efgh', 'ijkl'], 324);
+		self::assertSame($gray('abc' . 'efg'), TIFFRaster::toRgb($ifd, 3, 2, false));
+
+		// A tile that holds fewer rows than it states supplies the rows it holds.
+		$ifd = $this->raster([256 => 4, 257 => 2, 258 => [8], 262 => 1, 277 => 1, 322 => 2, 323 => 2], ['ab', 'cdef'], 324);
+		self::assertSame($gray("abcd\0\0ef"), TIFFRaster::toRgb($ifd, 4, 2, false));
+	}
+
+	public function testPlanesAreBuiltApartAndInterleaved()
+	{
+		$ifd = $this->raster([256 => 2, 257 => 2, 258 => [8, 8, 8], 262 => 2, 277 => 3, 278 => 1, 284 => 2], ['rR', 'sS', 'gG', 'hH', 'bB', 'cC', 'zz']);
+		self::assertSame('rgbRGBshcSHC', TIFFRaster::toRgb($ifd, 2, 2, false));
+	}
+
+	public function testSamplesNarrowerThanAByteAreExpandedARowAtATime()
+	{
+		// Three bilevel pixels a row: the five bits left in each byte belong to no pixel.
+		$ifd = $this->raster([256 => 3, 257 => 2, 258 => [1], 262 => 1, 277 => 1, 278 => 2], ["\xBF\x5F"]);
+		self::assertSame("\xFF\xFF\xFF\0\0\0\xFF\xFF\xFF" . "\0\0\0\xFF\xFF\xFF\0\0\0", TIFFRaster::toRgb($ifd, 3, 2, false));
+
+		// Eight to the byte with nothing left over is expanded in one pass; white is zero here.
+		$ifd = $this->raster([256 => 8, 257 => 1, 258 => [1], 262 => 0, 277 => 1, 278 => 1], ["\xF0"]);
+		self::assertSame(str_repeat("\0", 12) . str_repeat("\xFF", 12), TIFFRaster::toRgb($ifd, 8, 1, false));
+
+		// Four-bit gray, three to a row.
+		$ifd = $this->raster([256 => 3, 257 => 1, 258 => [4], 262 => 1, 277 => 1, 278 => 1], ["\x0F\x50"]);
+		self::assertSame("\0\0\0\xFF\xFF\xFF\x55\x55\x55", TIFFRaster::toRgb($ifd, 3, 1, false));
+	}
+
+	public function testAGrayPixelWithAnExtraSampleIsLookedUpByItsFirst()
+	{
+		$ifd = $this->raster([256 => 2, 257 => 1, 258 => [8, 8], 262 => 1, 277 => 2, 278 => 1], ["\x10\xFF\x20\xFF"]);
+		self::assertSame("\x10\x10\x10\x20\x20\x20", TIFFRaster::toRgb($ifd, 2, 1, false));
+
+		// A color pixel with one is three samples of the four; with none it is the bytes as they are.
+		$ifd = $this->raster([256 => 2, 257 => 1, 258 => [8, 8, 8, 8], 262 => 2, 277 => 4, 278 => 1], ['rgbAstuA']);
+		self::assertSame('rgbstu', TIFFRaster::toRgb($ifd, 2, 1, false));
+		$ifd = $this->raster([256 => 2, 257 => 1, 258 => [8, 8, 8], 262 => 2, 277 => 3, 278 => 1], ['rgbstu']);
+		self::assertSame('rgbstu', TIFFRaster::toRgb($ifd, 2, 1, false));
+	}
+
+	public function testAPaletteIsReadOnlyFromAColorMapOfShorts()
+	{
+		$map = array_merge(array_fill(0, 256, 0x1100), array_fill(0, 256, 0x2200), array_fill(0, 256, 0x3300));
+		$fields = [256 => 2, 257 => 1, 258 => [8], 262 => 3, 277 => 1, 278 => 1];
+		$ifd = $this->raster($fields + [320 => $map], ["\x00\x05"]);
+		self::assertSame("\x11\x22\x33\x11\x22\x33", TIFFRaster::toRgb($ifd, 2, 1, false));
+
+		// A color map stored as rationals is no color map: the picture has no colors to
+		// give, and says so without an error from arithmetic on a pair.
+		$this->failOnAnyWarning();
+		$ifd = $this->raster($fields, ["\x00\x05"]);
+		$ifd->setTagValues(320, TIFFDataType::URational, [[1, 2], [3, 4], [5, 6]]);
+		self::assertNull(TIFFRaster::toRgb($ifd, 2, 1, false));
+		$ifd->removeTag(320);
+		self::assertNull(TIFFRaster::toRgb($ifd, 2, 1, false));
+	}
+
+	public function testSubsampledChromaIsWrittenIntoPlace()
+	{
+		// One 2 by 2 unit: four lumas, then the blue and red differences, both neutral.
+		$fields = [256 => 2, 257 => 2, 258 => [8, 8, 8], 262 => 6, 277 => 3, 278 => 2, 530 => [2, 2]];
+		$ifd = $this->raster($fields, ["\x10\x20\x30\x40\x80\x80"]);
+		self::assertSame("\x10\x10\x10\x20\x20\x20\x30\x30\x30\x40\x40\x40", TIFFRaster::toRgb($ifd, 2, 2, false));
+
+		// Compressed, the strips are decoded no further than the units the picture has
+		// room for, and a strip after that is not decoded at all.
+		$unit = "\x10\x20\x30\x40\x80\x80";
+		$ifd = $this->raster($fields + [259 => 32773], [str_repeat("\x81\x80", 2000), "\x81\x41"]);
+		self::assertSame(str_repeat("\x80", 12), TIFFRaster::toRgb($ifd, 2, 2, false));
+		$ifd = $this->raster($fields + [259 => 5], [LZWCompressor::compress($unit . str_repeat('x', 1000))]);
+		self::assertSame("\x10\x10\x10\x20\x20\x20\x30\x30\x30\x40\x40\x40", TIFFRaster::toRgb($ifd, 2, 2, false));
+	}
+
+	public function testALargeSubsampledRasterIsNotCopiedForEachPixel()
+	{
+		// Sixteen thousand pixels are enough to tell: copying the raster to set each one is
+		// already eight hundred megabytes moved, and it grows with the square of the pixels.
+		$units = str_repeat("\x40\x40\x80\x80", 64 * 128);
+		$ifd = $this->raster([256 => 128, 257 => 128, 258 => [8, 8, 8], 262 => 6, 277 => 3, 278 => 128, 530 => [2, 1]], [$units]);
+		self::assertSame(str_repeat("\x40", 128 * 128 * 3), TIFFRaster::toRgb($ifd, 128, 128, false));
+	}
+
+	// ---- many pointers at the same bytes ----------------------------------------------
+
+	public function testFieldsThatShareOneValueAreNotEachGivenACopy()
+	{
+		// Three hundred fields, each a value of sixty kilobytes at the same place: eighteen
+		// megabytes of values from a file of sixty-four kilobytes.
+		$fields = [];
+		for ($i = 0; $i < 300; $i++) {
+			$fields[] = [0x1000 + $i, TIFFDataType::UByte, 60000, 8 + 2 + 12 * 300 + 4];
+		}
+		$tiff = $this->tiff($fields, str_repeat('A', 60000));
+		try {
+			TIFFDocument::fromString($tiff);
+			self::fail('every field was given the value');
+		} catch (\UnexpectedValueException $e) {
+			self::assertStringContainsString('claim more bytes', $e->getMessage());
+		}
+
+		// In a JPEG such an Exif block reads as absent, and the file is still written back whole.
+		$jpeg = $this->jpeg("\xFF\xE1" . pack('n', strlen($tiff) + 8) . "Exif\0\0" . $tiff);
+		$image = JPEGImage::fromString($jpeg);
+		self::assertNull($image->getEXIF());
+		self::assertSame($jpeg, $image->toBinary());
+	}
+
+	public function testTwoFieldsMayShareAValue()
+	{
+		// What real writers do: both resolutions at the one rational.
+		$at = 8 + 2 + 12 * 2 + 4;
+		$tiff = $this->tiff([[282, TIFFDataType::URational, 1, $at], [283, TIFFDataType::URational, 1, $at]], pack('VV', 300, 1));
+		$ifd = TIFFDocument::fromString($tiff)->getIfd(0);
+		self::assertSame([[300, 1]], $ifd->getTag(282)->getValues());
+		self::assertSame([[300, 1]], $ifd->getTag(283)->getValues());
+	}
+
+	public function testStripsThatShareOneRangeAreNotEachGivenACopy()
+	{
+		$count = 400;
+		$at = 8 + 2 + 12 * 2 + 4;
+		$length = $at + 8 * $count + 20000;
+		$tiff = "II*\0" . pack('V', 8) . pack('v', 2)
+			. pack('vvVV', 273, TIFFDataType::ULong, $count, $at)
+			. pack('vvVV', 279, TIFFDataType::ULong, $count, $at + 4 * $count)
+			. pack('V', 0)
+			. str_repeat(pack('V', 0), $count) . str_repeat(pack('V', $length - 1), $count)
+			. str_repeat("\0", 20000);
+		self::assertSame($length, strlen($tiff));
+		try {
+			TIFFDocument::fromString($tiff);
+			self::fail('every strip was given the file');
+		} catch (\UnexpectedValueException $e) {
+			self::assertStringContainsString('claim more bytes', $e->getMessage());
+		}
+
+		// Read lazily the strips are not held, but written out each would be the file again.
+		$stream = TestIOHelper::dataResource($tiff);
+		try {
+			TIFFDocument::scanStream($stream, null, 16777216, true);
+			self::fail('every strip was deferred');
+		} catch (\UnexpectedValueException $e) {
+			self::assertStringContainsString('claim more bytes', $e->getMessage());
+		}
+	}
+
+	public function testAScanCountsTheValuesItReads()
+	{
+		$fields = [];
+		for ($i = 0; $i < 50; $i++) {
+			$fields[] = [0x1000 + $i, TIFFDataType::Undefined, 5000, 8 + 2 + 12 * 50 + 4];
+		}
+		$stream = TestIOHelper::dataResource($this->tiff($fields, str_repeat('A', 5000)));
+		$this->expectException(\UnexpectedValueException::class);
+		$this->expectExceptionMessage('claim more bytes');
+		TIFFDocument::scanStream($stream);
+	}
+
+	public function testUnpackedNumbersCountAgainstThePartCeiling()
+	{
+		// Five thousand shorts are ten kilobytes in the file and a hundred and sixty as an
+		// array: seventy-eight parts' worth.
+		$tiff = $this->tiff([[0x1000, TIFFDataType::UShort, 5000, str_repeat("\x01\x00", 5000)]]);
+		self::assertCount(5000, TIFFDocument::fromString($tiff)->getIfd(0)->getTag(0x1000)->getValues());
+		self::assertCount(5000, TIFFDocument::scanStream(TestIOHelper::dataResource($tiff))->getIfd(0)->getTag(0x1000)->getValues());
+
+		self::assertSame(0, TIFFDataType::getUnpackedSize(TIFFDataType::Undefined));
+		self::assertSame(TIFFDataType::UnpackedValueSize, TIFFDataType::getUnpackedSize(TIFFDataType::UShort));
+		self::assertSame(TIFFDataType::UnpackedRationalSize, TIFFDataType::getUnpackedSize(TIFFDataType::SRational));
+
+		ImageFile::setMaxParts(30);
+		try {
+			TIFFDocument::scanStream(TestIOHelper::dataResource($tiff));
+			self::fail('the scan unpacked the values');
+		} catch (\UnexpectedValueException $e) {
+			self::assertStringContainsString('parts', $e->getMessage());
+		}
+		$this->expectException(\UnexpectedValueException::class);
+		TIFFDocument::fromString($tiff);
+	}
+
+	public function testADirectoryIsSortedOnceHoweverItsFieldsArrive()
+	{
+		$ifd = new TIFFIfd();
+		foreach ([5, 3, 9, 3, 1, 12] as $id) {
+			$ifd->setTagValues($id, TIFFDataType::UShort, [$id]);
+		}
+		self::assertSame([1, 3, 5, 9, 12], array_keys($ifd->getTags()));
+		$ifd->setTagValues(20, TIFFDataType::UShort, [20]);   // above every other: still in order
+		$ifd->setTagValues(9, TIFFDataType::UShort, [90]);    // replacing one: still in order
+		self::assertSame([1, 3, 5, 9, 12, 20], array_keys(iterator_to_array($ifd)));
+		self::assertSame(90, $ifd->getTagValue(9));
+		$ifd->setTagValues(2, TIFFDataType::UShort, [2]);
+		self::assertSame([1, 2, 3, 5, 9, 12, 20], array_keys(iterator_to_array($ifd)));
+
+		// Four thousand fields in falling order, each of which used to sort all before it.
+		$fields = '';
+		for ($id = 4000; $id > 0; $id--) {
+			$fields .= pack('vvVV', $id, TIFFDataType::UShort, 1, 0);
+		}
+		$document = TIFFDocument::fromString("II*\0" . pack('V', 8) . pack('v', 4000) . $fields . pack('V', 0));
+		self::assertSame(range(1, 4000), array_keys($document->getIfd(0)->getTags()));
+	}
+
+	public function testProfileTagsThatShareBytesShareOneCopy()
+	{
+		// A profile's three tone curves at one element, as profiles are written.
+		$curve = ICCProfileBuilder::curvGamma(2.2);
+		$profile = ICCProfile::parse(ICCProfileBuilder::build(['rTRC' => $curve, 'gTRC' => $curve, 'bTRC' => $curve]));
+		self::assertNotNull($profile);
+		self::assertTrue($profile->sharesData('rTRC', 'bTRC'));
+
+		// A thousand entries, each naming all of the profile but for a byte more or less.
+		$count = 1000;
+		$length = 128 + 4 + 12 * $count + 16000;
+		$table = '';
+		for ($i = 0; $i < $count; $i++) {
+			$table .= pack('NNN', 0x41000000 + $i, 1, $length - 2 - $i);
+		}
+		$bytes = pack('N', $length) . str_repeat("\0", 32) . 'acsp' . str_repeat("\0", 88) . pack('N', $count) . $table . str_repeat("\0", 16000);
+		self::assertNull(ICCProfile::parse($bytes));
+
+		// The same thousand at exactly the same bytes are one copy, and a profile.
+		$table = '';
+		for ($i = 0; $i < $count; $i++) {
+			$table .= pack('NNN', 0x41000000 + $i, 1, $length - 1);
+		}
+		$bytes = pack('N', $length) . str_repeat("\0", 32) . 'acsp' . str_repeat("\0", 88) . pack('N', $count) . $table . str_repeat("\0", 16000);
+		self::assertCount($count, ICCProfile::parse($bytes)->getTagSignatures());
+	}
+
+	// ---- JPEG segments ----------------------------------------------------------------
+
+	public function testASegmentShorterThanItsOwnLengthFieldIsRefused()
+	{
+		// Each such marker used to be given the rest of the file as its payload.
+		foreach ([0, 1] as $length) {
+			$jpeg = $this->jpeg(str_repeat("\xFF\xE1" . pack('n', $length), 2000));
+			try {
+				JPEGImage::fromString($jpeg);
+				self::fail("a segment of length $length was read");
+			} catch (\UnexpectedValueException $e) {
+				self::assertStringContainsString('shorter than the length field', $e->getMessage());
+			}
+			try {
+				JPEGImage::fromStreamLazy(TestIOHelper::dataResource($jpeg));
+				self::fail("a segment of length $length was read lazily");
+			} catch (\UnexpectedValueException $e) {
+				self::assertStringContainsString('shorter than the length field', $e->getMessage());
+			}
+		}
+	}
+
+	public function testThousandsOfSegmentsAreReadOnce()
+	{
+		// Asking, for every segment, whether one of its kind was seen by looking through
+		// all of them is the square of their number.
+		$segment = "\xFF\xED" . pack('n', 4) . 'ab';
+		$jpeg = $this->jpeg(str_repeat($segment, 4000));
+		$image = JPEGImage::fromString($jpeg);
+		self::assertSame($jpeg, $image->toBinary());
+	}
+
+	public function testASegmentTooLongForItsLengthIsNotWritten()
+	{
+		// Written anyway, the sixteen-bit length wraps and the rest of the file is read as
+		// something else: no picture is left.
+		$image = JPEGImage::fromString($this->jpeg(''));
+		$exif = new EXIF();
+		$exif->getExifIfd(true)->setTagValues(0x927C, TIFFDataType::Undefined, str_repeat('m', 70000));
+		$image->setEXIF($exif);
+		$this->expectException(\RuntimeException::class);
+		$this->expectExceptionMessage('at most 65533 bytes');
+		$image->toBinary();
+	}
+
+	// ---- reads are bounded by what the stream holds -----------------------------------
+
+	public function testALengthFarPastTheStreamIsNotAllocated()
+	{
+		foreach ([TestIOHelper::dataResource(str_repeat('x', 64)), new TestPsr7Stream(str_repeat('x', 64))] as $source) {
+			$reader = new BinaryReader($source);
+			try {
+				$reader->readBytes(0x7FFFFFF0);
+				self::fail('two gigabytes were read from sixty-four bytes');
+			} catch (\RuntimeException $e) {
+				self::assertStringContainsString('only 64 were read', $e->getMessage());
+			}
+		}
+		// A read longer than one piece is still made whole.
+		$long = str_repeat('0123456789abcdef', intdiv(StreamIO::ReadSize, 16) + 10);
+		self::assertSame($long, (new BinaryReader(TestIOHelper::dataResource($long)))->readBytes(strlen($long)));
+	}
+
+	public function testALazyReadOfAChunkThatClaimsTwoGigabytesFails()
+	{
+		$png = "\x89PNG\r\n\x1A\n" . pack('N', 13) . 'IHDR' . pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0) . pack('N', 0)
+			. pack('N', 0x7FFFFFF0) . 'tEXt' . str_repeat('x', 40);
+		try {
+			PNGImage::fromStreamLazy(TestIOHelper::dataResource($png));
+			self::fail('the chunk was read');
+		} catch (\RuntimeException $e) {
+			self::assertStringContainsString('Unexpected end of stream', $e->getMessage());
+		}
+		$webp = 'RIFF' . pack('V', 60) . 'WEBP' . 'EXIF' . pack('V', 0x7FFFFFF0) . str_repeat('x', 40);
+		$this->expectException(\RuntimeException::class);
+		WebPImage::fromStreamLazy(TestIOHelper::dataResource($webp));
+	}
+
+	// ---- nesting, searching and tables ------------------------------------------------
+
+	public function testBoxesNestedSixteenDeepAreWalkedWhereTheyLie()
+	{
+		// Walked on a copy of each payload, sixteen levels hold the file thirty-two times.
+		$inner = ContainerFixtures::box('free', str_repeat("\0", 1 << 20));
+		for ($i = 0; $i < 17; $i++) {
+			$inner = ContainerFixtures::box('moov', $inner);
+		}
+		$bytes = ContainerFixtures::box('ftyp', 'isom' . pack('N', 0) . 'isom') . $inner;
+		$file = BMFFFile::fromString($bytes);
+		self::assertSame($bytes, $file->toBinary());
+
+		// A FullBox too short for its own header holds no children, and is written with the header whole.
+		$ftyp = ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1');
+		$short = BMFFFile::fromString($ftyp . ContainerFixtures::box('meta', "\0\0") . ContainerFixtures::box('free', 'x'));
+		self::assertSame($ftyp . ContainerFixtures::fullBox('meta', '') . ContainerFixtures::box('free', 'x'), $short->toBinary());
+
+		// A sixty-four-bit length and a box that runs to the end, nested, written back as found.
+		$large = pack('N', 1) . 'moov' . pack('NN', 0, 16 + 12) . ContainerFixtures::box('free', 'abcd');
+		$toEnd = pack('N', 0) . 'moov' . ContainerFixtures::box('free', 'tail') . 'xyz';
+		[$boxes, $rest] = BMFFBox::parseSequence($large . 'r');
+		self::assertSame('r', $rest);
+		self::assertSame($large, $boxes[0]->toBinary());
+		[$boxes] = BMFFFile::BoxClass::parseSequence($large . $toEnd);
+		self::assertSame($large . $toEnd, implode('', array_map(static fn (BMFFBox $box): string => $box->toBinary(), $boxes)));
+	}
+
+	public function testAPacketWithNoTrailerIsLookedForOnce()
+	{
+		// Four thousand XMP extensions and no trailer anywhere in a megabyte: looked for from
+		// each of them, that is the file read four thousand times.
+		$extension = "!\xFF\x0BXMP DataXMP\0";
+		$gif = 'GIF89a' . pack('vvCCC', 1, 1, 0, 0, 0) . str_repeat($extension, 4000) . ';' . str_repeat("\x01\xFF", 500000);
+		$image = GIFImage::fromString($gif);
+		self::assertNull($image->getXmpText());
+		self::assertCount(4000, $image->getBlocks());
+
+		// Two packets, each with its trailer: the second is found past the first.
+		$magic = "\x01" . implode('', array_map('chr', range(255, 0))) . "\0";
+		$packet = static fn (string $xmp): string => "!\xFF\x0BXMP DataXMP" . $xmp . $magic;
+		$gif = 'GIF89a' . pack('vvCCC', 1, 1, 0, 0, 0) . $packet('<x:one/>') . $packet('<x:two/>') . ';';
+		$image = GIFImage::fromString($gif);
+		self::assertSame($gif, $image->toBinary());
+		self::assertSame('<x:one/>', $image->getXmpText());
+	}
+
+	public function testASizeTableIsGoneThroughOnceForAWrite()
+	{
+		// Ten thousand entries: splicing each size in copies the table every time.
+		$count = 10000;
+		$table = pack('PPPV', 0, 0, 0, $count) . str_repeat('JUNK' . pack('P', 5), $count - 1) . 'XMP ' . pack('P', 5);
+		$body = 'WEBP' . ContainerFixtures::chunk('ds64', $table)
+			. ContainerFixtures::chunk('VP8X', "\x04\0\0\0" . str_repeat("\0", 6))
+			. ContainerFixtures::chunk('XMP ', '<x/>x');
+		$image = WebPImage::fromString('RF64' . pack('V', 0xFFFFFFFF) . $body);
+		$image->setXmpText('<x:xmpmeta/>');
+		$out = $image->toBinary();
+		$ds64 = substr($out, 20, strlen($table));
+		self::assertSame('XMP ' . pack('P', 12), substr($ds64, -12));
+		self::assertSame('JUNK' . pack('P', 5), substr($ds64, 28, 12));   // a chunk the file does not hold keeps its size
+		self::assertSame(strlen($out) - 8, unpack('P', $ds64)[1]);
+		self::assertSame('XMP ' . pack('V', 0xFFFFFFFF) . '<x:xmpmeta/>', substr($out, -20));
+
+		// A table that states more entries than it holds is read for the ones it holds.
+		$table = pack('PPPV', 0, 0, 0, 1000) . 'XMP ' . pack('P', 5);
+		$image = WebPImage::fromString('RF64' . pack('V', 0xFFFFFFFF) . 'WEBP' . ContainerFixtures::chunk('ds64', $table) . ContainerFixtures::chunk('XMP ', '<x/>x'));
+		$out = $image->toBinary();
+		self::assertSame('XMP ' . pack('P', 5), substr($out, 20 + 28, 12));
+	}
+
+	// ---- a field stored in a type its tag does not take --------------------------------
+
+	public function testAFieldIsReadAsWholeNumbersOrBytesWhateverItsType()
+	{
+		$this->failOnAnyWarning();
+		self::assertSame([1, 2, 255], (new TIFFTag(1, TIFFDataType::UByte, [1, 2, 255]))->getIntegers());
+		self::assertSame([-1, 70000], (new TIFFTag(1, TIFFDataType::SLong, [3 => -1, 7 => 70000]))->getIntegers());
+		self::assertSame([65, 0], (new TIFFTag(1, TIFFDataType::Undefined, "A\0"))->getIntegers());
+		self::assertSame([], (new TIFFTag(1, TIFFDataType::Ascii, ''))->getIntegers());
+		self::assertSame([], (new TIFFTag(1, TIFFDataType::URational, [[1, 2]]))->getIntegers());
+		self::assertSame([], (new TIFFTag(1, TIFFDataType::Double, [1.5]))->getIntegers());
+
+		self::assertSame("A\0", (new TIFFTag(1, TIFFDataType::Undefined, "A\0"))->getBytes());
+		self::assertSame("\x01\xFF\x34", (new TIFFTag(1, TIFFDataType::SShort, [1, -1, 0x1234]))->getBytes());
+		self::assertSame('', (new TIFFTag(1, TIFFDataType::SRational, [[1, 2]]))->getBytes());
+
+		self::assertTrue(TIFFDataType::isInteger(TIFFDataType::SByte));
+		self::assertFalse(TIFFDataType::isInteger(TIFFDataType::Float));
+		self::assertFalse(TIFFDataType::isInteger(TIFFDataType::Ascii));
+	}
+
+	public function testAProfileTagStoredAsRationalsIsNoProfile()
+	{
+		$this->failOnAnyWarning();
+		$tiff = $this->tiff([
+			[256, TIFFDataType::UShort, 1, pack('v', 1)],
+			[257, TIFFDataType::UShort, 1, pack('v', 1)],
+			[34675, TIFFDataType::URational, 1, pack('VV', 1, 2)],
+		]);
+		$image = TIFFImage::fromString($tiff);
+		self::assertNull($image->getICCProfile());
+		self::assertFalse($image->hasICCProfile());
+
+		$tiff = $this->tiff([[34675, TIFFDataType::UByte, 6, 'abcdef']]);
+		self::assertSame('abcdef', TIFFImage::fromString($tiff)->getICCProfile());
+	}
+
+	public function testTextOfAFieldStoredAsRationalsIsNotAnError()
+	{
+		$this->failOnAnyWarning();
+		$exif = new EXIF();
+		$exif->getExifIfd(true)->setTagValues(0x9101, TIFFDataType::URational, [[1, 2], [3, 4]]);   // ComponentsConfiguration
+		$exif->getExifIfd(true)->setTagValues(0xA302, TIFFDataType::URational, [[1, 2]]);            // CFAPattern
+		$exif->getIfd0()->setTagValues(0x0212, TIFFDataType::URational, [[2, 1], [1, 1]]);           // YCbCrSubSampling
+		self::assertSame('', $exif->getTextByName('ComponentsConfiguration'));
+		self::assertNull($exif->getTextByName('CFAPattern'));
+		self::assertSame('', $exif->getTextByName('YCbCrSubSampling'));
+
+		$exif->getExifIfd(true)->setTagValues(0x9101, TIFFDataType::Undefined, "\x01\x02\x03\x00");
+		$exif->getExifIfd(true)->setTagValues(0xA302, TIFFDataType::UByte, [0, 2, 0, 2, 0, 1, 1, 2]);
+		$exif->getIfd0()->setTagValues(0x0212, TIFFDataType::UShort, [2, 1]);
+		self::assertSame('Y Cb Cr -', $exif->getTextByName('ComponentsConfiguration'));
+		self::assertSame('RG / GB', $exif->getTextByName('CFAPattern'));
+		self::assertSame('YCbCr 4:2:2', $exif->getTextByName('YCbCrSubSampling'));
+	}
+
+	public function testMakerNoteBlocksStoredAsRationalsHoldNoSettings()
+	{
+		$this->failOnAnyWarning();
+		$entry = static fn (int $tag, int $count, int $at): string => pack('nnNN', $tag, TIFFDataType::URational, $count, $at);
+		$rationals = str_repeat(pack('NN', 3, 1), 4);
+
+		$note = pack('n', 2) . $entry(0x0001, 4, 30) . $entry(CanonMakernote::CustomFunctionsTag, 3, 30) . "\0\0\0\0" . $rationals;
+		$canon = Makernote::fromNote($note, 'Canon', $note, 0, true);
+		self::assertInstanceOf(CanonMakernote::class, $canon);
+		self::assertSame([], $canon->getCustomFunctions());
+		self::assertSame([], $canon->getCameraSettings());
+
+		$note = pack('n', 1) . $entry(KonicaMinoltaMakernote::CameraSettingsTag, 4, 18) . "\0\0\0\0" . $rationals;
+		$minolta = Makernote::fromNote($note, 'Minolta DiMAGE', $note, 0, true);
+		self::assertInstanceOf(KonicaMinoltaMakernote::class, $minolta);
+		self::assertSame([], $minolta->getCameraSettings());
+	}
+
+	public function testAnItemEntryAndAPrimaryItemBoxCutShortAreNotErrors()
+	{
+		$this->failOnAnyWarning();
+		$ftyp = ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1heic');
+		$hdlr = ContainerFixtures::box('hdlr', str_repeat("\0", 8) . 'pict' . str_repeat("\0", 12));
+		// An entry of version 3 whose twelve bytes end before its name: the four-byte id
+		// puts the name two bytes past them.
+		$infe = ContainerFixtures::box('infe', "\x03\0\0\0" . pack('N', 1) . pack('n', 0) . 'Ex');
+		// A primary item box of a later version that holds two bytes of the four its id takes.
+		$pitm = ContainerFixtures::box('pitm', "\x01\0\0\0" . pack('n', 1));
+		$file = BMFFFile::fromString($ftyp . ContainerFixtures::fullBox('meta', $hdlr . $pitm . ContainerFixtures::fullBox('iinf', pack('n', 1) . $infe)));
+		self::assertNull($file->getEXIF());
+		self::assertNull($file->getICCProfile());
+
+		// The same box with all four bytes names its item.
+		$pitm = ContainerFixtures::box('pitm', "\x01\0\0\0" . pack('N', 1));
+		$file = BMFFFile::fromString($ftyp . ContainerFixtures::fullBox('meta', $hdlr . $pitm));
+		self::assertNull($file->getICCProfile());
+	}
+
+	public function testAnIptcBlockThatEndsInsideADatasetHeaderIsNoBlock()
+	{
+		$this->failOnAnyWarning();
+		$whole = "\x1C\x02\x78" . pack('n', 3) . 'abc';
+		self::assertNotFalse(IPTC::parse($whole));
+		foreach ([1, 2, 3] as $extra) {
+			$cut = $whole . substr("\x1C\x02\x05\x00", 0, $extra);
+			self::assertFalse(IPTC::parse($cut), "a header of $extra bytes");
+		}
+	}
+}

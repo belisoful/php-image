@@ -629,7 +629,7 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 
 	public function testJpegScrubDropsTheImagesAfterTheEndOfImage()
 	{
-		foreach ([PrivacyCategory::All, PrivacyCategory::Location, PrivacyCategory::Thumbnail] as $types) {
+		foreach ([PrivacyCategory::All, PrivacyCategory::Location | PrivacyCategory::TrailingData, PrivacyCategory::TrailingData] as $types) {
 			$jpeg = JPEGImage::fromString($this->jpegWithTrailingGpsImage());
 			$trailing = $jpeg->getTrailingData();
 			self::assertTrue(JPEGImage::isJPEG($trailing));
@@ -643,6 +643,26 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 			self::assertStringEndsWith("\xFF\xD9", $round->toBinary());
 			self::assertSame([6, 4], [$round->getWidth(), $round->getHeight()]);
 			self::assertNotFalse($round->getImage(), 'the primary image still decodes');
+			self::assertSame([], $round->getUnreadData());
+		}
+	}
+
+	public function testAScrubOfFewerCategoriesLeavesTheTrailingImagesAndSaysSo()
+	{
+		// The images after the end of the picture cannot be cleaned by category, only
+		// removed: asking for the location does not cost the file its other pictures.
+		foreach ([PrivacyCategory::Location, PrivacyCategory::Thumbnail, PrivacyCategory::UnreadCarrier | PrivacyCategory::UnknownBlock] as $types) {
+			$jpeg = JPEGImage::fromString($this->jpegWithTrailingGpsImage());
+			$trailing = $jpeg->getTrailingData();
+			$jpeg->clearPrivateData($types);
+			$round = JPEGImage::fromString($jpeg->toBinary());
+			self::assertSame($trailing, $round->getTrailingData(), "category $types leaves the trailing image");
+			self::assertStringContainsString(JPEGImage::MPF_IDENTIFIER, $round->toBinary());
+			$unread = $round->getUnreadData();
+			self::assertSame(['data after the end of the image'], array_keys($unread));
+			self::assertStringContainsString(strlen($trailing) . ' bytes and 1 index segment:', $unread['data after the end of the image']);
+			self::assertSame($unread, $round->getUnreadData(PrivacyCategory::TrailingData));
+			self::assertSame([], $round->getUnreadData(PrivacyCategory::UnreadCarrier | PrivacyCategory::UnknownBlock));
 		}
 	}
 
@@ -650,13 +670,18 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 	{
 		$gif = GIFImage::fromString($this->encoded('imagegif') . 'appended secret');
 		self::assertSame('appended secret', $gif->getTrailingData());
-		self::assertSame(1, $gif->clearPrivateData(PrivacyCategory::Location));
+		// A scrub of other categories leaves what it cannot read, and says what that is.
+		self::assertSame(0, $gif->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame(['data after the trailer' => '15 bytes where no decoder of the picture looks'], $gif->getUnreadData());
+		self::assertSame([], $gif->getUnreadData(PrivacyCategory::UnreadCarrier));
+		self::assertSame(1, $gif->clearPrivateData(PrivacyCategory::TrailingData));
 		self::assertSame('', GIFImage::fromString($gif->toBinary())->getTrailingData());
 		self::assertSame(0, $gif->clearPrivateData(), 'and nothing is left');
+		self::assertSame(1, GIFImage::fromString($this->encoded('imagegif') . 'x')->clearPrivateData(), 'every category takes it too');
 		self::assertSame(0, GIFImage::fromString($this->encoded('imagegif') . 'x')->clearPrivateData(0), 'no category, nothing removed');
 	}
 
-	public function testAContainerThatRefusesAWriteBackStillReportsTheScrub()
+	public function testAContainerThatRefusesAWriteBackDoesNotReportTheScrub()
 	{
 		$png = new class () extends PNGImage {
 			public ?XMP $live = null;
@@ -672,7 +697,8 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 			}
 		};
 		$png->live = $this->loadedContainerXmp();
-		self::assertSame(1, $png->clearPrivateData(PrivacyCategory::Author));
-		self::assertNull($png->live->getProperty(XMP::NS_DC, 'creator'), 'the live object was scrubbed');
+		$this->expectException(\RuntimeException::class);
+		$this->expectExceptionMessage('probe refuses the write-back');
+		$png->clearPrivateData(PrivacyCategory::Author);
 	}
 }

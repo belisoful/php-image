@@ -450,8 +450,7 @@ class Makernote
 			if ($tag === null) {
 				continue;
 			}
-			$data = $tag->getValues();
-			$data = is_array($data) ? implode('', array_map('chr', $data)) : (string) $data;
+			$data = $tag->getBytes();
 			if (strlen($data) < 4) {
 				continue;
 			}

@@ -144,8 +144,22 @@ class PhotoshopIRBTest extends PHPUnit\Framework\TestCase
 			self::assertStringStartsWith(PhotoshopIRB::Signature, $segment);
 			self::assertLessThanOrEqual(PhotoshopIRB::ChunkSize + strlen(PhotoshopIRB::Signature), strlen($segment));
 		}
-		$reparsed = PhotoshopIRB::parse(implode('', $segments));
+		$reparsed = PhotoshopIRB::parse(PhotoshopIRB::joinSegments($segments));
 		self::assertSame(str_repeat('A', 70000), $reparsed->getResource(0x0999)->getData());
+	}
+
+	public function testTheSignatureInsideAResourceIsItsOwnText()
+	{
+		// A caption that holds the bytes of the signature: taken out wherever they occur,
+		// the caption lost them.
+		$caption = 'Text before ' . PhotoshopIRB::Signature . ' and after';
+		$irb = new PhotoshopIRB();
+		$irb->setResource(new PhotoshopResource(0x03F0, $caption));
+		$segments = $irb->toSegments();
+		self::assertSame($caption, PhotoshopIRB::parse($segments[0])->getResource(0x03F0)->getData());
+		self::assertSame($caption, PhotoshopIRB::parse(PhotoshopIRB::joinSegments($segments))->getResource(0x03F0)->getData());
+		// A piece with no signature of its own is joined as it is.
+		self::assertSame('8BIMab', PhotoshopIRB::joinSegments([PhotoshopIRB::Signature . '8BIM', 'ab']));
 	}
 
 	public function testJpegIntegrationWithIrbAndIptcSync()

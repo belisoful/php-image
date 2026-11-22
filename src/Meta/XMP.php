@@ -927,6 +927,17 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 	];
 
 	/**
+	 * Reports nothing: a packet is read whole, so there is no part of one a scrub cannot
+	 * look inside.
+	 * @param int $types The {@see PrivacyCategory::Unread} kinds to report.
+	 * @return array<string, string> Always empty.
+	 */
+	public function getUnreadData(int $types = PrivacyCategory::Unread): array
+	{
+		return [];
+	}
+
+	/**
 	 * Removes identifying information from the packet by category: the XMP homes of the
 	 * same facts the EXIF and IPTC scrubs remove — location, authorship and rights,
 	 * descriptive text, camera and lens identity, serial and document identifiers,

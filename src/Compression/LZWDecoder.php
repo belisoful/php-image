@@ -20,6 +20,10 @@ namespace Belisoful\Image\Compression;
  * carries nothing.  The only state held is the dictionary (bounded at the 4096-code
  * ceiling) and a sub-byte bit accumulator.
  *
+ * A decoder made with a length decodes no further than that many bytes: the caller of a
+ * format that states how long its data is passes that, so data that decodes to more than
+ * it said it would is cut off there instead of being held.
+ *
  * @author Brad Anderson <belisoful@icloud.com>
  */
 class LZWDecoder implements StreamCodec
@@ -48,6 +52,22 @@ class LZWDecoder implements StreamCodec
 	/** @var bool Whether end-of-information has been read. */
 	private bool $_finished = false;
 
+	/** @var ?int The most bytes to decode, or null for no limit. */
+	private ?int $_maxLength;
+
+	/** @var int The bytes decoded so far. */
+	private int $_decoded = 0;
+
+	/**
+	 * Makes a decoder.
+	 * @param ?int $maxLength The most bytes to decode, after which the data counts as
+	 *   ended; null for no limit. Default null.
+	 */
+	public function __construct(?int $maxLength = null)
+	{
+		$this->_maxLength = $maxLength;
+	}
+
 	/**
 	 * Decodes a chunk, reading variable-width codes as enough bits accumulate.
 	 * @param string $data The encoded chunk.
@@ -73,8 +93,10 @@ class LZWDecoder implements StreamCodec
 		$prev = $this->_prev;
 		$dict = $this->_dict;
 		$finished = false;
+		$limit = $this->_maxLength === null ? PHP_INT_MAX : $this->_maxLength - $this->_decoded;
+		$full = 1 << LZWCompressor::MaxCodeSize;
 		$len = strlen($data);
-		for ($i = 0; $i < $len; $i++) {
+		for ($i = 0; $i < $len && $limit > 0; $i++) {
 			$buf = ($buf << 8) | ord($data[$i]);
 			$cnt += 8;
 			while ($cnt >= $codeSize) {
@@ -101,6 +123,9 @@ class LZWDecoder implements StreamCodec
 					}
 					$prev = $code;
 					$out .= $dict[$code];
+					if (strlen($out) >= $limit) {
+						break 2;
+					}
 					continue;
 				}
 				if (isset($dict[$code])) {
@@ -111,14 +136,24 @@ class LZWDecoder implements StreamCodec
 				} else {
 					throw new \UnexpectedValueException(sprintf('LZW data contains code \'%s\' but the dictionary extends only to code \'%s\'.', $code, $next));
 				}
-				$dict[$next++] = $dict[$prev] . $entry[0];
+				if ($next < $full) {   // a full dictionary takes no more until it is cleared
+					$dict[$next++] = $dict[$prev] . $entry[0];
+				}
 				$prev = $code;
 				if ($next + 1 === (1 << $codeSize) && $codeSize < LZWCompressor::MaxCodeSize) {
 					$codeSize++;
 				}
 				$out .= $entry;
+				if (strlen($out) >= $limit) {
+					break 2;
+				}
 			}
 		}
+		if (strlen($out) >= $limit) {
+			$out = substr($out, 0, $limit);
+			$finished = true;
+		}
+		$this->_decoded += strlen($out);
 		$this->_bitBuffer = $buf;
 		$this->_bitCount = $cnt;
 		$this->_codeSize = $codeSize;

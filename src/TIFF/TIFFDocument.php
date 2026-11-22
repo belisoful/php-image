@@ -81,6 +81,12 @@ class TIFFDocument
 	/** @var int The maximum IFD chain length / recursion depth honored on parse. */
 	protected const MaxIfds = 64;
 
+	/**
+	 * @var int How many times over the fields and blocks of a document may claim the
+	 *   length of its data ({@see claimBytes()}).
+	 */
+	protected const MaxClaimShare = 2;
+
 	/** @var bool Whether the document is big-endian (MM) rather than little-endian (II). */
 	private bool $_bigEndian = true;
 
@@ -107,6 +113,15 @@ class TIFFDocument
 
 	/** @var int The length of the data being parsed, for the part ceiling; zero when scanning a stream. */
 	private int $_entryBytes = 0;
+
+	/** @var int The length of the data the parse in progress reads from. */
+	private int $_dataBytes = 0;
+
+	/** @var int The bytes the out-of-line values and blocks of the parse in progress have taken from the data. */
+	private int $_claimedBytes = 0;
+
+	/** @var int The memory the unpacked values of the parse in progress take. */
+	private int $_valueBytes = 0;
 
 	/**
 	 * Constructs an empty big-endian document.
@@ -210,6 +225,7 @@ class TIFFDocument
 				}
 				$blocks = [];
 				foreach ($offsets as $i => $blockOffset) {
+					$this->claimBytes((int) $counts[$i]);   // written out in full, however many name the same bytes
 					$blocks[] = new SourceRange($stream, $this->_scanBase + (int) $blockOffset, (int) $counts[$i]);
 				}
 				$offsetsTag->setExternalData($blocks);
@@ -258,8 +274,8 @@ class TIFFDocument
 			throw new \UnexpectedValueException(sprintf('TIFF data is invalid: %s.', 'shorter than the 8-byte header'));
 		}
 		$this->_readIfds = [];
-		$this->_entryCount = 0;
-		$this->_entryBytes = 0;
+		$binary->seek(0, SEEK_END);
+		$this->startCounts(0, $binary->tell() - $base);
 		while ($offset > 0 && count($this->_ifds) < static::MaxIfds) {
 			if (!$this->claimIfd($offset)) {
 				$this->addWarning("IFD chain loops back to offset $offset");
@@ -315,6 +331,8 @@ class TIFFDocument
 					$this->addWarning("tag $tagId value of $byteSize bytes exceeds the $maxTagBytes-byte scan cap");
 					continue;
 				}
+				$this->claimBytes($byteSize);
+				$this->countValues($type, $valueCount);
 				try {
 					$binary->seek($base + $valueOffset);
 					$data = $binary->readBytes($byteSize);
@@ -449,8 +467,7 @@ class TIFFDocument
 		}
 		$offset = $this->readULong($bytes, 4);
 		$this->_readIfds = [];
-		$this->_entryCount = 0;
-		$this->_entryBytes = strlen($bytes);
+		$this->startCounts(strlen($bytes), strlen($bytes));
 		while ($offset > 0 && count($this->_ifds) < static::MaxIfds) {
 			if (!$this->claimIfd($offset)) {
 				$this->addWarning("IFD chain loops back to offset $offset");
@@ -493,6 +510,7 @@ class TIFFDocument
 					$this->addWarning("tag $offsetsId block $i at $blockOffset runs past the data");
 					continue 2;
 				}
+				$this->claimBytes($size);
 				$blocks[] = substr($bytes, $blockOffset, $size);
 			}
 			$offsetsTag->setExternalData($blocks);
@@ -528,6 +546,55 @@ class TIFFDocument
 	{
 		$this->_entryCount += $count;
 		ImageFile::assertPartCount($this->_entryCount, $this->_entryBytes);
+	}
+
+	/**
+	 * Starts the counts of a read: the entries, the bytes claimed and the memory of the
+	 * unpacked values.
+	 * @param int $entryBytes The length that adds to the part ceiling; zero for a scan,
+	 *   which holds structure only.
+	 * @param int $dataBytes The length of the data being read.
+	 */
+	protected function startCounts(int $entryBytes, int $dataBytes): void
+	{
+		$this->_entryCount = 0;
+		$this->_entryBytes = $entryBytes;
+		$this->_dataBytes = $dataBytes;
+		$this->_claimedBytes = 0;
+		$this->_valueBytes = 0;
+	}
+
+	/**
+	 * Claims the bytes of an out-of-line value or of a strip or tile for the read in
+	 * progress.  A field costs twelve bytes while the value it points at may be most of
+	 * the data, and nothing stops every field pointing at the same bytes: each would be
+	 * copied, and a few thousand fields hold the data a few thousand times.  Together they
+	 * may claim {@see MaxClaimShare twice} the length of the data — once for the bytes,
+	 * and once more because real writers do point two fields at one value.
+	 * @param int $bytes The length claimed.
+	 * @throws \UnexpectedValueException When the fields and blocks claim more than that.
+	 */
+	protected function claimBytes(int $bytes): void
+	{
+		$this->_claimedBytes += $bytes;
+		if ($this->_claimedBytes > static::MaxClaimShare * $this->_dataBytes) {
+			throw new \UnexpectedValueException(sprintf('TIFF data is invalid: %s.', 'its fields claim more bytes than the data holds'));
+		}
+	}
+
+	/**
+	 * Counts the values a field unpacks into an array.  A number takes far more memory
+	 * unpacked than in the file ({@see TIFFDataType::getUnpackedSize()}), so the values
+	 * are counted against the {@see ImageFile::getMaxParts() part ceiling} with the
+	 * entries: one part for every {@see ImageFile::BudgetBytesPerPart} bytes they take.
+	 * @param int $type The data type.
+	 * @param int $count The number of values.
+	 * @throws \UnexpectedValueException When the entries and values exceed the ceiling.
+	 */
+	protected function countValues(int $type, int $count): void
+	{
+		$this->_valueBytes += $count * TIFFDataType::getUnpackedSize($type);
+		ImageFile::assertPartCount($this->_entryCount + intdiv($this->_valueBytes, ImageFile::BudgetBytesPerPart), $this->_entryBytes);
 	}
 
 	/**
@@ -573,6 +640,8 @@ class TIFFDocument
 					$this->addWarning("tag $tagId value at $valueOffset runs past the data");
 					continue;
 				}
+				$this->claimBytes($byteSize);
+				$this->countValues($type, $valueCount);
 				$data = substr($bytes, $valueOffset, $byteSize);
 			}
 			$tag = new (static::TagClass)($tagId, $type, TIFFDataType::unpack($type, $data, $this->_bigEndian));
@@ -605,8 +674,7 @@ class TIFFDocument
 	 */
 	public function readIfdAt(string $bytes, int $offset, int $valueBase = 0, bool $readNext = true): array
 	{
-		$this->_entryCount = 0;   // a read of its own, over bytes of its own
-		$this->_entryBytes = strlen($bytes);
+		$this->startCounts(strlen($bytes), strlen($bytes));   // a read of its own, over bytes of its own
 		return $this->readIfd($bytes, $offset, static::MaxIfds, $valueBase, $readNext);
 	}
 

@@ -66,6 +66,9 @@ class WebPImage extends ImageFile
 	 */
 	public const ChunkOrder = [RIFFChunkType::Vp8Extended, RIFFChunkType::ICCProfile, RIFFChunkType::Animation, RIFFChunkType::AnimationFrame, RIFFChunkType::Alpha, RIFFChunkType::Vp8, RIFFChunkType::Vp8Lossless, RIFFChunkType::Exif, RIFFChunkType::Xmp];
 
+	/** @var string[] The chunks this class knows: the ones it orders, and the size table of a 64-bit container. */
+	public const KnownChunks = [...self::ChunkOrder, RIFFChunkType::DataSize64];
+
 	/** @var array<string, int> The metadata chunk ids and the `VP8X` flag each one sets. */
 	public const MetaChunkFlags = [
 		RIFFChunkType::ICCProfile => self::Vp8xICCFlag,
@@ -188,6 +191,7 @@ class WebPImage extends ImageFile
 			return null;
 		}
 		$exif->setSignature('');
+		$exif->setIsTiffFile(false);   // a block inside a WebP, whatever its first directory holds
 		return $exif;
 	}
 
@@ -457,5 +461,61 @@ class WebPImage extends ImageFile
 			$this->setWidthDirect((ord($data[6]) | (ord($data[7]) << 8)) & 0x3FFF);
 			$this->setHeightDirect((ord($data[8]) | (ord($data[9]) << 8)) & 0x3FFF);
 		}
+	}
+
+	/**
+	 * Finds what a WebP holds that this class does not read
+	 * ({@see classifyUnreadChunks()}).
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
+	 *   it is and how much, and a function that removes it.
+	 */
+	protected function findUnreadData(): array
+	{
+		$chunks = $this->_riff?->getChunks() ?? [];
+		$kinds = [];
+		foreach ($this->classifyUnreadChunks() as $index => [$name, $category, $what]) {
+			$kinds[$name] ??= [$category, $what, 0, 0];
+			$kinds[$name][2]++;
+			$kinds[$name][3] += $chunks[$index]->getSize();
+		}
+		$found = [];
+		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
+			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
+				$unread = array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name);
+				$this->_riff->setChunks(array_values(array_diff_key($this->_riff->getChunks(), $unread)));
+				foreach (self::MetaChunkFlags as $id => $flag) {
+					if ($this->_riff->getChunk($id) === null) {
+						$this->setVp8xFlag($flag, false);   // the header no longer promises a chunk that is gone
+					}
+				}
+			}];
+		}
+		return $found;
+	}
+
+	/**
+	 * Says which chunks a scrub should know of.  An `EXIF` or `XMP ` chunk after the
+	 * first, and an `EXIF` chunk that does not parse, are unread carriers; a chunk that is
+	 * neither the picture, its animation, its color profile nor one of those is a block
+	 * of unknown purpose.
+	 * @return array<int, array{0: string, 1: int, 2: string}> By the chunk's place in the
+	 *   file: the name of its kind, the {@see PrivacyCategory::Unread} flag, and what it is.
+	 */
+	protected function classifyUnreadChunks(): array
+	{
+		$unread = [];
+		$seen = [];
+		foreach ($this->_riff?->getChunks() ?? [] as $index => $chunk) {
+			$type = $chunk->getType();
+			if ($type === RIFFChunkType::Exif || $type === RIFFChunkType::Xmp) {
+				if (isset($seen[$type]) || ($type === RIFFChunkType::Exif && $chunk->getSize() > 0 && $this->getEXIF() === null)) {
+					$unread[$index] = ['metadata chunks not read', PrivacyCategory::UnreadCarrier, 'a second copy, or one that did not parse'];
+				}
+				$seen[$type] = true;
+			} elseif (!in_array($type, self::KnownChunks, true)) {
+				$unread[$index] = ['chunks of unknown purpose', PrivacyCategory::UnknownBlock, 'not a chunk this library knows'];
+			}
+		}
+		return $unread;
 	}
 }

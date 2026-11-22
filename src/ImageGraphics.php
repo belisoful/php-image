@@ -60,6 +60,12 @@ class ImageGraphics
 	 */
 	public const DefaultMaxPixels = 0x10000000;
 
+	/**
+	 * @var int The bytes of samples the {@see getMaxPixels() pixel ceiling} counts as one
+	 *   pixel: four, a pixel of four eight-bit channels.
+	 */
+	public const SampleBytesPerPixel = 4;
+
 	/** @var ?string The explicit default mode, or null to auto-select. */
 	private static ?string $_defaultMode = null;
 
@@ -107,6 +113,25 @@ class ImageGraphics
 		$ceiling = self::getMaxPixels();
 		if ($width * $height > $ceiling) {
 			throw new \UnexpectedValueException(sprintf('A %dx%d raster exceeds the ceiling of %d pixels; raise it with ImageGraphics::setMaxPixels().', $width, $height, $ceiling));
+		}
+	}
+
+	/**
+	 * Refuses a raster whose samples exceed what the {@see getMaxPixels() ceiling} allows
+	 * for.  The ceiling counts a pixel as {@see SampleBytesPerPixel} bytes of samples, so
+	 * a raster of more — sixteen-bit channels, or the tens of thousands of samples a pixel
+	 * that a TIFF may claim — is allowed that many fewer pixels.
+	 * @param int $width The declared width in pixels.
+	 * @param int $height The declared height in pixels.
+	 * @param int $bytesPerPixel The bytes of samples each pixel holds.
+	 * @throws \UnexpectedValueException When the raster is over the ceiling.
+	 */
+	public static function assertSampleCount(int $width, int $height, int $bytesPerPixel): void
+	{
+		self::assertPixelCount($width, $height);
+		$ceiling = self::getMaxPixels();
+		if ($width * $height * $bytesPerPixel > $ceiling * self::SampleBytesPerPixel) {
+			throw new \UnexpectedValueException(sprintf('A %dx%d raster of %d bytes a pixel exceeds the ceiling of %d pixels; raise it with ImageGraphics::setMaxPixels().', $width, $height, $bytesPerPixel, $ceiling));
 		}
 	}
 

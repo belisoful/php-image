@@ -86,6 +86,9 @@ class RIFFContainer
 	/** @var array<int, ImageChunk> The chunks in file order. */
 	private array $_chunks = [];
 
+	/** @var array<string, true> The ids whose real size a 64-bit container keeps in `ds64`, as the write in progress found them. */
+	private array $_size64Ids = [];
+
 	/**
 	 * Creates a reader from a raw byte string.
 	 * @param string $bytes The RIFF bytes.
@@ -585,6 +588,7 @@ class RIFFContainer
 	 */
 	protected function updateSize64(): void
 	{
+		$this->_size64Ids = [];
 		$ds64 = $this->getIsSize64() ? $this->getChunk(RIFFChunkType::DataSize64) : null;
 		if ($ds64 === null) {
 			return;
@@ -605,36 +609,37 @@ class RIFFContainer
 		if (isset($lengths[RIFFChunkType::WaveData])) {
 			$payload = substr_replace($payload, self::packSize64($lengths[RIFFChunkType::WaveData]), 8, 8);
 		}
-		$count = self::unpackSize(substr($payload, 24, 4), false);
+		// The table is gone through once, and a size is written into its place: replacing
+		// it by splicing copies the whole table for every entry of it.
+		$count = min(self::unpackSize(substr($payload, 24, 4), false), intdiv(strlen($payload) - 28, 12));
+		$ids = ['' => true, RIFFChunkType::WaveData => true];
 		for ($i = 0; $i < $count; $i++) {
 			$entry = 28 + $i * 12;
-			if ($entry + 12 > strlen($payload)) {
-				break;
-			}
 			$id = substr($payload, $entry, 4);
+			$ids[$id] = true;
 			if (isset($lengths[$id])) {
-				$payload = substr_replace($payload, self::packSize64($lengths[$id]), $entry + 4, 8);
+				$size = self::packSize64($lengths[$id]);
+				for ($byte = 0; $byte < 8; $byte++) {
+					$payload[$entry + 4 + $byte] = $size[$byte];
+				}
 			}
 		}
 		$ds64->setData($payload);
+		$this->_size64Ids = $ids;
 	}
 
 	/**
 	 * Returns the size to store in a chunk's 32-bit header: the sentinel when a 64-bit
 	 * container carries that chunk's real size in `ds64`, and the size itself otherwise.
+	 * Which chunks those are is what {@see updateSize64()} found when the write began, so
+	 * the table is read once for the write and not once for every chunk.
 	 * @param string $id The chunk id, or the empty string for the container's own size.
 	 * @param int $size The real size.
 	 * @return int The size to store.
 	 */
 	protected function storedSize(string $id, int $size): int
 	{
-		if (!$this->getIsSize64()) {
-			return $size;
-		}
-		$ds64 = $this->getChunk(RIFFChunkType::DataSize64);
-		return $ds64 !== null && array_key_exists($id, self::readSize64Chunk($ds64->getData()))
-			? RIFFChunkType::Size64Sentinel
-			: $size;
+		return isset($this->_size64Ids[$id]) ? RIFFChunkType::Size64Sentinel : $size;
 	}
 
 	/**

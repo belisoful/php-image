@@ -114,7 +114,11 @@ class BinaryReader
 	}
 
 	/**
-	 * Reads exactly $length bytes, looping over short reads.
+	 * Reads exactly $length bytes, looping over short reads.  The read is made a piece at
+	 * a time ({@see StreamIO::ReadSize}): asked for a length in one call, PHP allocates all of it
+	 * before reading any, so a length taken from a file — two gigabytes, from a file of a
+	 * hundred bytes — would exhaust the memory limit instead of meeting the end of the
+	 * stream.
 	 * @param int $length The number of bytes to read.
 	 * @throws \RuntimeException When the source ends before $length bytes are read.
 	 * @return string The bytes read.
@@ -126,7 +130,7 @@ class BinaryReader
 		}
 		$data = '';
 		while (strlen($data) < $length) {
-			$want = $length - strlen($data);
+			$want = min($length - strlen($data), StreamIO::ReadSize);
 			$chunk = $this->_source instanceof StreamInterface
 				? $this->_source->read($want)
 				: (string) fread($this->_source, $want);
