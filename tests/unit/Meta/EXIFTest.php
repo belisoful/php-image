@@ -27,7 +27,6 @@ class EXIFTest extends PHPUnit\Framework\TestCase
 		imagefilledrectangle($im, 0, 0, $w - 1, $h - 1, imagecolorallocate($im, 40, 90, 160));
 		ob_start();
 		imagejpeg($im, null, 85);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 

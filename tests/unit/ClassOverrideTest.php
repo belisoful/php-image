@@ -353,7 +353,6 @@ class ClassOverrideTest extends PHPUnit\Framework\TestCase
 	public function testMakerNoteClasses()
 	{
 		$class = new ReflectionMethod(Makernote::class, 'makerClass');
-		$class->setAccessible(true);
 
 		self::assertSame(CanonMakernote::class, $class->invoke(null, 'Canon'));
 		self::assertSame(Makernote::class, $class->invoke(null, 'Somebody'));
@@ -361,7 +360,6 @@ class ClassOverrideTest extends PHPUnit\Framework\TestCase
 		self::assertSame(Makernote::class, (new ReflectionMethod(CanonMakernote::class, 'makerClass'))->invoke(null, 'Somebody'));
 
 		$own = new ReflectionMethod(TOwnMakernote::class, 'makerClass');
-		$own->setAccessible(true);
 		self::assertSame(TOwnCanon::class, $own->invoke(null, 'Canon'));
 		self::assertSame(TOwnMakernote::class, $own->invoke(null, 'Somebody'));
 

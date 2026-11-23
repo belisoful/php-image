@@ -102,7 +102,6 @@ class XMPTest extends PHPUnit\Framework\TestCase
 		$im = imagecreatetruecolor(8, 8);
 		ob_start();
 		imagejpeg($im);
-		imagedestroy($im);
 		$jpeg = JPEGImage::fromString(ob_get_clean());
 
 		$xmp = XMP::blank();

@@ -346,8 +346,6 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 				self::assertSame($expected, imagecolorat($image, $x, $y));
 			}
 		}
-		imageDestroy($refImage);
-		imageDestroy($image);
 	}
 
 	public function testConformCompletesTheEnvelopeAndTheRecordVersions()
@@ -1061,7 +1059,6 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 	private function withGraphicsLibrary(ImageGraphicsLibraryInterface $library, callable $callback): void
 	{
 		$property = new ReflectionProperty(ImageGraphics::class, '_libraries');
-		$property->setAccessible(true);
 		$saved = $property->getValue();
 		$property->setValue(null, [ImageGraphics::GdLibraryClass => $library] + $saved);
 		try {
@@ -1090,7 +1087,6 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		});
 		self::assertFalse($this->obj->contains(IPTCTags::RasterizedCaption));
 
-		imagedestroy($source);
 	}
 
 	public function testReadFromANonSeekableStream()

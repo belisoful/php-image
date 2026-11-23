@@ -15,7 +15,6 @@ class PhotoshopFileInfoTest extends PHPUnit\Framework\TestCase
 		$im = imagecreatetruecolor(16, 12);
 		ob_start();
 		imagejpeg($im);
-		imagedestroy($im);
 		return JPEGImage::fromString(ob_get_clean());
 	}
 

@@ -22,7 +22,6 @@ class JPEGStreamingTest extends PHPUnit\Framework\TestCase
 		ob_start();
 		imagejpeg($gd, null, 90);
 		$bytes = (string) ob_get_clean();
-		imagedestroy($gd);
 		return $bytes;
 	}
 

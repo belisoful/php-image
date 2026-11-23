@@ -11,7 +11,6 @@ class JUMBFTest extends PHPUnit\Framework\TestCase
 		$im = imagecreatetruecolor(12, 9);
 		ob_start();
 		imagejpeg($im);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 

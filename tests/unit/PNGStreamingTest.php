@@ -22,7 +22,6 @@ class PNGStreamingTest extends PHPUnit\Framework\TestCase
 		ob_start();
 		imagepng($gd);
 		$bytes = (string) ob_get_clean();
-		imagedestroy($gd);
 		return $bytes;
 	}
 

@@ -68,7 +68,6 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 		}
 		ob_start();
 		imagegif($im);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 
@@ -692,12 +691,10 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0xFF0000, $rgb & 0xFFFFFF);
 		self::assertSame(0x00FF00, imagecolorat($image, 1, 0) & 0xFFFFFF);
 		self::assertSame(0x0000FF, imagecolorat($image, 2, 0) & 0xFFFFFF);
-		imagedestroy($image);
 
 		// getImage() is the first frame.
 		$first = $gif->getImage();
 		self::assertSame(6, imagesx($first));
-		imagedestroy($first);
 	}
 
 	public function testFrameWithLocalTableRendersAgainstIt()
@@ -711,7 +708,6 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 		// Frame 2 is indexes 3 then 2 against the local table.
 		self::assertSame(0xAABBCC, imagecolorat($image, 0, 0) & 0xFFFFFF);
 		self::assertSame(0x778899, imagecolorat($image, 1, 0) & 0xFFFFFF);
-		imagedestroy($image);
 	}
 
 	public function testIndexesPastTheEndOfTheTableRenderAsEntryZero()
@@ -729,24 +725,21 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0x00FF00, imagecolorat($image, 0, 0) & 0xFFFFFF);   // index 1: green
 		self::assertSame(0xFF0000, imagecolorat($image, 1, 0) & 0xFFFFFF);   // index 3: past the end
 		self::assertSame(0xFF0000, imagecolorat($image, 2, 0) & 0xFFFFFF);   // index 0: red
-		imagedestroy($image);
 	}
 
 	public function testAPaletteTooShortForOneColorRendersFromWhatItHas()
 	{
 		TestGraphics::requireGd();
 		// Less than a whole triplet is not a color table; every index then takes what
-		// stands at the start of it.  GD warns about the bytes the triplet is missing;
-		// the point of the test is that the render is attempted, not abandoned.
+		// stands at the start of it, the missing bytes as zero, and nothing is warned of.
 		$frame = new GIFFrame();
 		$frame->setWidth(1);
 		$frame->setHeight(1);
 		$frame->setPixels("\x05");
 
-		$image = @$frame->getImage("\xaa\xbb", ImageGraphicsMode::GD);
+		$image = $frame->getImage("\xaa\xbb", ImageGraphicsMode::GD);
 		self::assertSame([1, 1], ImageGraphics::getSize($image));
 		self::assertSame(0xAABB00, imagecolorat($image, 0, 0) & 0xFFFFFF);
-		imagedestroy($image);
 	}
 
 	public function testSetImageOnAnInterlacedFrameStoresTheRowsInterlaced()
@@ -764,7 +757,6 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 		$interlaced = new GIFFrame();
 		$interlaced->setInterlaced(true);
 		$interlaced->setImage($source);
-		imagedestroy($source);
 
 		// Same pixels, laid down in a different order: the stored bytes differ, and
 		// getPixels() undoes the interlace to give the rows back top to bottom.
@@ -783,7 +775,6 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 			self::assertEqualsWithDelta($y * 30, ($rgb >> 16) & 0xFF, 8, "row $y red");
 			self::assertEqualsWithDelta(255 - $y * 30, ($rgb >> 8) & 0xFF, 8, "row $y green");
 		}
-		imagedestroy($image);
 	}
 
 	public function testSetImageQuantizesIntoTheFrame()
@@ -797,7 +788,6 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 		$gif = GIFImage::fromString($this->gdGif());
 		$frame = $gif->getFrame(0);
 		$frame->setImage($source);
-		imagedestroy($source);
 
 		self::assertSame(12, $frame->getWidth());
 		self::assertSame(6, $frame->getHeight());
@@ -819,7 +809,6 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 			}
 		}
 		$gif = GIFImage::fromImage($source);
-		imagedestroy($source);
 
 		self::assertSame(20, $gif->getWidth());
 		self::assertSame(10, $gif->getHeight());
@@ -835,7 +824,6 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 		self::assertNotFalse($decoded);
 		self::assertSame(20, imagesx($decoded));
 		self::assertSame(10, imagesy($decoded));
-		imagedestroy($decoded);
 	}
 
 	public function testRenderingRejectsMissingFramesAndTables()
@@ -891,7 +879,6 @@ class GIFImageTest extends PHPUnit\Framework\TestCase
 		$decoded = @imagecreatefromstring($recomposed);
 		self::assertNotFalse($decoded, 'GD could not decode the recomposed animation');
 		self::assertSame(4, imagesx($decoded));
-		imagedestroy($decoded);
 	}
 
 	public function testBuiltAnimationIsReadableByImagick()

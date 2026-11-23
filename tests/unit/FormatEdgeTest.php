@@ -31,7 +31,6 @@ class FormatEdgeTest extends PHPUnit\Framework\TestCase
 		$im = imagecreatetruecolor(10, 8);
 		ob_start();
 		imagejpeg($im);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 
@@ -41,7 +40,6 @@ class FormatEdgeTest extends PHPUnit\Framework\TestCase
 		imagefilledrectangle($im, 0, 0, $w - 1, $h - 1, imagecolorallocate($im, 10, 120, 200));
 		ob_start();
 		imagewebp($im);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 
@@ -336,7 +334,6 @@ class FormatEdgeTest extends PHPUnit\Framework\TestCase
 		$jpeg = JPEGImage::fromString($this->jpegBytes());
 		$thumb = imagecreatetruecolor(4, 3);
 		$jpeg->getJFIF()->setImage($thumb);
-		imagedestroy($thumb);
 		$density = $jpeg->getJFIF()->getXDensity();
 
 		$info = new PictureInfo();

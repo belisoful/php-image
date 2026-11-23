@@ -22,7 +22,6 @@ class GIFStreamingTest extends PHPUnit\Framework\TestCase
 		ob_start();
 		imagegif($gd);
 		$bytes = (string) ob_get_clean();
-		imagedestroy($gd);
 		return $bytes;
 	}
 

@@ -24,7 +24,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 		$im = $this->gdImage($w, $h);
 		ob_start();
 		imagejpeg($im, null, 90);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 
@@ -33,7 +32,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 		$im = $this->gdImage($w, $h);
 		ob_start();
 		imagepng($im);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 
@@ -42,7 +40,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 		$im = $this->gdImage($w, $h);
 		ob_start();
 		imagewebp($im);
-		imagedestroy($im);
 		return ob_get_clean();
 	}
 
@@ -291,7 +288,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 		imagefilledrectangle($thumb, 0, 0, 3, 2, imagecolorallocate($thumb, 200, 100, 50));
 		$jfif = new JFIF();
 		$jfif->setImage($thumb);
-		imagedestroy($thumb);
 
 		self::assertTrue($jfif->hasImage());
 		self::assertSame(4, $jfif->getXThumbnail());
@@ -313,7 +309,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 			self::expectException(\InvalidArgumentException::class);
 			$jfif->setImage($big);
 		} finally {
-			imagedestroy($big);
 		}
 	}
 
@@ -329,7 +324,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 		$thumb = $this->thumb(8, 6);
 		$jfxx = new JFXX();
 		$jfxx->setImage($thumb, JFXX::COLOR_THUMB);
-		imagedestroy($thumb);
 		self::assertSame(JFXX::COLOR_THUMB, $jfxx->getFormat());
 		self::assertSame(8 * 6 * 3, strlen($jfxx->getThumbnail()));
 
@@ -346,7 +340,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 		$thumb = $this->thumb(8, 6);
 		$jfxx = new JFXX();
 		$jfxx->setImage($thumb, JFXX::PALETTE_THUMB);
-		imagedestroy($thumb);
 		self::assertSame(JFXX::PALETTE_THUMB, $jfxx->getFormat());
 		self::assertSame(768, strlen($jfxx->getPalette()));
 		self::assertSame(8 * 6, strlen($jfxx->getThumbnail()));
@@ -365,7 +358,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 		$thumb = $this->thumb(20, 16);
 		$jfxx = new JFXX();
 		$jfxx->setImage($thumb, JFXX::JPEG_THUMB);
-		imagedestroy($thumb);
 		self::assertSame(JFXX::JPEG_THUMB, $jfxx->getFormat());
 
 		$parsed = JFXX::parse($jfxx->toBinary());
@@ -379,7 +371,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 		$thumb = $this->thumb(16, 16);
 		$jfxx = new JFXX();
 		$jfxx->setImage($thumb);   // EFFICIENCY_THUMB
-		imagedestroy($thumb);
 		self::assertContains($jfxx->getFormat(), [JFXX::JPEG_THUMB, JFXX::PALETTE_THUMB, JFXX::COLOR_THUMB]);
 		self::assertInstanceOf(JFXX::class, JFXX::parse($jfxx->toBinary()));
 	}
@@ -408,7 +399,6 @@ class ImageFormatTest extends PHPUnit\Framework\TestCase
 			self::expectException(\InvalidArgumentException::class);
 			$jfxx->setImage($big, JFXX::COLOR_THUMB);
 		} finally {
-			imagedestroy($big);
 		}
 	}
 
