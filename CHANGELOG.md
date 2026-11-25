@@ -228,6 +228,13 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 
 ### Fixed
 
+- A JPEG holding an IPTC segment of the older form (a Photoshop 2.5 block) twice, or beside a
+  Photoshop block, changed with every rewrite: once the first had been written as a Photoshop
+  block the second was read as the file's record set, then dropped, and the first written
+  twice. Where the Photoshop block held no record set, the older segment's was lost outright.
+  The set a Photoshop block holds is now the file's, and an older segment beside it a second
+  copy: kept as the bytes it is and reported as `IPTC segments not read`. Where the block
+  holds none, the older segment's set stands and is written into the block, once.
 - `save()` wrote over the file in place, so a write that failed part-way — a full disk — left
   half a file where the original had been. It now writes a temporary file beside the target
   and renames it over, keeping the target's permission bits and following a symbolic link to
