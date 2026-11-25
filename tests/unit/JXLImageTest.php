@@ -7,6 +7,8 @@ use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\JUMBF\JUMBFBox;
 use Belisoful\Image\Meta\XMP;
+use Belisoful\Image\PNGImage;
+use Belisoful\Image\PrivacyCategory;
 
 /**
  * A JPEG XL is read and written for the boxes ISO/IEC 18181-2 defines — `Exif`, `xml `,
@@ -385,30 +387,250 @@ class JXLImageTest extends PHPUnit\Framework\TestCase
 	// ─── Brotli-compressed carriers ──────────────────────────────────────────
 	//
 
+	/** A `brob` box standing for a type, its payload in the stand-in codec's form. */
+	private function compressed(string $type, string $payload): string
+	{
+		return $this->box(JXLImage::BrotliBox, $type . bin2hex($payload) . ';');
+	}
+
 	public function testACompressedCarrierIsReportedRatherThanMistakenForAbsence(): void
 	{
 		$jxl = JXLImage::fromString($this->container($this->box(JXLImage::BrotliBox, JXLImage::XmlBox . 'brotli bytes')));
-		self::assertNull($jxl->getXmpText(), 'Brotli is not decompressed here');
+		self::assertNull($jxl->getXmpText(), 'not a Brotli stream, with the extension or without');
 		self::assertTrue($jxl->getHasBrotliCarrier(JXLImage::XmlBox));
 		self::assertFalse($jxl->getHasBrotliCarrier(JXLImage::ExifBox));
 		self::assertFalse(JXLImage::fromString($this->container())->getHasBrotliCarrier(JXLImage::XmlBox));
 	}
 
-	public function testWritingACarrierRemovesItsCompressedStandIn(): void
+	public function testACompressedBoxIsReadAsTheBoxItStandsFor(): void
+	{
+		$packet = $this->xmp('compressed title')->toPacketText();
+		$jumbf = $this->box('jumd', str_repeat("\x11", 16) . "\x03label\0") . $this->box('json', '{"a":1}');
+		$bytes = $this->container(
+			$this->compressed(JXLImage::XmlBox, $packet),
+			$this->compressed(JXLImage::ExifBox, pack('N', 0) . $this->exif('Compressed Artist')->toBinary()),
+			$this->compressed(JXLImage::JumbfBox, $jumbf),
+			$this->box(JXLImage::JumbfBox, $jumbf),
+		);
+		$jxl = JXLWithStandInBrotli::fromString($bytes);
+
+		self::assertSame($packet, $jxl->getXmpText());
+		self::assertInstanceOf(XMP::class, $jxl->getXMP());
+		self::assertSame('Compressed Artist', $jxl->getEXIF()->getValueByName('Artist'));
+		self::assertCount(2, $jxl->getJumbfBoxes());
+		self::assertTrue($jxl->getHasBrotliCarrier(JXLImage::XmlBox), 'it is still said to be compressed');
+		self::assertSame([], $jxl->getUnreadData(), 'a box that was opened is not an unread one');
+		self::assertTrue($jxl->getCanOpenBrotli());
+		self::assertSame($bytes, $jxl->toBinary(), 'reading one changes nothing');
+
+		// Without the extension the same file reads as holding nothing, and says why.
+		$without = JXLWithoutBrotli::fromString($bytes);
+		self::assertNull($without->getXmpText());
+		self::assertNull($without->getEXIF());
+		self::assertCount(1, $without->getJumbfBoxes());
+		self::assertTrue($without->getHasBrotliCarrier(JXLImage::ExifBox));
+		self::assertFalse($without->getCanOpenBrotli());
+		$report = $without->getUnreadData();
+		self::assertSame(['compressed boxes not opened'], array_keys($report));
+		self::assertStringStartsWith('3 boxes, ', $report['compressed boxes not opened']);
+		self::assertStringEndsWith(' bytes: ' . JXLImage::BrotliNoExtension, $report['compressed boxes not opened']);
+	}
+
+	public function testACompressedBoxThatCannotBeOpenedReadsAsAbsent(): void
+	{
+		$limit = (string) ini_set('memory_limit', '-1');
+		try {
+			$packet = $this->xmp()->toPacketText();
+			$whole = bin2hex($packet) . ';';
+			$read = fn (string $stream, string $class = JXLWithStandInBrotli::class): ?string
+				=> $class::fromString($this->container($this->box(JXLImage::BrotliBox, JXLImage::XmlBox . $stream)))->getXmpText();
+
+			// Why a box was not opened, as the report of unread data gives it.
+			$why = function (string $stream, string $class = JXLWithStandInBrotli::class): ?string {
+				$report = $class::fromString($this->container($this->box(JXLImage::BrotliBox, JXLImage::XmlBox . $stream)))->getUnreadData();
+				return isset($report['compressed boxes not opened']) ? explode(' bytes: ', $report['compressed boxes not opened'])[1] : null;
+			};
+
+			self::assertSame($packet, $read($whole), 'with no memory limit there is no budget to fall short of');
+			self::assertNull($why($whole));
+			self::assertNull($read('!' . $whole), 'a byte the decoder refuses');
+			self::assertSame(JXLImage::BrotliNotAStream, $why('!' . $whole));
+			self::assertNull($read(substr($whole, 0, -1)), 'a stream that stops short');
+			self::assertSame(JXLImage::BrotliNotAStream, $why(substr($whole, 0, -1)));
+			self::assertNull($read(''), 'no stream at all');
+			self::assertSame(JXLImage::BrotliNotAStream, $why(''));
+			self::assertNull($read($whole, JXLWithRefusingBrotli::class), 'a decoder that will not begin');
+			self::assertSame(JXLImage::BrotliNotAStream, $why($whole, JXLWithRefusingBrotli::class));
+			$short = JXLWithStandInBrotli::fromString($this->container($this->box(JXLImage::BrotliBox, 'xm')));
+			self::assertNull($short->getXmpText(), 'a box too short to name a type');
+			self::assertSame('1 box, 2 bytes: ' . JXLImage::BrotliNotAStream, $short->getUnreadData()['compressed boxes not opened']);
+
+			// The ceiling: what the stream would open to, and the stream itself.
+			PNGImage::setMaxInflatedSize(strlen($whole) - 1);
+			self::assertNull($read($whole), 'longer than the ceiling, and not measured');
+			self::assertSame(JXLImage::BrotliOverCeiling, $why($whole));
+			PNGImage::setMaxInflatedSize(strlen($whole) + 100);
+			self::assertSame($packet, $read($whole));
+			self::assertNull($read('*' . $whole), 'one byte that releases more than the ceiling');
+			self::assertSame(JXLImage::BrotliOverCeiling, $why('*' . $whole));
+			// Boxes not opened for different reasons are one kind, each reason said once.
+			$mixed = JXLWithStandInBrotli::fromString($this->container(
+				$this->box(JXLImage::BrotliBox, JXLImage::XmlBox . '!'),
+				$this->box(JXLImage::BrotliBox, JXLImage::ExifBox . '*' . $whole),
+				$this->box(JXLImage::BrotliBox, JXLImage::JumbfBox . '!!'),
+			));
+			self::assertSame(
+				'3 boxes, ' . (15 + strlen($whole) + 1) . ' bytes: ' . JXLImage::BrotliNotAStream . '; ' . JXLImage::BrotliOverCeiling,
+				$mixed->getUnreadData()['compressed boxes not opened'],
+			);
+			self::assertTrue($mixed->getCanOpenBrotli(), 'boxes are opened here; these three could not be');
+			PNGImage::setMaxInflatedSize(0);
+			self::assertNull($read(';'), 'no ceiling is not a ceiling of nothing');
+			PNGImage::setMaxInflatedSize(null);
+
+			// The budget: a step can release sixteen megabytes whatever the ceiling.
+			ImageFile::setMemoryBudget(2 * JXLImage::BrotliBurst);
+			self::assertSame($packet, $read($whole));
+			ImageFile::setMemoryBudget(2 * JXLImage::BrotliBurst - 1);
+			self::assertNull($read($whole), 'a budget that could not hold what one byte may release');
+			self::assertSame(JXLImage::BrotliNoBudget, $why($whole));
+			self::assertSame(JXLImage::BrotliNoBudget, $why('!'), 'no box is so much as begun');
+			self::assertFalse(JXLWithStandInBrotli::fromString($this->container())->getCanOpenBrotli());
+
+			// What a box opened to is read again when the ceiling it was opened within moves.
+			$jxl = JXLWithStandInBrotli::fromString($this->container($this->box(JXLImage::BrotliBox, JXLImage::XmlBox . $whole)));
+			self::assertNull($jxl->getXmpText());
+			ImageFile::setMemoryBudget(null);
+			self::assertSame($packet, $jxl->getXmpText());
+			PNGImage::setMaxInflatedSize(16);
+			self::assertNull($jxl->getXmpText());
+			$jxl->getBoxes()[2]->setPayload(JXLImage::XmlBox . bin2hex('1234') . ';');
+			self::assertSame('1234', $jxl->getXmpText());
+		} finally {
+			PNGImage::setMaxInflatedSize(null);
+			ImageFile::setMemoryBudget(null);
+			ini_set('memory_limit', $limit);
+		}
+	}
+
+	public function testWritingACarrierReplacesItsCompressedStandIn(): void
 	{
 		$bytes = $this->container(
 			$this->box(JXLImage::BrotliBox, JXLImage::XmlBox . 'brotli bytes'),
 			$this->box(JXLImage::BrotliBox, JXLImage::ExifBox . 'brotli bytes'),
+			$this->box(JXLImage::XmlBox, 'a second packet'),
 		);
 		$jxl = JXLImage::fromString($bytes);
 		$jxl->setXmpText('<x:xmpmeta/>');
 
 		self::assertFalse($jxl->getHasBrotliCarrier(JXLImage::XmlBox), 'the stale compressed copy is gone');
 		self::assertTrue($jxl->getHasBrotliCarrier(JXLImage::ExifBox), 'and an unrelated one is left alone');
+		self::assertSame('<x:xmpmeta/>', $jxl->getXmpText());
 		self::assertSame(
-			[JXLImage::SignatureBoxType, JXLImage::FileTypeBox, JXLImage::BrotliBox, JXLImage::XmlBox, JXLImage::CodestreamBox],
+			[JXLImage::SignatureBoxType, JXLImage::FileTypeBox, JXLImage::XmlBox, JXLImage::BrotliBox, JXLImage::CodestreamBox],
+			array_map(fn ($b) => $b->getType(), $jxl->getBoxes()),
+			'the plain box stands where the compressed one stood',
+		);
+
+		$jxl->setJumbfBoxes([]);
+		$jumbf = $this->box('jumd', str_repeat("\x11", 16) . "\x03label\0");
+		$jxl = JXLWithStandInBrotli::fromString($this->container($this->compressed(JXLImage::JumbfBox, $jumbf), $this->box(JXLImage::BrotliBox, JXLImage::JumbfBox . '!')));
+		self::assertCount(1, $jxl->getJumbfBoxes());
+		$jxl->setJumbfBoxes([]);
+		self::assertFalse($jxl->getHasBrotliCarrier(JXLImage::JumbfBox), 'replacing the JUMBF boxes takes the compressed ones too');
+		self::assertSame([], $jxl->getJumbfBoxes());
+	}
+
+	public function testACompressedCarrierIsCleanedByCategory(): void
+	{
+		$credited = function (string $creator): string {
+			$xmp = new XMP();
+			$xmp->setProperty(XMP::NS_DC, 'creator', $creator);
+			$xmp->setProperty(XMP::NS_TIFF, 'Orientation', '1');
+			return $xmp->toPacketText();
+		};
+		$exif = fn (string $artist): string => pack('N', 0) . $this->exif($artist)->toBinary();
+		$bytes = $this->container(
+			$this->compressed(JXLImage::ExifBox, $exif('SECRET-exif')),
+			$this->compressed(JXLImage::ExifBox, $exif('SECRET-exif2')),
+			$this->compressed(JXLImage::XmlBox, $credited('SECRET-xmp')),
+			$this->box(JXLImage::BrotliBox, JXLImage::XmlBox . bin2hex('not a packet') . ';'),
+			$this->compressed('vndr', 'a vendor box'),
+			$this->compressed('free', 'padding'),
+		);
+		$jxl = JXLWithStandInBrotli::fromString($bytes);
+		self::assertSame(['metadata boxes not read', 'boxes of unknown purpose'], array_keys($jxl->getUnreadData()));
+
+		// A category the file holds nothing of costs it nothing, the compression included.
+		self::assertSame(0, $jxl->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame($bytes, $jxl->toBinary());
+
+		self::assertSame(3, $jxl->clearPrivateData(PrivacyCategory::Author));
+		self::assertNull($jxl->getEXIF()->getValueByName('Artist'));
+		self::assertNull($jxl->getXMP()->getProperty(XMP::NS_DC, 'creator'));
+		self::assertSame('1', $jxl->getXMP()->getProperty(XMP::NS_TIFF, 'Orientation'));
+		// A cleaned carrier is written as the plain box, the one of its kind the file is left
+		// with; what was not touched stays as it was.
+		self::assertSame(
+			[JXLImage::SignatureBoxType, JXLImage::FileTypeBox, JXLImage::ExifBox, JXLImage::XmlBox, JXLImage::BrotliBox, JXLImage::BrotliBox, JXLImage::CodestreamBox],
 			array_map(fn ($b) => $b->getType(), $jxl->getBoxes()),
 		);
+		$out = $jxl->toBinary();
+		foreach (['SECRET-exif', 'SECRET-exif2', 'SECRET-xmp'] as $secret) {
+			self::assertStringNotContainsString(bin2hex($secret), $out);
+			self::assertStringNotContainsString($secret, $out);
+		}
+
+		// A full scrub takes the box of no known purpose.
+		self::assertSame(['boxes of unknown purpose'], array_keys($jxl->getUnreadData()));
+		$jxl->clearPrivateData();
+		self::assertSame([], $jxl->getUnreadData());
+		self::assertSame(
+			[JXLImage::SignatureBoxType, JXLImage::FileTypeBox, JXLImage::ExifBox, JXLImage::XmlBox, JXLImage::BrotliBox, JXLImage::CodestreamBox],
+			array_map(fn ($b) => $b->getType(), $jxl->getBoxes()),
+		);
+		self::assertTrue($jxl->getHasBrotliCarrier('free'), 'compressed padding is still padding');
+	}
+
+	public function testTheBrotliExtensionOpensACompressedBoxWithinTheCeiling(): void
+	{
+		if (!extension_loaded('brotli')) {
+			self::markTestSkipped('The brotli extension is not loaded.');
+		}
+		$limit = (string) ini_set('memory_limit', '-1');
+		try {
+			$packet = $this->xmp('a real Brotli stream')->toPacketText();
+			$brob = fn (string $type, string $payload): string => $this->box(JXLImage::BrotliBox, $type . brotli_compress($payload));
+			$bytes = $this->container($brob(JXLImage::XmlBox, $packet), $brob(JXLImage::ExifBox, pack('N', 0) . $this->exif('Real Artist')->toBinary()));
+			$jxl = JXLImage::fromString($bytes);
+			self::assertSame($packet, $jxl->getXmpText());
+			self::assertSame('Real Artist', $jxl->getEXIF()->getValueByName('Artist'));
+			self::assertSame($bytes, $jxl->toBinary());
+			self::assertSame(1, $jxl->clearPrivateData(PrivacyCategory::Author));
+			self::assertNull($jxl->getEXIF()->getValueByName('Artist'));
+			self::assertSame($packet, $jxl->getXmpText());
+
+			// A stream cut short is refused whole, where reading it in pieces gave its first part.
+			$cut = JXLImage::fromString($this->container($this->box(JXLImage::BrotliBox, JXLImage::XmlBox . substr(brotli_compress($packet), 0, -4))));
+			self::assertTrue($cut->getCanOpenBrotli());
+			self::assertNull($cut->getXmpText());
+			self::assertStringEndsWith(': ' . JXLImage::BrotliNotAStream, $cut->getUnreadData()['compressed boxes not opened']);
+
+			// A megabyte of zeros is some twenty bytes, and is not opened past the ceiling.
+			$bomb = brotli_compress(str_repeat("\0", 1 << 20));
+			self::assertLessThan(100, strlen($bomb));
+			PNGImage::setMaxInflatedSize(1 << 16);
+			$before = memory_get_peak_usage();
+			$hostile = JXLImage::fromString($this->container($this->box(JXLImage::BrotliBox, JXLImage::XmlBox . $bomb)));
+			self::assertNull($hostile->getXmpText());
+			self::assertLessThan(1 << 20, memory_get_peak_usage() - $before, 'the megabyte was never held');
+			self::assertSame('1 box, ' . (4 + strlen($bomb)) . ' bytes: ' . JXLImage::BrotliOverCeiling, $hostile->getUnreadData()['compressed boxes not opened']);
+			PNGImage::setMaxInflatedSize(1 << 21);
+			self::assertSame(1 << 20, strlen((string) JXLImage::fromString($this->container($this->box(JXLImage::BrotliBox, JXLImage::XmlBox . $bomb)))->getXmpText()));
+		} finally {
+			PNGImage::setMaxInflatedSize(null);
+			ini_set('memory_limit', $limit);
+		}
 	}
 
 	//
@@ -439,4 +661,56 @@ class JXLImageTest extends PHPUnit\Framework\TestCase
 		self::assertSame(strlen($bytes), $written);
 		fclose($target);
 	}
+}
+
+/** The beginning of a stream, as the stand-in for the brotli extension gives it. */
+function jxl_stand_in_begin(): \stdClass|false
+{
+	return new \stdClass();
+}
+
+/** A decoder that will not begin. */
+function jxl_stand_in_refuse(): \stdClass|false
+{
+	return false;
+}
+
+/** One byte of a stand-in stream: `!` is refused, `*` releases a burst, any other is itself. */
+function jxl_stand_in_add(\stdClass $stream, string $byte): string|false
+{
+	return match ($byte) {
+		'!' => false,
+		'*' => str_repeat('x', 4096),
+		default => $byte,
+	};
+}
+
+/** A whole stand-in stream: the payload in hexadecimal, ended by a semicolon. */
+function jxl_stand_in_whole(string $data): string|false
+{
+	return str_ends_with($data, ';') ? hex2bin(strtr(substr($data, 0, -1), ['*' => ''])) : false;
+}
+
+/**
+ * A JPEG XL whose compressed boxes are opened by a stand-in for the brotli extension, so
+ * that the reading is tested where the extension is not loaded.
+ */
+class JXLWithStandInBrotli extends JXLImage
+{
+	public const BrotliFunctions = ['jxl_stand_in_begin', 'jxl_stand_in_add', 'jxl_stand_in_whole'];
+}
+
+/** The class as it behaves on an installation without the brotli extension. */
+class JXLWithoutBrotli extends JXLWithStandInBrotli
+{
+	protected function hasBrotli(): bool
+	{
+		return false;
+	}
+}
+
+/** The class where the extension will not begin a stream. */
+class JXLWithRefusingBrotli extends JXLWithStandInBrotli
+{
+	public const BrotliFunctions = ['jxl_stand_in_refuse', 'jxl_stand_in_add', 'jxl_stand_in_whole'];
 }

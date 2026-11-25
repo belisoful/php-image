@@ -602,12 +602,16 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			$box('free', 'KEEP-free'),
 		);
 		$round = $this->assertUnread($jxl, [
+			'compressed boxes not opened' => PrivacyCategory::UnreadCarrier,
 			'metadata boxes not read' => PrivacyCategory::UnreadCarrier,
 			'boxes of unknown purpose' => PrivacyCategory::UnknownBlock,
 		], ['KEEP-free']);
 		self::assertInstanceOf(JXLImage::class, $round);
 		self::assertSame([64, 48], [$round->getWidth(), $round->getHeight()]);
-		self::assertStringStartsWith('2 boxes, ', JXLImage::fromString($jxl)->getUnreadData()['metadata boxes not read']);
+		$report = JXLImage::fromString($jxl)->getUnreadData();
+		self::assertStringStartsWith('1 box, ', $report['metadata boxes not read']);
+		// Not a Brotli stream where the extension is loaded, and not opened at all where it is not.
+		self::assertMatchesRegularExpression('/^1 box, 17 bytes: (' . JXLImage::BrotliNotAStream . '|' . JXLImage::BrotliNoExtension . ')$/', $report['compressed boxes not opened']);
 	}
 
 	public function testHeifItemsThatAreNotRead()
