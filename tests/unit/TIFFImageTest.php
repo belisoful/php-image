@@ -6,6 +6,7 @@ use Belisoful\Image\Meta\IPTCTags;
 use Belisoful\Image\TIFF\TIFFDataType;
 use Belisoful\Image\TIFF\TIFFTag;
 use Belisoful\Image\ImageGraphics;
+use Belisoful\Image\PrivacyCategory;
 use Belisoful\Image\TIFFImage;
 
 class TIFFImageTest extends PHPUnit\Framework\TestCase
@@ -288,5 +289,135 @@ class TIFFImageTest extends PHPUnit\Framework\TestCase
 		// The two strips landed at distinct, valid offsets.
 		$reOffsets = $rewritten->getEXIF()->getIfd0()->getTag(273)->getValues();
 		self::assertCount(2, array_unique($reOffsets));
+	}
+
+	/**
+	 * A TIFF laid out another writer's way: the strip first, then a gap, the values and
+	 * the directory last, with the ICC profile typed as bytes.
+	 */
+	private function foreignTiff(): string
+	{
+		$strip = 'PIXELS-12-B.';
+		$artist = "Jane\0";
+		$icc = 'ICCPROFILEBYTES!';
+		$at = 8 + strlen($strip) + 4;
+		$entry = fn (int $tag, int $type, int $count, int $value): string => pack('vvVV', $tag, $type, $count, $value);
+		$entries = [
+			$entry(256, 3, 1, 12), $entry(257, 3, 1, 1), $entry(258, 3, 1, 8), $entry(259, 3, 1, 1), $entry(262, 3, 1, 1),
+			$entry(273, 4, 1, 8), $entry(277, 3, 1, 1), $entry(278, 3, 1, 1), $entry(279, 4, 1, strlen($strip)),
+			$entry(315, 2, strlen($artist), $at), $entry(TIFFImage::ICCTag, 1, strlen($icc), $at + 6),
+		];
+		return 'II*' . "\0" . pack('V', $at + 6 + strlen($icc)) . $strip . 'GAP!' . $artist . "\0" . $icc
+			. pack('v', count($entries)) . implode('', $entries) . pack('V', 0);
+	}
+
+	public function testAFileIsLaidOutAfreshUnlessItIsAskedToBeWrittenAsRead()
+	{
+		$bytes = $this->foreignTiff();
+		$tiff = TIFFImage::fromString($bytes);
+		self::assertSame('Jane', $tiff->getEXIF()->getValueByName('Artist'));
+		self::assertSame('ICCPROFILEBYTES!', $tiff->getICCProfile());
+		self::assertFalse($tiff->getWriteAsRead());
+		self::assertTrue($tiff->getIsAsRead(), 'nothing has been changed');
+
+		// The usual write: the same content, in this library's arrangement.
+		$fresh = $tiff->toBinary();
+		self::assertNotSame($bytes, $fresh);
+		self::assertStringNotContainsString('GAP!', $fresh);
+		$round = TIFFImage::fromString($fresh);
+		self::assertSame(['PIXELS-12-B.'], $round->getEXIF()->getIfd0()->getTag(273)->getExternalData());
+		self::assertSame(TIFFDataType::UByte, $round->getEXIF()->getIfd0()->getTag(TIFFImage::ICCTag)->getType(), 'a profile that was not set keeps its type');
+
+		// Asked for, the file that was only read is written as the bytes it was read from.
+		$tiff->setWriteAsRead(true);
+		self::assertTrue($tiff->getWriteAsRead());
+		self::assertSame($bytes, $tiff->toBinary());
+		$target = fopen('php://memory', 'w+b');
+		self::assertSame(strlen($bytes), $tiff->streamTo($target));
+		rewind($target);
+		self::assertSame($bytes, stream_get_contents($target));
+
+		// Nothing a caller does that changes nothing costs it that.
+		self::assertSame(0, $tiff->clearPrivateData(PrivacyCategory::Location));
+		$tiff->setICCProfile('ICCPROFILEBYTES!');
+		$tiff->setIPTC(null);
+		self::assertTrue($tiff->getIsAsRead());
+		self::assertSame($bytes, $tiff->toBinary());
+
+		// A change of any kind is written, laid out afresh.
+		$tiff->getEXIF()->setValueByName('Artist', 'Someone Else');
+		self::assertFalse($tiff->getIsAsRead());
+		$changed = $tiff->toBinary();
+		self::assertNotSame($bytes, $changed);
+		self::assertSame($fresh, TIFFImage::fromString($bytes)->toBinary(), 'the usual write was not changed by any of this');
+		$round = TIFFImage::fromString($changed);
+		self::assertSame('Someone Else', $round->getEXIF()->getValueByName('Artist'));
+		self::assertSame('ICCPROFILEBYTES!', $round->getICCProfile());
+		rewind($target);
+		ftruncate($target, 0);
+		$tiff->streamTo($target);
+		rewind($target);
+		self::assertSame($changed, stream_get_contents($target));
+
+		// And put back, the file is once more what it was read as.
+		$tiff->getEXIF()->setValueByName('Artist', 'Jane');
+		self::assertSame($bytes, $tiff->toBinary());
+	}
+
+	public function testAScrubThatRemovesSomethingIsWrittenAndOneThatDoesNotIsNot()
+	{
+		$bytes = $this->foreignTiff();
+		$tiff = TIFFImage::fromString($bytes);
+		$tiff->setWriteAsRead(true);
+		self::assertSame(0, $tiff->clearPrivateData(PrivacyCategory::Location | PrivacyCategory::Thumbnail));
+		self::assertSame($bytes, $tiff->toBinary());
+		self::assertSame(1, $tiff->clearPrivateData(PrivacyCategory::Author));
+		$out = $tiff->toBinary();
+		self::assertStringNotContainsString('Jane', $out);
+		self::assertStringContainsString('PIXELS-12-B.', $out);
+	}
+
+	public function testAFileThatIsNotHeldHasNoBytesToBeWrittenAs()
+	{
+		// Opened lazily, the file is not held: the write is the usual one, asked or not.
+		$bytes = $this->foreignTiff();
+		$source = fopen('php://memory', 'w+b');
+		fwrite($source, $bytes);
+		$lazy = TIFFImage::fromStreamLazy($source);
+		self::assertFalse($lazy->getIsAsRead());
+		$lazy->setWriteAsRead(true);
+		$target = fopen('php://memory', 'w+b');
+		$lazy->streamTo($target);
+		rewind($target);
+		self::assertSame(TIFFImage::fromString($bytes)->toBinary(), stream_get_contents($target));
+
+		// Nothing parsed at all.
+		$empty = new TIFFImage();
+		$empty->setWriteAsRead(true);
+		self::assertFalse($empty->getIsAsRead());
+		self::assertSame('', $empty->toBinary());
+	}
+
+	public function testTheIccProfileIsWrittenOnlyWhenItWasChanged()
+	{
+		$tiff = TIFFImage::fromString($this->foreignTiff());
+		$tiff->setICCProfile('A-NEW-PROFILE');
+		$round = TIFFImage::fromString($tiff->toBinary());
+		self::assertSame('A-NEW-PROFILE', $round->getICCProfile());
+		self::assertSame(TIFFDataType::Undefined, $round->getEXIF()->getIfd0()->getTag(TIFFImage::ICCTag)->getType());
+		$tiff->setICCProfile(null);
+		$round = TIFFImage::fromString($tiff->toBinary());
+		self::assertNull($round->getICCProfile());
+		self::assertNull($round->getEXIF()->getIfd0()->getTag(TIFFImage::ICCTag));
+
+		// A tag that did not read as a profile is not one this class removes by not knowing it.
+		$exif = new EXIF();
+		$exif->getIfd0()->setTagValues(TIFFImage::WidthTag, TIFFDataType::ULong, [16]);
+		$exif->getIfd0()->setTagValues(TIFFImage::HeightTag, TIFFDataType::ULong, [16]);
+		$exif->getIfd0()->setTagValues(TIFFImage::ICCTag, TIFFDataType::URational, [[1, 2]]);
+		$odd = TIFFImage::fromString($exif->getTiff()->toBinary());
+		self::assertNull($odd->getICCProfile());
+		$round = TIFFImage::fromString($odd->toBinary());
+		self::assertSame(TIFFDataType::URational, $round->getEXIF()->getIfd0()->getTag(TIFFImage::ICCTag)->getType());
 	}
 }
