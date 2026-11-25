@@ -767,6 +767,31 @@ class AVIImage extends ImageFile
 	}
 
 	/**
+	 * Lists the copies of the Exif block and the XMP packet after the first of each.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
+	 *   of each, as {@see ImageFile::findFurtherCopies()} gives them.
+	 */
+	protected function findFurtherCopies(): array
+	{
+		$copies = [];
+		$seen = false;
+		foreach ($this->getRIFF()->getChunks() as $index => $chunk) {
+			if ($chunk->getType() !== RIFFChunkType::XmpRiff) {
+				continue;
+			}
+			if ($seen) {
+				$copies[$index] = ['XMP', $chunk->getData(), function (string $bytes) use ($chunk): void {
+					// Found afresh: an earlier write may have left padding that moved it.
+					$index = array_search($chunk, $this->getRIFF()->getChunks(), true);
+					$this->placeChunk((int) $index, new (static::ChunkClass)(RIFFChunkType::XmpRiff, strlen($bytes), 0, $bytes));
+				}];
+			}
+			$seen = true;
+		}
+		return $copies;
+	}
+
+	/**
 	 * Says which top-level chunks a scrub should know of.  An `INFO` list, an XMP chunk
 	 * or a digitization time after the first is an unread carrier, since only the first
 	 * of each is read; a chunk that is not a list, padding, an index or one of those is a
@@ -778,11 +803,13 @@ class AVIImage extends ImageFile
 	{
 		$unread = [];
 		$seen = [];
+		// The second copies that read are cleaned by category, and are not unread.
+		$further = array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null);
 		foreach ($this->getRIFF()->getChunks() as $index => $chunk) {
 			$type = $chunk->getType();
 			$key = $chunk instanceof RIFFList ? $type . ':' . $chunk->getListType() : $type;
 			if (in_array($key, self::ReadOnceChunks, true)) {
-				if (isset($seen[$key])) {
+				if (isset($seen[$key]) && !isset($further[$index])) {
 					$unread[$index] = ['metadata chunks not read', PrivacyCategory::UnreadCarrier, 'a second copy, where only the first is read'];
 				}
 				$seen[$key] = true;

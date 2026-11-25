@@ -907,6 +907,45 @@ class JPEGImage extends ImageFile
 	}
 
 	/**
+	 * Tells whether a segment is of a kind that is read once: an Exif or Meta block, or
+	 * an XMP packet.
+	 * @param int $marker The segment's marker.
+	 * @param string $payload Its payload.
+	 * @return ?array{0: string, 1: string} `Exif` or `XMP` and the identifier the bytes of
+	 *   the carrier follow, or null for any other segment.
+	 */
+	protected function furtherCopyOf(int $marker, string $payload): ?array
+	{
+		if ($marker === self::APP1 && str_starts_with($payload, self::XMP_IDENTIFIER)) {
+			return ['XMP', self::XMP_IDENTIFIER];
+		}
+		$exif = $marker === self::APP1 && str_starts_with($payload, EXIF::ExifSignature);
+		return $exif || ($marker === self::APP3 && str_starts_with($payload, EXIF::MetaSignature)) ? ['Exif', ''] : null;
+	}
+
+	/**
+	 * Lists the Exif, Meta and XMP segments beside the one of each that is read.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies, as
+	 *   {@see ImageFile::findFurtherCopies()} gives them.
+	 */
+	protected function findFurtherCopies(): array
+	{
+		$copies = [];
+		foreach ($this->getSegmentsDirect() as $index => $segment) {
+			$copy = $segment['kind'] === 'raw' ? $this->furtherCopyOf($segment['marker'], $segment['payload']) : null;
+			if ($copy !== null) {
+				[$kind, $prefix] = $copy;
+				$copies[] = [$kind, substr($segment['payload'], strlen($prefix)), function (string $bytes) use ($index, $prefix): void {
+					$segments = $this->getSegmentsDirect();
+					$segments[$index]['payload'] = $prefix . $bytes;
+					$this->setSegmentsDirect($segments);
+				}];
+			}
+		}
+		return $copies;
+	}
+
+	/**
 	 * Says what a segment kept as raw bytes is, when it is something a scrub should know
 	 * of.  A carrier this class models once and met a second time, or one that did not
 	 * parse, is an unread carrier; any other application segment is a block of unknown
@@ -933,8 +972,12 @@ class JPEGImage extends ImageFile
 			$marker === self::APP13 && $this->isIptc($payload) => 'IPTC',
 			default => null,
 		};
+		$copy = $this->furtherCopyOf($marker, $payload);
+		if ($copy !== null && $this->readFurtherCarrier($copy[0], substr($payload, strlen($copy[1]))) !== null) {
+			return null;   // a second copy that reads is cleaned by category like the first
+		}
 		if ($carrier !== null) {
-			return ["$carrier segments not read", PrivacyCategory::UnreadCarrier, 'a second copy, or one that did not parse'];
+			return ["$carrier segments not read", PrivacyCategory::UnreadCarrier, 'a second copy that did not parse, or one the library does not read twice'];
 		}
 		return ['application segments of unknown purpose', PrivacyCategory::UnknownBlock, 'not a carrier this library knows'];
 	}

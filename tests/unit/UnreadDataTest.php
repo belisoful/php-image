@@ -165,6 +165,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$jpeg = $this->jpeg(
 			$this->segment(0xE1, $this->exif('first', true))
 			. $this->segment(0xE1, $this->exif('SECRET-exif2', true))
+			. $this->segment(0xE1, EXIF::ExifSignature . 'SECRET-badexif')
 			. $this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . $this->packet())
 			. $this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . '<x:xmpmeta xmlns:x="adobe:ns:meta/">SECRET-xmp2</x:xmpmeta>')
 			. $this->segment(0xE3, EXIF::MetaSignature . 'SECRET-badmeta')
@@ -539,7 +540,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			'chunks of unknown purpose' => PrivacyCategory::UnknownBlock,
 		]);
 		self::assertInstanceOf(PNGImage::class, $round);
-		self::assertStringStartsWith('3 chunks, ', PNGImage::fromString($png)->getUnreadData()['metadata chunks not read']);
+		self::assertStringStartsWith('2 chunks, ', PNGImage::fromString($png)->getUnreadData()['metadata chunks not read']);
 
 		// An Exif chunk that does not parse is one too, though it is the only one.
 		$png = $this->png($this->pngChunk('eXIf', "Exif\0\0" . $this->exif('SECRET-prefixed')));
@@ -606,7 +607,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		], ['KEEP-free']);
 		self::assertInstanceOf(JXLImage::class, $round);
 		self::assertSame([64, 48], [$round->getWidth(), $round->getHeight()]);
-		self::assertStringStartsWith('3 boxes, ', JXLImage::fromString($jxl)->getUnreadData()['metadata boxes not read']);
+		self::assertStringStartsWith('2 boxes, ', JXLImage::fromString($jxl)->getUnreadData()['metadata boxes not read']);
 	}
 
 	public function testHeifItemsThatAreNotRead()
@@ -627,7 +628,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		]);
 		self::assertSame(strlen($bytes), strlen($round->toBinary()), 'nothing in the file moved');
 		self::assertSame('picture bytes', $round->getItemData($round->getItem('hvc1')));
-		self::assertStringStartsWith('2 items, ', BMFFFile::fromString($bytes)->getUnreadData()['metadata items not read']);
+		self::assertStringStartsWith('1 item, ', BMFFFile::fromString($bytes)->getUnreadData()['metadata items not read']);
 
 		// The packet that is read is the one that is written.
 		$file = BMFFFile::fromString($bytes);
@@ -660,16 +661,17 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$exif->setSignature('');
 		$bytes = $build(pack('N', 0) . $exif->toBinary(), pack('N', 0) . $this->exif('SECRET-second'));
 
-		// The first is cleaned by category where it lies; the second is zeroed, since it is not read.
+		// Both are cleaned by category where they lie: the one that is read, and the second.
 		$file = BMFFFile::fromString($bytes);
 		self::assertSame('SECRET-idat', $file->getEXIF()->getValueByName('Artist'));
-		self::assertSame(1, $file->clearPrivateData(PrivacyCategory::Author));
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(2, $file->clearPrivateData(PrivacyCategory::Author));
 		$round = BMFFFile::fromString($file->toBinary());
 		self::assertNull($round->getEXIF()->getValueByName('Artist'));
 		self::assertSame('KEEP-make', $round->getEXIF()->getValueByName('Make'));
-		self::assertStringContainsString('SECRET-second', $round->toBinary());
+		self::assertStringNotContainsString('SECRET', $round->toBinary());
 		self::assertSame(strlen($bytes), strlen($round->toBinary()));
-		$round = $this->assertUnread($file->toBinary(), ['metadata items not read' => PrivacyCategory::UnreadCarrier]);
+		$round = $this->assertUnread($bytes, []);
 		self::assertSame(strlen($bytes), strlen($round->toBinary()));
 
 		// A first Exif item that does not parse is not read either.
@@ -679,6 +681,127 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$file = BMFFFile::fromString($bytes);
 		$this->expectException(\RuntimeException::class);
 		$file->setItemData($file->getItem(BMFFItem::ExifType), str_repeat('x', 5000));
+	}
+
+	/**
+	 * Builds an Exif block that names an artist and a maker.
+	 * @param string $artist The marker a scrub of authorship removes.
+	 * @param string $signature The signature of the segment form, or none.
+	 * @return string The block.
+	 */
+	private function creditedExif(string $artist, string $signature = ''): string
+	{
+		$exif = new EXIF();
+		$exif->setValueByName('Artist', $artist);
+		$exif->setValueByName('Make', 'KEEP-make');
+		$exif->setSignature($signature);
+		return $exif->toBinary();
+	}
+
+	/**
+	 * Asserts what a container owes the copies of a carrier beside the one it reads: none
+	 * is reported as unread, a scrub of another category leaves each as it is, and a scrub
+	 * of authorship takes the name out of each and leaves the rest of it in the file.
+	 * @param string $bytes The file.
+	 * @param string[] $markers The names its further copies hold.
+	 * @return ImageFile The file after the scrub, read back.
+	 */
+	private function assertFurtherCopiesAreCleaned(string $bytes, array $markers): ImageFile
+	{
+		$file = ImageFile::fromString($bytes);
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(0, $file->clearPrivateData(PrivacyCategory::Location));
+		$untouched = $file->toBinary();
+		$file = ImageFile::fromString($bytes);
+		self::assertGreaterThanOrEqual(count($markers), $file->clearPrivateData(PrivacyCategory::Author));
+		$out = $file->toBinary();
+		foreach ($markers as $marker) {
+			self::assertStringContainsString($marker, $untouched);
+			self::assertStringNotContainsString($marker, $out);
+		}
+		// What describes the picture is still there, once for each copy that held it.
+		foreach (['KEEP-make', 'tiff:Orientation'] as $kept) {
+			self::assertSame(substr_count($untouched, $kept), substr_count($out, $kept), $kept);
+		}
+		$round = ImageFile::fromString($out);
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(0, $round->clearPrivateData(PrivacyCategory::Author));
+		return $round;
+	}
+
+	public function testASecondCopyOfACarrierIsCleanedByCategoryInEveryContainer()
+	{
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$box = [ContainerFixtures::class, 'box'];
+		$first = $this->creditedPacket('first')->toPacketText();
+		$second = $this->creditedPacket('SECRET-xmp2')->toPacketText();
+
+		$meta = fn (string $artist): string => $this->segment(0xE3, $this->creditedExif($artist, EXIF::MetaSignature));
+		$this->assertFurtherCopiesAreCleaned($this->jpeg(
+			$this->segment(0xE1, $this->creditedExif('first', EXIF::ExifSignature))
+			. $this->segment(0xE1, $this->creditedExif('SECRET-exif2', EXIF::ExifSignature))
+			. $this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . $first)
+			. $this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . $second)
+			. $meta('first') . $meta('SECRET-meta2'),
+		), ['SECRET-exif2', 'SECRET-xmp2', 'SECRET-meta2']);
+
+		$xmp = fn (string $packet): string => $this->pngChunk('iTXt', PNGImage::XmpKeyword . "\0\0\0\0\0" . $packet);
+		$this->assertFurtherCopiesAreCleaned($this->png(
+			$this->pngChunk('eXIf', $this->creditedExif('first')) . $this->pngChunk('eXIf', $this->creditedExif('SECRET-exif2'))
+			. $xmp($this->packet()) . $xmp($second),
+		), ['SECRET-exif2', 'SECRET-xmp2']);
+		// Writing a PNG's packet leaves the file with that one: a first packet a scrub
+		// changes takes the place of every XMP chunk, the second with it.
+		$png = PNGImage::fromString($this->png($xmp($first) . $xmp($second)));
+		self::assertSame(2, $png->clearPrivateData(PrivacyCategory::Author));
+		self::assertSame(1, substr_count($png->toBinary(), PNGImage::XmpKeyword));
+		self::assertStringNotContainsString('SECRET', $png->toBinary());
+
+		$this->assertFurtherCopiesAreCleaned('RIFF' . pack('V', 4 + strlen($chunks = $chunk('VP8X', "\x0C" . str_repeat("\0", 9))
+			. $chunk('EXIF', $this->creditedExif('first')) . $chunk('EXIF', $this->creditedExif('SECRET-exif2'))
+			. $chunk('XMP ', $first) . $chunk('XMP ', $second))) . 'WEBP' . $chunks, ['SECRET-exif2', 'SECRET-xmp2']);
+
+		$magic = "\x01" . implode('', array_map('chr', range(255, 0))) . "\0";
+		$this->assertFurtherCopiesAreCleaned('GIF89a' . pack('vvCCC', 1, 1, 0x80, 0, 0) . "\0\0\0\xFF\xFF\xFF"
+			. "!\xFF\x0BXMP DataXMP" . $first . $magic . "!\xFF\x0BXMP DataXMP" . $second . $magic
+			. ',' . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02\x02\x44\x01\x00" . ';', ['SECRET-xmp2']);
+
+		$plain = new EXIF();
+		$plain->setValueByName('Make', 'KEEP-make');
+		$plain->setSignature('');
+		$this->assertFurtherCopiesAreCleaned(ContainerFixtures::jxl(
+			$box('Exif', pack('N', 0) . $plain->toBinary()),
+			$box('Exif', pack('N', 6) . "Exif\0\0" . $this->creditedExif('SECRET-exif2')),
+			$box('xml ', $this->packet()),
+			$box('xml ', $second),
+		), ['SECRET-exif2', 'SECRET-xmp2']);
+		// Like a PNG's packet, a JPEG XL carrier that is written is the only one of its kind left.
+		$jxl = JXLImage::fromString(ContainerFixtures::jxl($box('xml ', $first), $box('xml ', $second)));
+		self::assertSame(2, $jxl->clearPrivateData(PrivacyCategory::Author));
+		self::assertSame(1, substr_count($jxl->toBinary(), 'xml '));
+		self::assertStringNotContainsString('SECRET', $jxl->toBinary());
+
+		$round = $this->assertFurtherCopiesAreCleaned(
+			ContainerFixtures::avi($chunk('_PMX', $first), $chunk('_PMX', $second), $chunk('_PMX', $this->creditedPacket('SECRET-xmp3')->toPacketText())),
+			['SECRET-xmp2', 'SECRET-xmp3'],
+		);
+		self::assertInstanceOf(AVIImage::class, $round);
+
+		$heif = BMFFFile::fromString(ContainerFixtures::heif());
+		$heif->setEXIF(EXIF::fromTiffString($this->creditedExif('first')));
+		$heif->addItem(BMFFItem::ExifType, pack('N', 0) . $this->creditedExif('SECRET-exif2'));
+		$heif->setXmpText($second);
+		$bytes = $heif->toBinary() . $box('uuid', BMFFFile::XmpUuid . $first);
+		$round = $this->assertFurtherCopiesAreCleaned($bytes, ['SECRET-exif2', 'SECRET-xmp2']);
+		self::assertSame(strlen($bytes), strlen($round->toBinary()), 'nothing in the file moved');
+	}
+
+	public function testWhatASecondCopyHoldsUnreadIsReportedUnderItsName()
+	{
+		$second = new EXIF();
+		$second->getIfd0()->setTagValues(EXIF::XmpTag, TIFFDataType::UByte, array_values(unpack('C*', '<x>SECRET-xmp</x>')));
+		$jpeg = $this->jpeg($this->segment(0xE1, $this->creditedExif('first', EXIF::ExifSignature)) . $this->segment(0xE1, $second->toBinary()));
+		$this->assertUnread($jpeg, ['further copy of Exif: field holding an XMP packet' => PrivacyCategory::UnreadCarrier]);
 	}
 
 	public function testMovieMetadataThatIsNotRead()

@@ -494,6 +494,28 @@ class WebPImage extends ImageFile
 	}
 
 	/**
+	 * Lists the copies of the Exif block and the XMP packet after the first of each.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
+	 *   of each, as {@see ImageFile::findFurtherCopies()} gives them.
+	 */
+	protected function findFurtherCopies(): array
+	{
+		$copies = [];
+		$seen = [];
+		foreach ($this->_riff?->getChunks() ?? [] as $index => $chunk) {
+			$type = $chunk->getType();
+			if ($type !== RIFFChunkType::Exif && $type !== RIFFChunkType::Xmp) {
+				continue;
+			}
+			if (isset($seen[$type])) {
+				$copies[$index] = [$type === RIFFChunkType::Exif ? 'Exif' : 'XMP', $chunk->getData(), fn (string $bytes) => $chunk->setData($bytes)];
+			}
+			$seen[$type] = true;
+		}
+		return $copies;
+	}
+
+	/**
 	 * Says which chunks a scrub should know of.  An `EXIF` or `XMP ` chunk after the
 	 * first, and an `EXIF` chunk that does not parse, are unread carriers; a chunk that is
 	 * neither the picture, its animation, its color profile nor one of those is a block
@@ -505,10 +527,13 @@ class WebPImage extends ImageFile
 	{
 		$unread = [];
 		$seen = [];
+		// The second copies that read are cleaned by category, and are not unread.
+		$further = array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null);
 		foreach ($this->_riff?->getChunks() ?? [] as $index => $chunk) {
 			$type = $chunk->getType();
 			if ($type === RIFFChunkType::Exif || $type === RIFFChunkType::Xmp) {
-				if (isset($seen[$type]) || ($type === RIFFChunkType::Exif && $chunk->getSize() > 0 && $this->getEXIF() === null)) {
+				$second = isset($seen[$type]) && !isset($further[$index]);
+				if ($second || ($type === RIFFChunkType::Exif && $chunk->getSize() > 0 && $this->getEXIF() === null)) {
 					$unread[$index] = ['metadata chunks not read', PrivacyCategory::UnreadCarrier, 'a second copy, or one that did not parse'];
 				}
 				$seen[$type] = true;

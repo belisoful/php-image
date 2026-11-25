@@ -1294,6 +1294,8 @@ class BMFFFile extends ImageFile
 	protected function findUnreadItems(): array
 	{
 		$unread = [];
+		// The second copies that read are cleaned by category, and are not unread.
+		$further = array_column(array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null), 3);
 		$exif = false;
 		$xmp = array_filter($this->_boxes, static fn (BMFFBox $box): bool => $box->getUserType() === self::XmpUuid) !== [];
 		foreach ($this->getItems() as $item) {
@@ -1306,11 +1308,39 @@ class BMFFFile extends ImageFile
 			} else {
 				continue;
 			}
-			if ($second && trim((string) $this->getItemData($item), "\0") !== '') {
+			if ($second && trim((string) $this->getItemData($item), "\0") !== '' && !in_array($item, $further, true)) {
 				$unread[] = $item;
 			}
 		}
 		return $unread;
+	}
+
+	/**
+	 * Lists the Exif and XMP items beside the one of each that is read: a second item,
+	 * and an XMP item in a file whose packet is read from its `uuid` box.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure, 3: BMFFItem}> The copies, as
+	 *   {@see ImageFile::findFurtherCopies()} gives them, each with its item.
+	 */
+	protected function findFurtherCopies(): array
+	{
+		$copies = [];
+		$seen = ['XMP' => array_filter($this->_boxes, static fn (BMFFBox $box): bool => $box->getUserType() === self::XmpUuid) !== []];
+		foreach ($this->getItems() as $item) {
+			$kind = $item->getType() === BMFFItem::ExifType ? 'Exif' : ($item->getIsXmp() ? 'XMP' : null);
+			if ($kind === null) {
+				continue;
+			}
+			if ($seen[$kind] ?? false) {
+				$data = (string) $this->getItemData($item);
+				// An Exif item opens with the four-byte offset of its TIFF header.
+				$skip = $kind === 'Exif' ? 4 + (int) (unpack('N', str_pad(substr($data, 0, 4), 4, "\0"))[1]) : 0;
+				$copies[] = [$kind, substr($data, $skip), function (string $bytes) use ($item, $kind): void {
+					$this->setItemData($item, ($kind === 'Exif' ? pack('N', 0) : '') . $bytes);
+				}, $item];
+			}
+			$seen[$kind] = true;
+		}
+		return $copies;
 	}
 
 	/**

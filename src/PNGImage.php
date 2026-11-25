@@ -682,6 +682,8 @@ class PNGImage extends ImageFile
 		$carrier = ['metadata chunks not read', PrivacyCategory::UnreadCarrier, 'a second copy, one that did not parse, or another tool\'s own form of a carrier'];
 		$unread = [];
 		$seen = [];
+		// The second copies that read are cleaned by category, and are not unread.
+		$further = array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null);
 		foreach ($this->_chunks as $index => $chunk) {
 			$type = $chunk->getType();
 			$key = $type;
@@ -700,12 +702,46 @@ class PNGImage extends ImageFile
 				}
 				continue;
 			}
-			if (isset($seen[$key]) || ($type === PNGChunkType::Exif && $chunk->getData() !== '' && $this->getEXIF() === null)) {
+			$second = isset($seen[$key]) && !isset($further[$index]);
+			if ($second || ($type === PNGChunkType::Exif && $chunk->getData() !== '' && $this->getEXIF() === null)) {
 				$unread[$index] = $carrier;
 			}
 			$seen[$key] = true;
 		}
 		return $unread;
+	}
+
+	/**
+	 * Lists the `eXIf` chunks and the XMP `iTXt` chunks after the first of each.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
+	 *   of each chunk, as {@see ImageFile::findFurtherCopies()} gives them.
+	 */
+	protected function findFurtherCopies(): array
+	{
+		$copies = [];
+		$seen = [];
+		$prefix = self::XmpKeyword . "\0";
+		foreach ($this->_chunks as $index => $chunk) {
+			$type = $chunk->getType();
+			$data = $chunk->getData();
+			if ($type === PNGChunkType::Exif) {
+				$kind = 'Exif';
+				$bytes = $data;
+			} elseif ($type === PNGChunkType::InternationalText && str_starts_with($data, $prefix)) {
+				$kind = 'XMP';
+				$bytes = (string) $this->iTxtText(substr($data, strlen($prefix)));
+			} else {
+				continue;
+			}
+			if (isset($seen[$kind])) {
+				$copies[$index] = [$kind, $bytes, function (string $bytes) use ($index, $kind, $prefix): void {
+					$payload = $kind === 'XMP' ? $prefix . "\x00\x00" . "\0" . "\0" . $bytes : $bytes;
+					$this->_chunks[$index] = new (static::ChunkClass)($this->_chunks[$index]->getType(), strlen($payload), 0, $payload);
+				}];
+			}
+			$seen[$kind] = true;
+		}
+		return $copies;
 	}
 
 	/**
