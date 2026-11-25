@@ -248,6 +248,12 @@ class JPEGImage extends ImageFile
 	/** @var int The length of the first image in the bytes that were read, which its entry in the index states. */
 	private int $_mpFirstLength = 0;
 
+	/**
+	 * @var array<string, string[]> The payloads of the segments a carrier was read from,
+	 *   by its kind: what is written for a carrier that still composes to the same bytes.
+	 */
+	private array $_asRead = [];
+
 	/** @var ?JFIF The parsed JFIF (APP0), or null when absent. */
 	private ?JFIF $_jfif = null;
 
@@ -1076,6 +1082,7 @@ class JPEGImage extends ImageFile
 			if ($irb !== false) {
 				$this->setPhotoshopIRB($irb);
 				$this->setIptcDirect($irb->getIPTC());
+				$this->_asRead['irb'] = $chunks['irb'];
 			}
 		}
 		if ($chunks['jumbf'] !== []) {
@@ -1339,6 +1346,7 @@ class JPEGImage extends ImageFile
 			}
 			$this->setEXIF($exif === false ? null : $exif);
 			$this->addSegment($marker, $exif === false ? 'raw' : 'exif', $exif === false ? $payload : '');
+			$this->_asRead['exif'] = [$payload];
 			return;
 		} elseif ($marker === self::APP1 && !$this->hasSegmentKind('xmp') && str_starts_with($payload, self::XMP_IDENTIFIER)) {
 			$this->setXmpText(substr($payload, strlen(self::XMP_IDENTIFIER)));
@@ -1355,6 +1363,7 @@ class JPEGImage extends ImageFile
 			}
 			$this->setMeta($meta === false ? null : $meta);
 			$this->addSegment($marker, $meta === false ? 'raw' : 'meta', $meta === false ? $payload : '');
+			$this->_asRead['meta'] = [$payload];
 			return;
 		}
 		if ($marker === self::APP0 && !$this->hasSegmentKind('jfif') && JFIF::isJFIF($payload)) {
@@ -1391,6 +1400,7 @@ class JPEGImage extends ImageFile
 			return;
 		} elseif ($marker === self::APP2 && strlen($payload) > 14 && str_starts_with($payload, static::ICC_IDENTIFIER)) {
 			$chunks['icc'][ord($payload[12])] = substr($payload, 14);
+			$this->_asRead['icc'][] = $payload;
 			if (!$this->hasSegmentKind('icc')) {
 				$this->addSegment($marker, 'icc');
 			}
@@ -1746,11 +1756,11 @@ class JPEGImage extends ImageFile
 	{
 		switch ($segment['kind']) {
 			case 'exif':
-				return $this->getEXIF() === null ? '' : $this->segmentBytes(self::APP1, $this->getEXIF()->toSegment());
+				return $this->getEXIF() === null ? '' : $this->segmentBytes(self::APP1, $this->asReadOr('exif', [$this->getEXIF()->toSegment()], $this->recomposeExif(...))[0]);
 			case 'xmp':
 				return $this->composeXmp();
 			case 'meta':
-				return $this->getMeta() === null ? '' : $this->segmentBytes(self::APP3, $this->getMeta()->toSegment());
+				return $this->getMeta() === null ? '' : $this->segmentBytes(self::APP3, $this->asReadOr('meta', [$this->getMeta()->toSegment()], $this->recomposeExif(...))[0]);
 			case 'jumbf':
 				return $this->composeJumbf();
 			case 'pictureinfo':
@@ -1829,11 +1839,49 @@ class JPEGImage extends ImageFile
 			return '';
 		}
 		$irb->setIPTC($this->getIptcDirect());
+		// Read again from the segments it came in, the block composes to nothing when it
+		// does not read and to its own segments otherwise.
+		$recompose = static fn (array $read): array => array_merge([], ...array_map(
+			static fn (PhotoshopIRB $block): array => $block->toSegments(),
+			array_filter([static::IrbClass::parse(static::IrbClass::joinSegments($read))]),
+		));
 		$out = '';
-		foreach ($irb->toSegments() as $payload) {
+		foreach ($this->asReadOr('irb', $irb->toSegments(), $recompose) as $payload) {
 			$out .= $this->segmentBytes(self::APP13, $payload);
 		}
 		return $out;
+	}
+
+	/**
+	 * Returns the payloads to write for a carrier: the ones it was read from, where it
+	 * still composes to what those compose to.  A carrier that was only read is then
+	 * written as it was, and not laid out afresh the way this library would lay it out;
+	 * one that was changed in any way composes differently, and is written as composed.
+	 * @param string $kind The kind of segment the carrier is held in.
+	 * @param string[] $composed The payloads the carrier composes to now.
+	 * @param callable $recompose Reads the payloads the carrier was read from and composes them.
+	 * @return string[] The payloads to write.
+	 */
+	protected function asReadOr(string $kind, array $composed, callable $recompose): array
+	{
+		$read = $this->_asRead[$kind] ?? [];
+		if ($read === [] || $read === $composed) {
+			return $composed;
+		}
+		return $recompose($read) === $composed ? $read : $composed;
+	}
+
+	/**
+	 * Reads an Exif or Meta segment again and composes it, for {@see asReadOr()}.
+	 * @param string[] $read The payload the block was read from.
+	 * @return string[] The payload it composes to.
+	 */
+	protected function recomposeExif(array $read): array
+	{
+		$signature = substr($read[0], 0, strlen(EXIF::ExifSignature));
+		$exif = static::ExifClass::fromTiffString(substr($read[0], strlen($signature)));
+		$exif->setSignature($signature);
+		return [$exif->toSegment()];
 	}
 
 	/**
@@ -1843,11 +1891,22 @@ class JPEGImage extends ImageFile
 	 */
 	protected function composeICC(string $profile): string
 	{
-		$chunks = str_split($profile, static::ICC_CHUNK_SIZE);
-		$total = count($chunks);
+		// Split into segments of the library's size, a profile that was only read
+		// differs from the way it came in by nothing but where it is cut.
+		$split = static function (string $profile): array {
+			$chunks = str_split($profile, static::ICC_CHUNK_SIZE);
+			return array_map(static fn (int $index): string => static::ICC_IDENTIFIER . chr($index + 1) . chr(count($chunks)) . $chunks[$index], array_keys($chunks));
+		};
+		$join = static function (array $read): string {
+			$chunks = [];
+			foreach ($read as $payload) {
+				$chunks[ord($payload[12])] = substr($payload, 14);
+			}
+			ksort($chunks);
+			return implode('', $chunks);
+		};
 		$out = '';
-		foreach ($chunks as $index => $chunk) {
-			$payload = static::ICC_IDENTIFIER . chr($index + 1) . chr($total) . $chunk;
+		foreach ($this->asReadOr('icc', $split($profile), static fn (array $read): array => $split($join($read))) as $payload) {
 			$out .= $this->segmentBytes(self::APP2, $payload);
 		}
 		return $out;
