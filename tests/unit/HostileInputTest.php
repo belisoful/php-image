@@ -643,6 +643,23 @@ class HostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertSame($long, (new BinaryReader(TestIOHelper::dataResource($long)))->readBytes(strlen($long)));
 	}
 
+	public function testAThumbnailThatClaimsTwoGigabytesIsNoThumbnail()
+	{
+		// The scan reads the thumbnail with one more seek, at the length the second
+		// directory states for it: asked of a reader that makes room before it reads, the
+		// forty bytes that are there cost two gigabytes.
+		$ifd0 = pack('v', 1) . pack('vvVV', 0x0100, 3, 1, 1) . pack('V', 26);
+		$ifd1 = pack('v', 2) . pack('vvVV', 0x0201, 4, 1, 56) . pack('vvVV', 0x0202, 4, 1, 0x7FFFFFF0) . pack('V', 0);
+		$tiff = "II*\0" . pack('V', 8) . $ifd0 . $ifd1 . str_repeat('t', 40);
+		$exif = EXIF::scanStream(TestIOHelper::dataResource($tiff));
+		self::assertNull($exif->getThumbnail());
+		self::assertSame(1, $exif->getIfd0()->getTagValue(0x0100));
+		// One that is all there is still read.
+		$tiff = substr_replace($tiff, pack('V', 40), 48, 4);
+		$exif = EXIF::scanStream(TestIOHelper::dataResource($tiff));
+		self::assertSame(str_repeat('t', 40), $exif->getThumbnail());
+	}
+
 	public function testALazyReadOfAChunkThatClaimsTwoGigabytesFails()
 	{
 		$png = "\x89PNG\r\n\x1A\n" . pack('N', 13) . 'IHDR' . pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0) . pack('N', 0)

@@ -306,6 +306,12 @@ let a small file stop a PHP process or leave data behind that the caller had rem
   That, and names and namespaces no XML can have, is refused with `\InvalidArgumentException`
   before anything is changed.
   ([php-image#4](https://github.com/belisoful/php-image/issues/4))
+- IPTC text longer than its dataset allows was cut at the byte limit, wherever in a
+  character that fell: a hundred characters of three bytes each, set as a headline of at most
+  256 bytes, were written as 256 bytes that are no longer UTF-8. Text is now cut after the
+  last whole character that fits, by `Util\MultibyteString::cut()` — a port of the PRADO
+  framework's `TMultibyteString`, which uses mbstring where it is loaded and gives the same
+  answer where it is not.
 - `save()` made its temporary file with the process's default permissions and set the
   target's afterwards, so the new content of a private file stood readable to others for as
   long as the write took; the bits are now set before the bytes are written. A write that
@@ -345,9 +351,9 @@ let a small file stop a PHP process or leave data behind that the caller had rem
 - The message for bytes in no known format named five of the eight formats that are read,
   and the factories' docblocks did not name the exception for it (`\UnexpectedValueException`).
   ([php-image#6](https://github.com/belisoful/php-image/issues/6))
-- PHPStan is clean one level above the one the project runs (level 5), after three
-  corrections: a callback named by a string, a redundant `array_values()`, and the declared
-  type of a TIFF field's deferred strips.
+- PHPStan runs at level 5, one above where it stood, after three corrections: a callback
+  named by a string, a redundant `array_values()`, and the declared type of a TIFF field's
+  deferred strips.
   ([php-image#6](https://github.com/belisoful/php-image/issues/6))
 - CI: the actions are pinned to the commit of a release, the workflow's token can read the
   repository and nothing more, and the style and analysis tools are pinned to their major
