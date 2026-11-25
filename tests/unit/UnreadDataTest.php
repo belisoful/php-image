@@ -190,6 +190,37 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertStringStartsWith('1 segment, ', $report['Exif segments not read']);
 	}
 
+	public function testJpegSegmentsOfAKindReadOnceAreNotReadASecondTime()
+	{
+		$jfif = "JFIF\0\x01\x02\x00\x00\x01\x00\x01\x00\x00";
+		$iptc = fn (string $caption): string => "Photoshop 2.5\0" . $this->resource(0x0404, "\x1C\x02\x78" . pack('n', strlen($caption)) . $caption);
+		$jpeg = $this->jpeg(
+			$this->segment(0xE0, $jfif)
+			. $this->segment(0xE0, $jfif . 'SECRET-jfif2')
+			. $this->segment(0xE0, "JFXX\0\x13\x01\x01\x10\x20\x30")
+			. $this->segment(0xE0, "JFXX\0\x13\x01\x01SECRET-jfxx2")
+			. $this->segment(0xE0, "AVI1\0SECRET-app0")
+			. $this->segment(0xE1, "http://ns.example.com/\0SECRET-app1")
+			. $this->segment(0xEC, "[picture info]\r\nResolution=1\r\n")
+			. $this->segment(0xEC, "[picture info]\r\nSECRET-info2=1\r\n")
+			. $this->segment(0xEC, "Ducky\0SECRET-ducky")
+			. $this->segment(0xED, $iptc('first'))
+			. $this->segment(0xED, $iptc('SECRET-iptc2')),
+		);
+		$this->assertUnread($jpeg, [
+			'JFIF segments not read' => PrivacyCategory::UnreadCarrier,
+			'application segments of unknown purpose' => PrivacyCategory::UnknownBlock,
+			'picture information segments not read' => PrivacyCategory::UnreadCarrier,
+			'IPTC segments not read' => PrivacyCategory::UnreadCarrier,
+		]);
+
+		$report = JPEGImage::fromString($jpeg)->getUnreadData();
+		self::assertStringStartsWith('2 segments, ', $report['JFIF segments not read']);
+		self::assertStringStartsWith('3 segments, ', $report['application segments of unknown purpose']);
+		self::assertStringStartsWith('1 segment, ', $report['picture information segments not read']);
+		self::assertStringStartsWith('1 segment, ', $report['IPTC segments not read']);
+	}
+
 	/**
 	 * Builds a Photoshop resource with no name.
 	 * @param int $id The resource id.
@@ -1050,6 +1081,37 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$second->getIfd0()->setTagValues(EXIF::XmpTag, TIFFDataType::UByte, array_values(unpack('C*', '<x>SECRET-xmp</x>')));
 		$jpeg = $this->jpeg($this->segment(0xE1, $this->creditedExif('first', EXIF::ExifSignature)) . $this->segment(0xE1, $second->toBinary()));
 		$this->assertUnread($jpeg, ['other Exif: field holding an XMP packet' => PrivacyCategory::UnreadCarrier]);
+	}
+
+	public function testMovieMetadataInBoxesOfTheLongSizeFormIsCleanedTheSame()
+	{
+		$box = [ContainerFixtures::class, 'box'];
+		// The same boxes with their size in eight bytes after the type, which any box may use.
+		$long = static fn (string $type, string $payload): string => pack('N', 1) . $type . pack('J', 16 + strlen($payload)) . $payload;
+		$handler = $box('hdlr', str_repeat("\0", 8) . 'mdta' . str_repeat("\0", 13));
+		$keyed = $long('meta', $handler
+			. $box('keys', pack('NN', 0, 2) . $box('mdta', 'com.apple.quicktime.location.ISO6709') . $box('mdta', 'com.apple.quicktime.live-photo.auto'))
+			. $box('ilst', $box(pack('N', 1), $box('data', pack('NN', 1, 0) . 'SECRET-keyedloc')) . $box(pack('N', 2), $box('data', pack('NN', 1, 0) . 'KEEP-live'))));
+		$atom = $long("\xA9xyz", pack('nn', 12, 0) . 'SECRET-track');
+		$movie = $box('ftyp', 'qt  ' . pack('N', 0) . 'qt  ')
+			. $box('moov', $box('mvhd', str_repeat("\0", 100)) . $keyed . $box('trak', $box('tkhd', str_repeat("\0", 84)) . $box('udta', $atom)))
+			. $box('mdat', str_repeat("\x11", 32));
+
+		$file = BMFFFile::fromString($movie);
+		self::assertSame(
+			['com.apple.quicktime.location.ISO6709' => 'SECRET-keyedloc', 'com.apple.quicktime.live-photo.auto' => 'KEEP-live'],
+			$file->getKeyedMetadata(),
+		);
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(2, $file->clearPrivateData(PrivacyCategory::Location));
+		$out = $file->toBinary();
+		self::assertSame(strlen($movie), strlen($out), 'the media after the movie box has not moved');
+		self::assertStringNotContainsString('SECRET-', $out);
+		// The atom is free space of the length it had, in the size form it had.
+		self::assertStringContainsString(pack('N', 1) . 'free' . pack('J', strlen($atom)) . str_repeat("\0", 16), $out);
+		$round = BMFFFile::fromString($out);
+		self::assertSame(['com.apple.quicktime.live-photo.auto' => 'KEEP-live'], $round->getKeyedMetadata());
+		self::assertSame(0, $round->clearPrivateData());
 	}
 
 	public function testMovieMetadataIsCleanedByCategory()
