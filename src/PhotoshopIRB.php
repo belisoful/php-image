@@ -10,7 +10,9 @@
 
 namespace Belisoful\Image;
 
+use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\IPTC;
+use Belisoful\Image\Meta\XMP;
 
 /**
  * PhotoshopIRB class.
@@ -49,6 +51,18 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	public const IptcClass = IPTC::class;
 
 	/**
+	 * @var class-string<EXIF> The class created for the copy of the Exif block.
+	 *   A subclass names its own here to have that created instead.
+	 */
+	public const ExifClass = EXIF::class;
+
+	/**
+	 * @var class-string<XMP> The class created for the copy of the XMP packet.
+	 *   A subclass names its own here to have that created instead.
+	 */
+	public const XmpClass = XMP::class;
+
+	/**
 	 * @var class-string<PhotoshopResource> The class created for Photoshop resources.
 	 *   A subclass names its own here to have that created instead.
 	 */
@@ -67,10 +81,13 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	 * @var int[] The resources that hold a copy of another carrier: the Exif block in two
 	 *   parts (0x0422, 0x0423) and the XMP packet (0x0424).
 	 */
-	public const CarrierCopyResources = [0x0422, 0x0423, 0x0424];
+	public const CarrierCopyResources = [PhotoshopResource::ExifData, PhotoshopResource::ExifData3, PhotoshopResource::XmpPacket];
 
 	/** @var PhotoshopResource[] The resources, in file order. */
 	private array $_resources = [];
+
+	/** @var int How many carriers this one lies inside: 0 for one a container holds. */
+	private int $_nestingDepth = 0;
 
 	/**
 	 * Indicates whether a payload is a Photoshop APP13 block or bare 8BIM data.
@@ -249,6 +266,113 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	}
 
 	/**
+	 * Returns the copy of the Exif block Photoshop keeps (resource 0x0422).
+	 * @return ?EXIF The Exif, or null when absent or not a TIFF structure.
+	 */
+	public function getEXIF(): ?EXIF
+	{
+		$resource = $this->getResource(PhotoshopResource::ExifData);
+		if ($resource === null) {
+			return null;
+		}
+		try {
+			$exif = static::ExifClass::fromTiffString($resource->getData());
+		} catch (\UnexpectedValueException $e) {
+			return null;
+		}
+		$exif->setIsTiffFile(false);
+		$exif->setNestingDepth($this->_nestingDepth + 1);
+		return $exif;
+	}
+
+	/**
+	 * Sets (or removes, when null) the copy of the Exif block, stored as its TIFF
+	 * structure without a segment signature.
+	 * @param ?EXIF $exif The Exif, or null to remove the resource.
+	 */
+	public function setEXIF(?EXIF $exif): void
+	{
+		if ($exif === null) {
+			$this->removeResource(PhotoshopResource::ExifData);
+			return;
+		}
+		$signature = $exif->getSignature();
+		$exif->setSignature('');
+		$data = $exif->toBinary();
+		$exif->setSignature($signature);
+		$this->setResource(new (static::ResourceClass)(PhotoshopResource::ExifData, $data, (string) $this->getResource(PhotoshopResource::ExifData)?->getName()));
+	}
+
+	/**
+	 * Returns the copy of the XMP packet Photoshop keeps (resource 0x0424).
+	 * @return ?XMP The XMP, or null when absent or unparsable.
+	 */
+	public function getXMP(): ?XMP
+	{
+		$resource = $this->getResource(PhotoshopResource::XmpPacket);
+		if ($resource === null) {
+			return null;
+		}
+		$xmp = static::XmpClass::parse($resource->getData());
+		return $xmp === false ? null : $xmp;
+	}
+
+	/**
+	 * Sets (or removes, when null) the copy of the XMP packet.
+	 * @param ?XMP $xmp The XMP, or null to remove the resource.
+	 */
+	public function setXMP(?XMP $xmp): void
+	{
+		if ($xmp === null) {
+			$this->removeResource(PhotoshopResource::XmpPacket);
+			return;
+		}
+		$this->setResource(new (static::ResourceClass)(PhotoshopResource::XmpPacket, $xmp->toPacketText(), (string) $this->getResource(PhotoshopResource::XmpPacket)?->getName()));
+	}
+
+	/**
+	 * Returns how many carriers this one lies inside.
+	 * @return int The depth: 0 for a block a container holds, 1 for one held as a field
+	 *   of an Exif block, and so on.
+	 */
+	public function getNestingDepth(): int
+	{
+		return $this->_nestingDepth;
+	}
+
+	/**
+	 * States how many carriers this one lies inside, for a holder that knows: the Exif
+	 * block that reads its Photoshop field says so.
+	 * @param int $value The depth, 0 or more.
+	 */
+	public function setNestingDepth(int $value): void
+	{
+		$this->_nestingDepth = max(0, $value);
+	}
+
+	/**
+	 * Reads the copies of other carriers the block holds.  An Exif block can hold a
+	 * Photoshop resource block that holds another Exif block, without end, so the copy
+	 * of the Exif block is read only down to {@see ImageFile::MaxCarrierDepth}; an XMP
+	 * packet holds no carriers and is read at any depth.
+	 * @return array<string, array{0: null|EXIF|XMP, 1: \Closure}> By the name of each copy
+	 *   the block has: the carrier read from it (null where it does not read as one, or
+	 *   lies too deep), and a function that writes a carrier back.
+	 */
+	protected function findNestedCarriers(): array
+	{
+		$found = [];
+		if ($this->getResource(PhotoshopResource::ExifData) !== null) {
+			$tooDeep = $this->_nestingDepth >= ImageFile::MaxCarrierDepth;
+			$found['copy of Exif'] = [$tooDeep ? null : $this->getEXIF(), $this->setEXIF(...)];
+		}
+		if ($this->getResource(PhotoshopResource::XmpPacket) !== null) {
+			$found['copy of XMP'] = [$this->getXMP(), $this->setXMP(...)];
+		}
+		return $found;
+	}
+
+	/**
 	 * Reports where the IPTC record set the block holds departs from IIM.  The resources
 	 * themselves have no form to depart from: each is its id, its name and its bytes.
 	 * @param int $types The {@see ConformanceCategory} flags to report. Default {@see ConformanceCategory::All}.
@@ -306,7 +430,8 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 
 	/**
 	 * Reports the resources a scrub does not look inside ({@see findUnreadResources()}),
-	 * and what the embedded IPTC record set reports of its own.
+	 * and what the carriers the block holds report of their own: the copies of the Exif
+	 * block and the XMP packet, each under its name, and the IPTC record set.
 	 * @param int $types The {@see PrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name.
 	 */
@@ -318,6 +443,11 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 				$unread[$name] = $what;
 			}
 		}
+		foreach ($this->findNestedCarriers() as $name => [$carrier]) {
+			foreach ($carrier?->getUnreadData($types) ?? [] as $inner => $what) {
+				$unread["$name: $inner"] = $what;
+			}
+		}
 		foreach ($this->getIPTC()?->getUnreadData($types) ?? [] as $name => $what) {
 			$unread["IPTC $name"] = $what;
 		}
@@ -325,10 +455,10 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	}
 
 	/**
-	 * Finds the resources this class does not read: the copies of the Exif block and the
-	 * XMP packet that Photoshop keeps here, which their own classes are not asked to
-	 * clean; a resource that repeats the id of an earlier one, where only the first is
-	 * ever read; and a resource with an id this library has no name for.
+	 * Finds the resources this class does not read: a copy of the Exif block or the XMP
+	 * packet that does not read as one or lies too deep, and the second Exif resource,
+	 * which has no form to read; a resource that repeats the id of an earlier one, where
+	 * only the first is ever read; and a resource with an id this library has no name for.
 	 * @return array<string, array{0: int, 1: string, 2: int[]}> By name: the
 	 *   {@see PrivacyCategory::Unread} flag, what it is and how much, and the places of
 	 *   the resources in the list.
@@ -336,17 +466,23 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	protected function findUnreadResources(): array
 	{
 		$kinds = [
-			'copies of Exif and XMP' => [PrivacyCategory::UnreadCarrier, 'a carrier held a second time, which is not cleaned by category', []],
+			'copies of Exif and XMP' => [PrivacyCategory::UnreadCarrier, 'a carrier held a second time, which does not read as one', []],
 			'resources that repeat an id' => [PrivacyCategory::UnreadCarrier, 'only the first of an id is read', []],
 			'resources with no known purpose' => [PrivacyCategory::UnknownBlock, 'an id this library has no name for', []],
 		];
+		$read = [];
+		foreach ($this->findNestedCarriers() as $name => [$carrier]) {
+			$read[$name === 'copy of Exif' ? PhotoshopResource::ExifData : PhotoshopResource::XmpPacket] = $carrier !== null;
+		}
 		$seen = [];
 		foreach ($this->_resources as $index => $resource) {
 			$id = $resource->getId();
 			if (isset($seen[$id])) {
 				$kinds['resources that repeat an id'][2][] = $index;
 			} elseif (in_array($id, self::CarrierCopyResources, true)) {
-				$kinds['copies of Exif and XMP'][2][] = $index;
+				if (!($read[$id] ?? false)) {
+					$kinds['copies of Exif and XMP'][2][] = $index;
+				}
 			} elseif (PhotoshopResourceNames::nameOf($id) === null) {
 				$kinds['resources with no known purpose'][2][] = $index;
 			}
@@ -365,10 +501,11 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	/**
 	 * Removes identifying information from the resource block by category: the caption,
 	 * copyright and URL resources, the version info, and the embedded thumbnails — and
-	 * scrubs the embedded IPTC record set with the same flags, so it is redacted rather
-	 * than dropped.  Layout, resolution, guide, and colour resources are left.
+	 * scrubs the embedded IPTC record set and the copies of the Exif block and the XMP
+	 * packet with the same flags, so each is redacted rather than dropped.  Layout,
+	 * resolution, guide, and colour resources are left.
 	 * @param int $types The {@see PrivacyCategory} flags to remove. Default {@see PrivacyCategory::All}.
-	 * @return int The number of resources and IPTC datasets removed.
+	 * @return int The number of resources removed, with what was removed from the carriers they hold.
 	 */
 	public function clearPrivateData(int $types = PrivacyCategory::All): int
 	{
@@ -381,6 +518,13 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 			}
 		}
 		$this->_resources = array_values(array_diff_key($this->_resources, $unread));
+		foreach ($this->findNestedCarriers() as [$carrier, $set]) {
+			$count = $carrier === null ? 0 : $carrier->clearPrivateData($types);
+			if ($count > 0) {
+				$set($carrier);
+				$removed += $count;
+			}
+		}
 		foreach (self::PrivacyResources as $flag => $ids) {
 			if (($types & $flag) === 0) {
 				continue;

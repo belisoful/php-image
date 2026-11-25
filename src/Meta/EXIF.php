@@ -12,6 +12,7 @@ namespace Belisoful\Image\Meta;
 
 use Belisoful\Image\ConformableInterface;
 use Belisoful\Image\ConformanceCategory;
+use Belisoful\Image\ImageFile;
 use Belisoful\Image\PrivacyScrubbableInterface;
 use Belisoful\Image\PhotoshopIRB;
 use Belisoful\Image\PrivacyCategory;
@@ -147,6 +148,9 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 
 	/** @var ?bool Whether a holder said this is the directory of a TIFF file; null to tell by the first directory. */
 	private ?bool $_isTiffFile = null;
+
+	/** @var int How many carriers this one lies inside: 0 for one a container holds. */
+	private int $_nestingDepth = 0;
 
 	/** @var ?string The original TIFF bytes the EXIF was parsed from, for makernote decoding. */
 	private ?string $_rawTiff = null;
@@ -904,7 +908,11 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			return null;
 		}
 		$irb = static::IrbClass::parse($data);
-		return $irb === false ? null : $irb;
+		if ($irb === false) {
+			return null;
+		}
+		$irb->setNestingDepth($this->_nestingDepth + 1);
+		return $irb;
 	}
 
 	/**
@@ -1263,48 +1271,82 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	];
 
 	/**
-	 * Reports the carriers held as fields of the first directory that this class does not
-	 * clean: an XMP packet, an IPTC record set and a Photoshop resource block.  In a TIFF
-	 * file those fields are the file's carriers and the container reads and cleans each;
-	 * in an Exif block inside another format nothing reads them, and each may hold
-	 * everything its kind holds.
+	 * Reports what the carriers held as fields of the first directory hold unread: an XMP
+	 * packet, an IPTC record set and a Photoshop resource block.  In a TIFF file those
+	 * fields are the file's carriers and the container answers for each.  In an Exif
+	 * block inside another format this class reads them: one that reads reports what it
+	 * holds unread itself, under the name of its field, and one that does not read is
+	 * reported whole.
 	 * @param int $types The {@see PrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name.
 	 */
 	public function getUnreadData(int $types = PrivacyCategory::Unread): array
 	{
 		$unread = [];
-		foreach ($this->findUnreadCarriers() as $name => $tag) {
-			if ($types & PrivacyCategory::UnreadCarrier) {
-				$unread[$name] = sprintf('%d bytes held as a field of the Exif block, where nothing reads it', strlen($this->tagBytes($tag)));
+		foreach ($this->findNestedCarriers() as $name => [$tag, $carrier]) {
+			if ($carrier === null) {
+				if ($types & PrivacyCategory::UnreadCarrier) {
+					$unread[$name] = sprintf('%d bytes held as a field of the Exif block, which do not read as one or lie too deep to be read', strlen($this->tagBytes($tag)));
+				}
+				continue;
+			}
+			foreach ($carrier->getUnreadData($types) as $inner => $what) {
+				$unread["$name: $inner"] = $what;
 			}
 		}
 		return $unread;
 	}
 
 	/**
-	 * Finds the carriers held as fields of an Exif block ({@see getUnreadData()}).
-	 * @return array<string, TIFFTag> The fields, by the name of what each holds; none for
-	 *   the directory of a TIFF file.
+	 * Finds the carriers held as fields of an Exif block and reads each.  A Photoshop
+	 * resource block can hold an Exif block that holds another, without end, so one is
+	 * read only down to {@see ImageFile::MaxCarrierDepth}; an XMP packet and an IPTC
+	 * record set hold no carriers and are read at any depth.
+	 * @return array<string, array{0: TIFFTag, 1: null|IPTC|PhotoshopIRB|XMP, 2: \Closure}> By
+	 *   the name of what each field holds: the field, the carrier read from it (null where
+	 *   it does not read as one, or lies too deep), and a function that writes a carrier
+	 *   back to the field or, given null, removes the field.  None for the directory of a
+	 *   TIFF file.
 	 */
-	protected function findUnreadCarriers(): array
+	protected function findNestedCarriers(): array
 	{
 		if ($this->describesTiffFile()) {
 			return [];
 		}
-		$found = [];
 		$fields = [
-			'field holding an XMP packet' => self::XmpTag,
-			'field holding an IPTC record set' => self::IptcTag,
-			'field holding a Photoshop resource block' => self::IrbTag,
+			'field holding an XMP packet' => [self::XmpTag, $this->getXMP(...), $this->setXMP(...)],
+			'field holding an IPTC record set' => [self::IptcTag, $this->getIPTC(...), $this->setIPTC(...)],
+			'field holding a Photoshop resource block' => [self::IrbTag, $this->getIRB(...), $this->setIRB(...)],
 		];
-		foreach ($fields as $name => $id) {
+		$found = [];
+		foreach ($fields as $name => [$id, $get, $set]) {
 			$tag = $this->_tiff->getIfd(0)?->getTag($id);
 			if ($tag !== null) {
-				$found[$name] = $tag;
+				$tooDeep = $id === self::IrbTag && $this->_nestingDepth >= ImageFile::MaxCarrierDepth;
+				$found[$name] = [$tag, $tooDeep ? null : $get(), $set];
 			}
 		}
 		return $found;
+	}
+
+	/**
+	 * Returns how many carriers this one lies inside.
+	 * @return int The depth: 0 for an Exif block a container holds, 1 for one held by a
+	 *   Photoshop resource block, and so on.
+	 */
+	public function getNestingDepth(): int
+	{
+		return $this->_nestingDepth;
+	}
+
+	/**
+	 * States how many carriers this one lies inside, for a holder that knows: the
+	 * Photoshop resource block that reads its copy of the Exif block says so.
+	 * @param int $value The depth, 0 or more.
+	 */
+	public function setNestingDepth(int $value): void
+	{
+		$this->_nestingDepth = max(0, $value);
 	}
 
 	/**
@@ -1325,7 +1367,10 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	 * rather than a person (exposure, colour, dimensions) are untouched.  A tag that is
 	 * absent is simply skipped; the method never fails.
 	 *
-	 * This clears the EXIF block only.  A container's other carriers — XMP, IPTC, the
+	 * An Exif block inside another format can hold an XMP packet, an IPTC record set and
+	 * a Photoshop resource block as fields of its own; each is cleaned with the same flags
+	 * and written back, and one that does not read is removed whole under
+	 * {@see PrivacyCategory::UnreadCarrier}.  A container's other carriers — its XMP, IPTC,
 	 * Photoshop IRB, and a JPEG's comment — can hold the same facts and are the caller's
 	 * to clear.
 	 * @param int $types The {@see PrivacyCategory} flags to remove. Default {@see PrivacyCategory::All}.
@@ -1334,10 +1379,19 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	public function clearPrivateData(int $types = PrivacyCategory::All): int
 	{
 		$removed = 0;
-		if ($types & PrivacyCategory::UnreadCarrier) {
-			foreach ($this->findUnreadCarriers() as $tag) {
-				$this->getIfd0()->removeTag($tag->getId());
-				$removed++;
+		foreach ($this->findNestedCarriers() as [$tag, $carrier, $set]) {
+			if ($carrier === null) {
+				if ($types & PrivacyCategory::UnreadCarrier) {
+					$this->getIfd0()->removeTag($tag->getId());
+					$removed++;
+				}
+				continue;
+			}
+			$count = $carrier->clearPrivateData($types);
+			if ($count > 0) {
+				// A record set or a resource block left holding nothing is no field at all.
+				$set($carrier instanceof \Countable && count($carrier) === 0 ? null : $carrier);
+				$removed += $count;
 			}
 		}
 

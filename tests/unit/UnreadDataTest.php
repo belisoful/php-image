@@ -189,23 +189,97 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertStringStartsWith('1 segment, ', $report['Exif segments not read']);
 	}
 
-	public function testAnExifBlockInAJpegHoldsCarriersNothingReads()
+	/**
+	 * Builds a Photoshop resource with no name.
+	 * @param int $id The resource id.
+	 * @param string $data The resource bytes.
+	 * @return string The resource.
+	 */
+	private function resource(int $id, string $data): string
+	{
+		return '8BIM' . pack('n', $id) . "\0\0" . pack('N', strlen($data)) . $data . (strlen($data) & 1 ? "\0" : '');
+	}
+
+	/**
+	 * Builds an XMP packet that names a creator and states an orientation.
+	 * @param string $creator The marker.
+	 * @return XMP The packet.
+	 */
+	private function creditedPacket(string $creator): XMP
+	{
+		$xmp = new XMP();
+		$xmp->setProperty(XMP::NS_DC, 'creator', [$creator]);
+		$xmp->setProperty(XMP::NS_TIFF, 'Orientation', '1');
+		return $xmp;
+	}
+
+	public function testAnExifBlockInAJpegHoldsCarriersThatAreCleanedByCategory()
 	{
 		// An XMP packet, an IPTC record set and a Photoshop block as fields of the Exif
-		// block: in a TIFF file they are the file's carriers, here they are plain values.
+		// block: in a TIFF file they are the file's carriers, here the block answers for them.
+		$exif = new EXIF();
+		$exif->setValueByName('Artist', 'SECRET-artist');
+		$exif->setXMP($this->creditedPacket('SECRET-xmpauthor'));
+		$exif->getIfd0()->setTagValues(EXIF::IptcTag, TIFFDataType::Undefined, "\x1C\x02\x50\x00\x11SECRET-iptcauthor" . "\x1C\x02\x83\x00\x01L");
+		$exif->setIrbData($this->resource(PhotoshopResource::Url, 'SECRET-irburl') . $this->resource(PhotoshopResource::ResolutionInfo, str_repeat("\0", 16)));
+		$jpeg = $this->jpeg($this->segment(0xE1, $exif->toBinary()));
+
+		// Each reads, so nothing is reported, and a scrub of another category finds nothing.
+		self::assertSame([], JPEGImage::fromString($jpeg)->getUnreadData());
+		$file = JPEGImage::fromString($jpeg);
+		self::assertSame(0, $file->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame($jpeg, $file->toBinary());
+
+		// The category asked for is taken out of each, and what describes the picture stays.
+		$file = JPEGImage::fromString($jpeg);
+		self::assertSame(4, $file->clearPrivateData(PrivacyCategory::Author));
+		$out = $file->toBinary();
+		self::assertStringNotContainsString('SECRET', $out);
+		$read = JPEGImage::fromString($out)->getEXIF();
+		self::assertNull($read->getXMP()->getProperty(XMP::NS_DC, 'creator'));
+		self::assertSame('1', $read->getXMP()->getProperty(XMP::NS_TIFF, 'Orientation'));
+		self::assertSame(['2#131'], $read->getIPTC()->getKeys());
+		self::assertNull($read->getIRB()->getResource(PhotoshopResource::Url));
+		self::assertNotNull($read->getIRB()->getResource(PhotoshopResource::ResolutionInfo));
+		$this->assertUnread($jpeg, []);
+
+		// A record set or a resource block left holding nothing is no field at all.
+		$exif = new EXIF();
+		$exif->getIfd0()->setTagValues(EXIF::IptcTag, TIFFDataType::Undefined, "\x1C\x02\x50\x00\x06author");
+		$exif->setIrbData($this->resource(PhotoshopResource::Url, 'https://example.org/'));
+		self::assertSame(2, $exif->clearPrivateData(PrivacyCategory::Author));
+		self::assertFalse($exif->getIfd0()->hasTag(EXIF::IptcTag));
+		self::assertFalse($exif->getIfd0()->hasTag(EXIF::IrbTag));
+
+		// What a carrier that reads holds unread is reported under the name of its field.
+		$exif = new EXIF();
+		$exif->getIfd0()->setTagValues(EXIF::IptcTag, TIFFDataType::Undefined, "\x1C\x02\x83\x00\x01L" . "\x1C\x02\x63\x00\x0ESECRET-dataset");
+		$exif->setIrbData($this->resource(PhotoshopResource::ResolutionInfo, str_repeat("\0", 16)) . $this->resource(0x0FA5, 'SECRET-plugin'));
+		$this->assertUnread($this->jpeg($this->segment(0xE1, $exif->toBinary())), [
+			'EXIF field holding an IPTC record set: datasets with no definition' => PrivacyCategory::UnknownBlock,
+			'EXIF field holding a Photoshop resource block: resources with no known purpose' => PrivacyCategory::UnknownBlock,
+		]);
+	}
+
+	public function testAnExifBlockInAJpegHoldsCarriersThatDoNotRead()
+	{
+		// Bytes where a packet, a record set and a resource block belong: nothing in them
+		// can be cleaned by category, so each is reported, and removed whole when asked.
 		$exif = new EXIF();
 		$exif->setValueByName('Artist', 'someone');
 		$ifd0 = $exif->getIfd0();
 		$ifd0->setTagValues(EXIF::XmpTag, TIFFDataType::UByte, array_values(unpack('C*', '<x>SECRET-xmp</x>')));
-		$ifd0->setTagValues(EXIF::IptcTag, TIFFDataType::Undefined, "\x1C\x02\x50\x00\x0BSECRET-iptc");
-		$ifd0->setTagValues(EXIF::IrbTag, TIFFDataType::Undefined, "8BIM\x04\x0B\0\0\0\0\0\x0ASECRET-irb");
+		$ifd0->setTagValues(EXIF::IptcTag, TIFFDataType::Undefined, 'SECRET-iptc is no record set');
+		$ifd0->setTagValues(EXIF::IrbTag, TIFFDataType::Undefined, 'SECRET-irb is no resource block');
 		self::assertSame(
 			['field holding an XMP packet', 'field holding an IPTC record set', 'field holding a Photoshop resource block'],
 			array_keys($exif->getUnreadData()),
 		);
-		self::assertSame('17 bytes held as a field of the Exif block, where nothing reads it', $exif->getUnreadData()['field holding an XMP packet']);
+		self::assertSame(
+			'17 bytes held as a field of the Exif block, which do not read as one or lie too deep to be read',
+			$exif->getUnreadData()['field holding an XMP packet'],
+		);
 		self::assertSame([], $exif->getUnreadData(PrivacyCategory::UnknownBlock | PrivacyCategory::TrailingData));
-		$exif->setSignature(EXIF::ExifSignature);
 		$this->assertUnread($this->jpeg($this->segment(0xE1, $exif->toBinary())), [
 			'EXIF field holding an XMP packet' => PrivacyCategory::UnreadCarrier,
 			'EXIF field holding an IPTC record set' => PrivacyCategory::UnreadCarrier,
@@ -214,12 +288,121 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 
 		// The same fields in a TIFF file are read by the file, and are not reported.
 		$tiff = new TIFFImage();
-		$tiff->setXmpText($this->packet());
-		self::assertSame([], TIFFImage::fromString($tiff->toBinary())->getUnreadData());
+		$tiff->setXmpText('<x>not a packet</x>');
 		self::assertSame([], $tiff->getEXIF()->getUnreadData());
+		self::assertSame(0, $tiff->getEXIF()->clearPrivateData());
 		$directory = $tiff->getEXIF();
 		$directory->setIsTiffFile(null);   // told by nobody, it has no strips to tell by
 		self::assertSame(['field holding an XMP packet'], array_keys($directory->getUnreadData()));
+	}
+
+	public function testCarriersInsideCarriersAreReadOnlySoDeep()
+	{
+		// A resource block can hold an Exif block that holds a resource block, and so on
+		// for as long as the file is: the third is not opened, and is reported instead.
+		$inner = new EXIF();
+		$inner->setValueByName('Artist', 'SECRET-innerartist');
+		$inner->setIrbData($this->resource(PhotoshopResource::Url, 'SECRET-deepurl'));
+		$inner->setSignature('');
+		$outer = new EXIF();
+		$outer->setIrbData($this->resource(PhotoshopResource::ExifData, $inner->toBinary()));
+		$bytes = $outer->toBinary();
+
+		$exif = EXIF::fromSegment($bytes);
+		self::assertSame([0, 1, 2], [$exif->getNestingDepth(), $exif->getIRB()->getNestingDepth(), $exif->getIRB()->getEXIF()->getNestingDepth()]);
+		$name = 'field holding a Photoshop resource block: copy of Exif: field holding a Photoshop resource block';
+		self::assertSame([$name], array_keys($exif->getUnreadData()));
+		self::assertSame([], $exif->getUnreadData(PrivacyCategory::UnknownBlock));
+		self::assertSame(1, $exif->clearPrivateData(PrivacyCategory::Author));
+		self::assertStringNotContainsString('SECRET-innerartist', $exif->toBinary());
+		self::assertStringContainsString('SECRET-deepurl', $exif->toBinary());
+		self::assertSame(1, $exif->clearPrivateData(PrivacyCategory::UnreadCarrier));
+		self::assertStringNotContainsString('SECRET', $exif->toBinary());
+		self::assertSame([], $exif->getUnreadData());
+		$this->assertUnread($this->jpeg($this->segment(0xE1, $bytes)), ['EXIF ' . $name => PrivacyCategory::UnreadCarrier]);
+
+		// The same from the other end: a block, an Exif block, a block, and a copy too deep.
+		$deep = new EXIF();
+		$deep->setValueByName('Artist', 'SECRET-deepartist');
+		$deep->setSignature('');
+		$middle = new EXIF();
+		$middle->setIrbData($this->resource(PhotoshopResource::ExifData, $deep->toBinary()) . $this->resource(PhotoshopResource::Url, 'SECRET-midurl'));
+		$middle->setSignature('');
+		$block = $this->resource(PhotoshopResource::ExifData, $middle->toBinary());
+		$irb = PhotoshopIRB::parse($block);
+		$name = 'copy of Exif: field holding a Photoshop resource block: copies of Exif and XMP';
+		self::assertSame([$name], array_keys($irb->getUnreadData()));
+		self::assertSame(1, $irb->clearPrivateData(PrivacyCategory::Author));
+		self::assertStringNotContainsString('SECRET-midurl', $irb->toBinary());
+		self::assertStringContainsString('SECRET-deepartist', $irb->toBinary());
+		self::assertSame(1, $irb->clearPrivateData(PrivacyCategory::UnreadCarrier));
+		self::assertStringNotContainsString('SECRET', $irb->toBinary());
+		$this->assertUnread($this->jpeg($this->segment(0xED, PhotoshopIRB::Signature . $block)), ['PhotoshopIRB ' . $name => PrivacyCategory::UnreadCarrier]);
+
+		// A depth below none is none.
+		$irb->setNestingDepth(-3);
+		$exif->setNestingDepth(-3);
+		self::assertSame([0, 0], [$irb->getNestingDepth(), $exif->getNestingDepth()]);
+	}
+
+	public function testCopiesOfExifAndXmpInAPhotoshopBlockAreCleanedByCategory()
+	{
+		$copy = new EXIF();
+		$copy->setValueByName('Artist', 'SECRET-exifcopy');
+		$copy->setValueByName('Orientation', 1);
+		$copy->setSignature('');
+		$block = $this->resource(PhotoshopResource::ExifData, $copy->toBinary())
+			. $this->resource(PhotoshopResource::XmpPacket, $this->creditedPacket('SECRET-xmpcopy')->toPacketText())
+			. $this->resource(PhotoshopResource::ExifData3, 'SECRET-exif3');
+		$irb = PhotoshopIRB::parse($block);
+
+		// The two that read are not reported; the third has no form to read.
+		self::assertSame(['copies of Exif and XMP'], array_keys($irb->getUnreadData()));
+		self::assertStringStartsWith('1 of them, 12 bytes:', $irb->getUnreadData()['copies of Exif and XMP']);
+		self::assertSame('SECRET-exifcopy', $irb->getEXIF()->getValueByName('Artist'));
+		self::assertSame(['SECRET-xmpcopy'], $irb->getXMP()->getProperty(XMP::NS_DC, 'creator'));
+		self::assertSame(0, $irb->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame($block, $irb->toBinary());
+		self::assertSame(2, $irb->clearPrivateData(PrivacyCategory::Author));
+		self::assertStringNotContainsString('SECRET-exifcopy', $irb->toBinary());
+		self::assertStringNotContainsString('SECRET-xmpcopy', $irb->toBinary());
+		self::assertStringContainsString('SECRET-exif3', $irb->toBinary());
+		self::assertSame(1, $irb->getEXIF()->getValueByName('Orientation'));
+		self::assertSame('1', $irb->getXMP()->getProperty(XMP::NS_TIFF, 'Orientation'));
+		$this->assertUnread($this->jpeg($this->segment(0xED, PhotoshopIRB::Signature . $block)), [
+			'PhotoshopIRB copies of Exif and XMP' => PrivacyCategory::UnreadCarrier,
+		]);
+
+		// The copies are set and removed like any other carrier: the Exif block as its
+		// TIFF structure alone, and a resource that had a name keeps it.
+		$irb = PhotoshopIRB::parse($this->resource(PhotoshopResource::ResolutionInfo, str_repeat("\0", 16)));
+		self::assertNull($irb->getEXIF());
+		self::assertNull($irb->getXMP());
+		$exif = new EXIF();
+		$exif->setValueByName('Artist', 'someone');
+		$irb->setEXIF($exif);
+		self::assertSame(EXIF::ExifSignature, $exif->getSignature());
+		self::assertMatchesRegularExpression('/^(II\*\0|MM\0\*)/', $irb->getResource(PhotoshopResource::ExifData)->getData());
+		self::assertSame('someone', $irb->getEXIF()->getValueByName('Artist'));
+		$irb->setXMP($this->creditedPacket('someone'));
+		self::assertSame(['someone'], $irb->getXMP()->getProperty(XMP::NS_DC, 'creator'));
+		$irb->setEXIF(null);
+		$irb->setXMP(null);
+		self::assertNull($irb->getEXIF());
+		self::assertNull($irb->getXMP());
+		self::assertCount(1, $irb->getResources());
+
+		$packet = $this->packet();
+		$named = '8BIM' . pack('n', PhotoshopResource::XmpPacket) . "\x04name\0" . pack('N', strlen($packet)) . $packet . (strlen($packet) & 1 ? "\0" : '');
+		$irb = PhotoshopIRB::parse($named);
+		$irb->setXMP($this->creditedPacket('someone'));
+		self::assertSame('name', $irb->getResource(PhotoshopResource::XmpPacket)->getName());
+
+		// Bytes that are no TIFF structure and no packet are no carrier.
+		$irb = PhotoshopIRB::parse($this->resource(PhotoshopResource::ExifData, 'not a TIFF') . $this->resource(PhotoshopResource::XmpPacket, 'not a packet'));
+		self::assertNull($irb->getEXIF());
+		self::assertNull($irb->getXMP());
+		self::assertStringStartsWith('2 of them, 22 bytes:', $irb->getUnreadData()['copies of Exif and XMP']);
 	}
 
 	public function testResourcesOfAPhotoshopBlockThatAreNotRead()
