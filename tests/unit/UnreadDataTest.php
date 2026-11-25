@@ -543,7 +543,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertStringStartsWith('2 chunks, ', PNGImage::fromString($png)->getUnreadData()['metadata chunks not read']);
 
 		// An Exif chunk that does not parse is one too, though it is the only one.
-		$png = $this->png($this->pngChunk('eXIf', "Exif\0\0" . $this->exif('SECRET-prefixed')));
+		$png = $this->png($this->pngChunk('eXIf', 'SECRET-notexif'));
 		$this->assertUnread($png, ['metadata chunks not read' => PrivacyCategory::UnreadCarrier]);
 
 		// A chunk a decoder must understand is the picture's, whatever it is; an empty Exif chunk holds nothing.
@@ -568,9 +568,9 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		]);
 		self::assertInstanceOf(WebPImage::class, $round);
 
-		// A chunk with the signature a JPEG segment carries does not parse: the only Exif
-		// chunk, and still not read.  Once it is gone the header no longer promises one.
-		$bytes = $webp($chunk('VP8X', "\x08" . str_repeat("\0", 9)) . $chunk('EXIF', "Exif\0\0" . $this->exif('SECRET-prefixed')));
+		// A chunk that does not parse is not read, though it is the only Exif chunk.  Once
+		// it is gone the header no longer promises one.
+		$bytes = $webp($chunk('VP8X', "\x08" . str_repeat("\0", 9)) . $chunk('EXIF', 'SECRET-notexif'));
 		self::assertNull(WebPImage::fromString($bytes)->getEXIF());
 		$round = $this->assertUnread($bytes, ['metadata chunks not read' => PrivacyCategory::UnreadCarrier]);
 		self::assertSame(0, ord($round->getRIFF()->getChunk('VP8X')->getData()[0]) & WebPImage::Vp8xExifFlag);
@@ -796,12 +796,118 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame(strlen($bytes), strlen($round->toBinary()), 'nothing in the file moved');
 	}
 
+	public function testACarrierInAnotherToolsFormIsReadAndCleaned()
+	{
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$profile = fn (string $name, string $bytes): string => $this->pngChunk('tEXt', "Raw profile type $name\0\n$name\n" . sprintf('%8d', strlen($bytes)) . "\n" . bin2hex($bytes) . "\n");
+		$probe = new class () extends PNGImage {
+			public function profile(string $keyword): ?string
+			{
+				return $this->getRawProfile($keyword);
+			}
+		};
+
+		// ImageMagick's raw profiles are the carrier where a PNG has no chunk of the
+		// standard's own: read through the accessors, and written back as that chunk.
+		$png = $this->png($profile('exif', $this->creditedExif('SECRET-rawexif', EXIF::ExifSignature)) . $profile('xmp', $this->creditedPacket('SECRET-rawxmp')->toPacketText()));
+		$file = PNGImage::fromString($png);
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame('SECRET-rawexif', $file->getEXIF()->getValueByName('Artist'));
+		self::assertSame(['SECRET-rawxmp'], $file->getXMP()->getProperty(XMP::NS_DC, 'creator'));
+		self::assertSame(0, $file->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame($png, $file->toBinary());
+		self::assertSame(2, $file->clearPrivateData(PrivacyCategory::Author));
+		$round = $probe::fromString($file->toBinary());
+		self::assertSame('KEEP-make', $round->getEXIF()->getValueByName('Make'));
+		self::assertNull($round->getEXIF()->getValueByName('Artist'));
+		self::assertNull($round->getXMP()->getProperty(XMP::NS_DC, 'creator'));
+		self::assertNotNull($round->getChunk('eXIf'));
+		self::assertNull($round->profile('Raw profile type exif'));
+		self::assertNull($round->profile('Raw profile type xmp'));
+		self::assertSame([], $round->getUnreadData());
+		$this->assertUnread($png, []);
+
+		// An APP1 profile is a JPEG segment's payload: here an XMP packet behind its identifier.
+		$file = PNGImage::fromString($this->png($profile('APP1', JPEGImage::XMP_IDENTIFIER . $this->creditedPacket('SECRET-app1')->toPacketText())));
+		self::assertSame(['SECRET-app1'], $file->getXMP()->getProperty(XMP::NS_DC, 'creator'));
+		self::assertSame([], $file->getUnreadData());
+		$file->setXmpText(null);
+		self::assertNull($file->getXmpText());
+		self::assertStringNotContainsString('Raw profile', $file->toBinary());
+
+		// Beside the standard's own chunk a raw profile is a second copy, cleaned where it
+		// lies and in the form it had.
+		$plain = new EXIF();
+		$plain->setValueByName('Make', 'KEEP-make');
+		$plain->setSignature('');
+		$png = $this->png($profile('APP1', JPEGImage::XMP_IDENTIFIER . $this->creditedPacket('SECRET-app1')->toPacketText())
+			. $this->pngChunk('eXIf', $plain->toBinary())
+			. $this->pngChunk('iTXt', PNGImage::XmpKeyword . "\0\0\0\0\0" . $this->packet())
+			. $profile('exif', $this->creditedExif('SECRET-rawexif', EXIF::ExifSignature)));
+		$file = PNGImage::fromString($png);
+		self::assertSame([], $file->getUnreadData());
+		self::assertNull($file->getEXIF()->getValueByName('Artist'));
+		self::assertSame(2, $file->clearPrivateData(PrivacyCategory::Author));
+		$round = $probe::fromString($file->toBinary());
+		self::assertStringNotContainsString('SECRET', (string) $round->profile('Raw profile type exif'));
+		self::assertStringContainsString('KEEP-make', (string) $round->profile('Raw profile type exif'));
+		self::assertStringStartsWith(EXIF::ExifSignature, (string) $round->profile('Raw profile type exif'));
+		self::assertStringStartsWith(JPEGImage::XMP_IDENTIFIER, (string) $round->profile('Raw profile type APP1'));
+		self::assertStringNotContainsString('SECRET', (string) $round->profile('Raw profile type APP1'));
+		self::assertSame(0, $round->clearPrivateData(PrivacyCategory::Author));
+		$this->assertUnread($png, []);
+
+		// A profile that is no carrier, and a second chunk under a keyword, are not read.
+		$png = $this->png($profile('exif', 'SECRET-notexif') . $profile('xmp', $this->packet()) . $profile('xmp', 'SECRET-xmp2'));
+		self::assertNull(PNGImage::fromString($png)->getEXIF());
+		$this->assertUnread($png, ['metadata chunks not read' => PrivacyCategory::UnreadCarrier]);
+		self::assertStringStartsWith('2 chunks, ', PNGImage::fromString($png)->getUnreadData()['metadata chunks not read']);
+
+		// The signature of a JPEG segment before the TIFF structure, which some writers
+		// give a PNG's or a WebP's Exif chunk, is read past and not written back.
+		$prefixed = $this->creditedExif('SECRET-prefixed', EXIF::ExifSignature);
+		$webp = 'RIFF' . pack('V', 4 + strlen($chunks = $chunk('VP8X', "\x08" . str_repeat("\0", 9)) . $chunk('EXIF', $prefixed))) . 'WEBP' . $chunks;
+		foreach ([$this->png($this->pngChunk('eXIf', $prefixed)), $webp] as $bytes) {
+			$file = ImageFile::fromString($bytes);
+			self::assertSame('SECRET-prefixed', $file->getEXIF()->getValueByName('Artist'));
+			self::assertSame([], $file->getUnreadData());
+			self::assertSame(1, $file->clearPrivateData(PrivacyCategory::Author));
+			$out = $file->toBinary();
+			self::assertStringNotContainsString('SECRET', $out);
+			self::assertStringNotContainsString(EXIF::ExifSignature, $out);
+			self::assertSame('KEEP-make', ImageFile::fromString($out)->getEXIF()->getValueByName('Make'));
+		}
+
+		// ImageMagick's extensions for an IPTC record set and a Photoshop block in a GIF,
+		// which has no place of its own for either: cleaned where they lie.
+		$application = static fn (string $identity, string $data): string => "!\xFF\x0B" . $identity . chr(strlen($data)) . $data . "\0";
+		$gif = 'GIF89a' . pack('vvCCC', 1, 1, 0x80, 0, 0) . "\0\0\0\xFF\xFF\xFF"
+			. $application('MGKIPTC0000', "\x1C\x02\x50\x00\x0BSECRET-iptc" . "\x1C\x02\x83\x00\x01L")
+			. $application('MGK8BIM0000', $this->resource(PhotoshopResource::Url, 'SECRET-irburl') . $this->resource(PhotoshopResource::ResolutionInfo, str_repeat("\0", 16)))
+			. ',' . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02\x02\x44\x01\x00" . ';';
+		$file = GIFImage::fromString($gif);
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(0, $file->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame($gif, $file->toBinary());
+		self::assertSame(2, $file->clearPrivateData(PrivacyCategory::Author));
+		$out = $file->toBinary();
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertStringContainsString($application('MGKIPTC0000', "\x1C\x02\x83\x00\x01L"), $out);
+		self::assertStringContainsString('MGK8BIM0000', $out);
+		self::assertSame(0, GIFImage::fromString($out)->clearPrivateData());
+		$this->assertUnread($gif, []);
+
+		// What one of them holds unread is reported under its name.
+		$gif = str_replace("\x1C\x02\x50\x00\x0BSECRET-iptc", "\x1C\x02\x63\x00\x0BSECRET-iptc", $gif);
+		self::assertSame(['other IPTC: datasets with no definition'], array_keys(GIFImage::fromString($gif)->getUnreadData()));
+	}
+
 	public function testWhatASecondCopyHoldsUnreadIsReportedUnderItsName()
 	{
 		$second = new EXIF();
 		$second->getIfd0()->setTagValues(EXIF::XmpTag, TIFFDataType::UByte, array_values(unpack('C*', '<x>SECRET-xmp</x>')));
 		$jpeg = $this->jpeg($this->segment(0xE1, $this->creditedExif('first', EXIF::ExifSignature)) . $this->segment(0xE1, $second->toBinary()));
-		$this->assertUnread($jpeg, ['further copy of Exif: field holding an XMP packet' => PrivacyCategory::UnreadCarrier]);
+		$this->assertUnread($jpeg, ['other Exif: field holding an XMP packet' => PrivacyCategory::UnreadCarrier]);
 	}
 
 	public function testMovieMetadataThatIsNotRead()

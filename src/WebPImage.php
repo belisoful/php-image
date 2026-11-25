@@ -186,7 +186,8 @@ class WebPImage extends ImageFile
 			return null;
 		}
 		try {
-			$exif = static::ExifClass::fromTiffString($data);
+			// Some writers put the signature of a JPEG segment before the TIFF structure.
+			$exif = static::ExifClass::fromSegment($data) ?: static::ExifClass::fromTiffString($data);
 		} catch (\RuntimeException $e) {
 			return null;
 		}

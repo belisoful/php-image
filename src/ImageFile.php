@@ -809,12 +809,16 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 			}
 		}
 
-		// A further copy of a carrier is cleaned like the one that is read, and written
+		// A carrier beside the ones the accessors read is cleaned like them, and written
 		// back in the place it was found.
 		foreach ($this->findFurtherCarriers() as [, $carrier, $write]) {
 			$count = $carrier->clearPrivateData($types);
 			if ($count > 0) {
-				$write($carrier instanceof XMP ? $carrier->toPacketText(false) : $carrier->toBinary());
+				$write(match (true) {
+					$carrier instanceof XMP => $carrier->toPacketText(false),
+					$carrier instanceof IPTC => $carrier->toBinary(null, false),   // the datasets, with no resource block about them
+					default => $carrier->toBinary(),
+				});
 				$removed += $count;
 			}
 		}
@@ -885,12 +889,14 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	}
 
 	/**
-	 * Finds the copies of the Exif block and the XMP packet the container holds beside
-	 * the one each accessor reads: a second segment, chunk, box or item of the same kind.
-	 * A container lists each with its bytes as they lie and the means of writing new
-	 * bytes in that same place; whether the bytes read as a carrier is not its concern.
-	 * @return array<int, array{0: string, 1: string, 2: \Closure}> For each copy: `Exif`
-	 *   or `XMP`, its bytes, and a function that takes the bytes to put in their place.
+	 * Finds the carriers the container holds beside the ones its accessors read: a second
+	 * segment, chunk, box or item of a kind that is read once, and a carrier in the form
+	 * another tool gives it.  A container lists each with its bytes as they lie and the
+	 * means of writing new bytes in that same place; whether the bytes read as a carrier
+	 * is not its concern.
+	 * @return array<int, array{0: string, 1: string, 2: \Closure}> For each: `Exif`,
+	 *   `XMP`, `IPTC` or `Photoshop`, its bytes, and a function that takes the bytes to
+	 *   put in their place.
 	 */
 	protected function findFurtherCopies(): array
 	{
@@ -898,17 +904,19 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	}
 
 	/**
-	 * Reads a further copy of a carrier from its bytes.
+	 * Reads one of the {@see findFurtherCopies() further carriers} from its bytes.
 	 * @param string $kind `Exif` for a TIFF structure, with or without the signature a
-	 *   segment gives it, or `XMP` for a packet.
+	 *   segment gives it, `XMP` for a packet, `IPTC` for a record set or `Photoshop` for
+	 *   a resource block.
 	 * @param string $bytes The bytes.
-	 * @return null|EXIF|XMP The carrier, or null when the bytes do not read as one.
+	 * @return null|EXIF|IPTC|PhotoshopIRB|XMP The carrier, or null when the bytes do not read as one.
 	 */
-	protected function readFurtherCarrier(string $kind, string $bytes): null|EXIF|XMP
+	protected function readFurtherCarrier(string $kind, string $bytes): null|EXIF|XMP|IPTC|PhotoshopIRB
 	{
-		if ($kind === 'XMP') {
-			$xmp = static::XmpClass::parse($bytes);
-			return $xmp === false ? null : $xmp;
+		if ($kind !== 'Exif') {
+			$class = ['XMP' => static::XmpClass, 'IPTC' => static::IptcClass, 'Photoshop' => static::IrbClass][$kind];
+			$carrier = $class::parse($bytes);
+			return $carrier === false ? null : $carrier;
 		}
 		try {
 			$exif = static::ExifClass::fromSegment($bytes) ?: static::ExifClass::fromTiffString($bytes);
@@ -922,8 +930,8 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	/**
 	 * Reads the {@see findFurtherCopies() further copies} that read as what they are.
 	 * One that does not is an unread carrier, which the container reports as such.
-	 * @return array<int, array{0: string, 1: EXIF|XMP, 2: \Closure}> For each: its name in
-	 *   a report, the carrier, and the function that writes its bytes back.
+	 * @return array<int, array{0: string, 1: EXIF|IPTC|PhotoshopIRB|XMP, 2: \Closure}> For
+	 *   each: its name in a report, the carrier, and the function that writes its bytes back.
 	 */
 	protected function findFurtherCarriers(): array
 	{
@@ -931,7 +939,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 		foreach ($this->findFurtherCopies() as [$kind, $bytes, $write]) {
 			$carrier = $this->readFurtherCarrier($kind, $bytes);
 			if ($carrier !== null) {
-				$carriers[] = ['further copy of ' . $kind, $carrier, $write];
+				$carriers[] = ['other ' . $kind, $carrier, $write];
 			}
 		}
 		return $carriers;

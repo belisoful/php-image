@@ -88,6 +88,13 @@ class PNGImage extends ImageFile
 	public const RawProfileKeywords = [self::IrbKeyword, self::IptcKeyword, 'Raw profile type icc', 'Raw profile type icm'];
 
 	/**
+	 * @var array<string, string> The raw profile keywords another tool keeps an Exif block
+	 *   or an XMP packet under, each with the profile name written inside the chunk.  An
+	 *   `APP1` profile is a JPEG segment's payload, and holds either.
+	 */
+	public const CarrierProfiles = ['Raw profile type exif' => 'exif', 'Raw profile type APP1' => 'APP1', 'Raw profile type xmp' => 'xmp'];
+
+	/**
 	 * @var string[] The chunk types this class knows: the standard's, the animation's,
 	 *   and the few others in wide use that describe the picture and nobody else.
 	 */
@@ -182,7 +189,8 @@ class PNGImage extends ImageFile
 	 */
 	public function getXmpText(): ?string
 	{
-		return $this->getTextChunk(self::XmpKeyword);
+		$index = $this->getReadProfile('XMP');
+		return $index === null ? $this->getTextChunk(self::XmpKeyword) : $this->findCarrierProfiles()[$index][1];
 	}
 
 	/**
@@ -192,6 +200,7 @@ class PNGImage extends ImageFile
 	 */
 	public function setXmpText(?string $xmp): void
 	{
+		$this->removeCarrierProfiles('XMP');
 		$this->removeTextChunk(self::XmpKeyword);
 		if ($xmp === null) {
 			return;
@@ -355,12 +364,14 @@ class PNGImage extends ImageFile
 	 */
 	public function getEXIF(): ?\Belisoful\Image\Meta\EXIF
 	{
-		$data = $this->getChunk(PNGChunkType::Exif)?->getData();
-		if ($data === null || $data === '') {
+		$index = $this->getReadProfile('Exif');
+		$data = $index === null ? (string) $this->getChunk(PNGChunkType::Exif)?->getData() : $this->findCarrierProfiles()[$index][1];
+		if ($data === '') {
 			return null;
 		}
 		try {
-			$exif = static::ExifClass::fromTiffString($data);
+			// Some writers put the signature of a JPEG segment before the TIFF structure.
+			$exif = static::ExifClass::fromSegment($data) ?: static::ExifClass::fromTiffString($data);
 		} catch (\RuntimeException $e) {
 			return null;
 		}
@@ -375,6 +386,7 @@ class PNGImage extends ImageFile
 	 */
 	public function setEXIF(?\Belisoful\Image\Meta\EXIF $exif): void
 	{
+		$this->removeCarrierProfiles('Exif');
 		if ($exif === null) {
 			$this->removeChunk(PNGChunkType::Exif);
 			return;
@@ -490,12 +502,91 @@ class PNGImage extends ImageFile
 			$this->removeTextChunk($keyword);
 			return;
 		}
+		// Deflated before the old chunk goes, so a refusal leaves the file as it was.
+		$chunk = $this->rawProfileChunk($keyword, $name, $bytes);
+		$this->removeTextChunk($keyword);
+		$this->addChunk($chunk);
+	}
+
+	/**
+	 * Builds a `Raw profile type <name>` text chunk, deflated as `zTXt`.
+	 * @param string $keyword The text-chunk keyword.
+	 * @param string $name The profile name written in the payload.
+	 * @param string $bytes The profile bytes.
+	 * @return ImageChunk The chunk.
+	 */
+	protected function rawProfileChunk(string $keyword, string $name, string $bytes): ImageChunk
+	{
 		$text = "\n" . $name . "\n" . sprintf('%8d', strlen($bytes)) . "\n"
 			. rtrim(chunk_split(bin2hex($bytes), 72, "\n"), "\n") . "\n";
-		// Deflated before the old chunk goes, so a refusal leaves the file as it was.
 		$payload = $keyword . "\x00" . "\x00" . $this->deflate($text);
-		$this->removeTextChunk($keyword);
-		$this->addChunk(new (static::ChunkClass)(PNGChunkType::CompressedText, strlen($payload), 0, $payload));
+		return new (static::ChunkClass)(PNGChunkType::CompressedText, strlen($payload), 0, $payload);
+	}
+
+	/**
+	 * Finds the raw profiles that hold an Exif block or an XMP packet the way another
+	 * tool keeps them ({@see CarrierProfiles}): the first chunk of each keyword.
+	 * @return array<int, array{0: string, 1: string, 2: string, 3: string}> By the place of
+	 *   each chunk: `Exif` or `XMP`, the bytes of the carrier, the identifier a JPEG
+	 *   segment puts before a packet where the profile has it, and the keyword.
+	 */
+	protected function findCarrierProfiles(): array
+	{
+		$profiles = [];
+		foreach (array_keys(self::CarrierProfiles) as $keyword) {
+			$bytes = $this->getRawProfile($keyword);
+			if ($bytes === null) {
+				continue;
+			}
+			$prefix = $keyword . "\0";
+			foreach ($this->_chunks as $index => $chunk) {
+				if (in_array($chunk->getType(), self::TextChunks, true) && str_starts_with($chunk->getData(), $prefix)) {
+					$identifier = str_starts_with($bytes, JPEGImage::XMP_IDENTIFIER) ? JPEGImage::XMP_IDENTIFIER : '';
+					$kind = $identifier !== '' || $keyword === 'Raw profile type xmp' ? 'XMP' : 'Exif';
+					$profiles[$index] = [$kind, substr($bytes, strlen($identifier)), $identifier, $keyword];
+					break;
+				}
+			}
+		}
+		ksort($profiles);
+		return $profiles;
+	}
+
+	/**
+	 * Returns the place of the raw profile a carrier is read from: the first that holds
+	 * one, in a file with no chunk of the standard's own for it.
+	 * @param string $kind `Exif` or `XMP`.
+	 * @return ?int The place of the chunk, or null when the standard's chunk is read or
+	 *   there is no such profile.
+	 */
+	protected function getReadProfile(string $kind): ?int
+	{
+		$standard = $kind === 'Exif'
+			? (string) $this->getChunk(PNGChunkType::Exif)?->getData() !== ''
+			: $this->getTextChunk(self::XmpKeyword) !== null;
+		if ($standard) {
+			return null;
+		}
+		foreach ($this->findCarrierProfiles() as $index => [$held]) {
+			if ($held === $kind) {
+				return $index;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Removes the raw profiles that hold a kind of carrier, so that a file whose carrier
+	 * is written holds no other copy to disagree with it.
+	 * @param string $kind `Exif` or `XMP`.
+	 */
+	protected function removeCarrierProfiles(string $kind): void
+	{
+		foreach ($this->findCarrierProfiles() as [$held, , , $keyword]) {
+			if ($held === $kind) {
+				$this->removeTextChunk($keyword);
+			}
+		}
 	}
 
 	/**
@@ -684,6 +775,7 @@ class PNGImage extends ImageFile
 		$seen = [];
 		// The second copies that read are cleaned by category, and are not unread.
 		$further = array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null);
+		$profiles = $this->findCarrierProfiles();
 		foreach ($this->_chunks as $index => $chunk) {
 			$type = $chunk->getType();
 			$key = $type;
@@ -691,7 +783,13 @@ class PNGImage extends ImageFile
 				$keyword = (string) strstr($chunk->getData(), "\0", true);
 				$key = $keyword;
 				if (str_starts_with($keyword, self::RawProfilePrefix) && !in_array($keyword, self::RawProfileKeywords, true)) {
-					$unread[$index] = $carrier;
+					// A profile that holds a carrier is read: as the carrier itself where the
+					// file has no chunk of the standard's own, and beside it otherwise.
+					$profile = $profiles[$index] ?? null;
+					$read = $profile !== null && $this->getReadProfile($profile[0]) === $index && $this->readFurtherCarrier($profile[0], $profile[1]) !== null;
+					if (!$read && !isset($further[$index])) {
+						$unread[$index] = $carrier;
+					}
 				}
 				if ($keyword !== self::XmpKeyword && !in_array($keyword, self::RawProfileKeywords, true)) {
 					continue;   // ordinary text, which is read and scrubbed by its keyword
@@ -741,6 +839,15 @@ class PNGImage extends ImageFile
 			}
 			$seen[$kind] = true;
 		}
+		// Another tool's raw profiles, but for the one a carrier is read from.
+		foreach ($this->findCarrierProfiles() as $index => [$kind, $bytes, $identifier, $keyword]) {
+			if ($index !== $this->getReadProfile($kind)) {
+				$copies[$index] = [$kind, $bytes, function (string $bytes) use ($index, $identifier, $keyword): void {
+					$this->_chunks[$index] = $this->rawProfileChunk($keyword, self::CarrierProfiles[$keyword], $identifier . $bytes);
+				}];
+			}
+		}
+		ksort($copies);
 		return $copies;
 	}
 
