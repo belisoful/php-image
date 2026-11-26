@@ -217,16 +217,20 @@ class TIFFDocument
 				if ($offsetsTag === null || $countsTag === null) {
 					continue;
 				}
-				$offsets = (array) $offsetsTag->getValues();
-				$counts = (array) $countsTag->getValues();
+				$offsets = $offsetsTag->getIntegers();
+				$counts = $countsTag->getIntegers();
 				if (count($offsets) !== count($counts)) {
 					$this->addWarning("tag $offsetsId has " . count($offsets) . ' offsets but ' . count($counts) . ' byte counts');
 					continue;
 				}
 				$blocks = [];
 				foreach ($offsets as $i => $blockOffset) {
-					$this->claimBytes((int) $counts[$i]);   // written out in full, however many name the same bytes
-					$blocks[] = new SourceRange($stream, $this->_scanBase + (int) $blockOffset, (int) $counts[$i]);
+					if ($blockOffset < 0 || $counts[$i] < 0) {
+						$this->addWarning("tag $offsetsId block $i has a negative offset or byte count");
+						continue 2;
+					}
+					$this->claimBytes($counts[$i]);   // written out in full, however many name the same bytes
+					$blocks[] = new SourceRange($stream, $this->_scanBase + $blockOffset, $counts[$i]);
 				}
 				$offsetsTag->setExternalData($blocks);
 			}
@@ -497,16 +501,16 @@ class TIFFDocument
 			if ($offsetsTag === null || $countsTag === null) {
 				continue;
 			}
-			$offsets = (array) $offsetsTag->getValues();
-			$counts = (array) $countsTag->getValues();
+			$offsets = $offsetsTag->getIntegers();
+			$counts = $countsTag->getIntegers();
 			if (count($offsets) !== count($counts)) {
 				$this->addWarning("tag $offsetsId has " . count($offsets) . ' offsets but ' . count($counts) . ' byte counts');
 				continue;
 			}
 			$blocks = [];
 			foreach ($offsets as $i => $blockOffset) {
-				$size = (int) $counts[$i];
-				if (!is_int($blockOffset) || $blockOffset < 0 || $blockOffset + $size > $len) {
+				$size = $counts[$i];
+				if ($blockOffset < 0 || $size < 0 || $blockOffset + $size > $len) {
 					$this->addWarning("tag $offsetsId block $i at $blockOffset runs past the data");
 					continue 2;
 				}
@@ -570,8 +574,10 @@ class TIFFDocument
 	 * the data, and nothing stops every field pointing at the same bytes: each would be
 	 * copied, and a few thousand fields hold the data a few thousand times.  Together they
 	 * may claim {@see MaxClaimShare twice} the length of the data — once for the bytes,
-	 * and once more because real writers do point two fields at one value.
-	 * @param int $bytes The length claimed.
+	 * and once more because real writers do point two fields at one value.  A caller
+	 * refuses a length below zero before it claims: a byte count a file stores as a signed
+	 * number would otherwise lower the tally, and read as a length from the end.
+	 * @param int $bytes The length claimed, never negative.
 	 * @throws \UnexpectedValueException When the fields and blocks claim more than that.
 	 */
 	protected function claimBytes(int $bytes): void
