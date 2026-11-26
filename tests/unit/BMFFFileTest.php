@@ -298,6 +298,51 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 		self::assertFalse($item->getIsWritable(), 'an idat item is not repointed into a new mdat');
 	}
 
+	public function testAnItemInIdatIsWrittenNoFurtherThanTheBoxGoes(): void
+	{
+		// The item says it is two gigabytes long; the box holds five bytes of it.
+		$build = fn (int $offset, int $length): string => $this->ftyp() . $this->meta(
+			$this->iinf($this->infe(1, BMFFItem::ExifType)),
+			$this->box('idat', 'XXhello'),
+			$this->fullBox('iloc', chr(0x44) . chr(0x40) . pack('n', 1)
+				. pack('n', 1) . pack('n', 1) . pack('n', 0) . pack('N', 0) . pack('n', 1) . pack('N', $offset) . pack('N', $length), 1),
+		);
+		$bytes = $build(2, 0x7FFFFFF0);
+		$bmff = BMFFFile::fromString($bytes);
+		self::assertSame('hello', $bmff->getItemData($bmff->getItems()[0]));
+		$bmff->setItemData($bmff->getItems()[0], 'bye');
+		$out = $bmff->toBinary();
+		self::assertSame(strlen($bytes), strlen($out));
+		self::assertStringContainsString("idatXXbye\0\0", $out);
+		try {
+			$bmff->setItemData($bmff->getItems()[0], 'longer');
+			self::fail('six bytes were written where the box holds five');
+		} catch (\RuntimeException $e) {
+		}
+		self::assertSame($out, $bmff->toBinary());
+
+		// An item that begins past the end of the box has nothing there to write over.
+		$outside = BMFFFile::fromString($build(100, 5));
+		self::assertNull($outside->getItemData($outside->getItems()[0]));
+		$outside->setItemData($outside->getItems()[0], '');
+		self::assertSame($build(100, 5), $outside->toBinary());
+		$this->expectException(\RuntimeException::class);
+		$outside->setItemData($outside->getItems()[0], 'x');
+	}
+
+	public function testBytesAppendedToAFileWithBytesAfterItsLastBoxAreFoundAgain(): void
+	{
+		// Bytes after the last box that are no box stay last; the new media data goes
+		// before them, and the item has to say so.
+		$bytes = $this->heif(BMFFItem::ExifType, 'short') . 'END';
+		$bmff = BMFFFile::fromString($bytes);
+		$bmff->setItemData($bmff->getItem(BMFFItem::ExifType), 'longer than it was');
+		$out = $bmff->toBinary();
+		self::assertStringEndsWith('longer than it wasEND', $out);
+		$round = BMFFFile::fromString($out);
+		self::assertSame('longer than it was', $round->getItemData($round->getItem(BMFFItem::ExifType)));
+	}
+
 	public function testUnreadableLocationsReadAsNull(): void
 	{
 		$bmff = BMFFFile::fromString($this->heif());
@@ -761,7 +806,9 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 
 	public function testAFileWithNoItemIdLeftIsRefused(): void
 	{
-		// An entry describes its item in sixteen bits, so 65535 is the last usable id.
+		// An entry describes its item in sixteen bits, so 65535 is the last usable id: a
+		// file that uses it and leaves lower ones free is given the lowest of those, and
+		// only one that uses them all is refused.
 		$data = 'x';
 		$ftyp = $this->ftyp();
 		$build = fn (int $base) => $this->meta(
@@ -771,7 +818,7 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 		);
 		$bytes = $ftyp . $build(strlen($ftyp) + strlen($build(0)) + 8) . $this->box('mdat', $data);
 
-		$bmff = BMFFFile::fromString($bytes);
+		$bmff = TFullBMFFFile::fromString($bytes);
 		self::assertSame(65535, $bmff->getItems()[0]->getId());
 		try {
 			$bmff->addItem(BMFFItem::ExifType, 'data');
@@ -779,6 +826,13 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 		} catch (\RuntimeException $e) {
 		}
 		self::assertSame($bytes, $bmff->toBinary(), 'the refused addition is undone');
+
+		$bmff = BMFFFile::fromString($bytes);
+		self::assertSame(1, $bmff->addItem(BMFFItem::ExifType, 'data')->getId());
+		self::assertSame(2, $bmff->addItem(BMFFItem::ExifType, 'more')->getId());
+		$round = BMFFFile::fromString($bmff->toBinary());
+		self::assertSame('data', $round->getItemData($round->getItemById(1)));
+		self::assertSame($data, $round->getItemData($round->getItemById(65535)), 'the picture is intact');
 	}
 
 	public function testAddingAnItemToAFileWithNoMetaBoxIsRefused(): void
@@ -1950,5 +2004,16 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, ord($iinf[0]), 'a fresh version 0 table');
 		self::assertSame(1, (int) unpack('n', substr($iinf, 4, 2))[1], 'naming its one entry');
 		self::assertSame('A. Photographer', $round->getEXIF()?->getValueByName('Artist'));
+	}
+}
+
+/**
+ * A file whose every item id is taken, which only 65535 items make true.
+ */
+class TFullBMFFFile extends BMFFFile
+{
+	protected function nextItemId(): int
+	{
+		return 65536;
 	}
 }
