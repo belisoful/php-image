@@ -615,6 +615,36 @@ class AVIImage extends ImageFile
 	}
 
 	/**
+	 * Removes top-level chunks, all in one pass, by the rule {@see placeChunk()} removes
+	 * one by: a chunk the media does not depend on staying where it is leaves the file, and
+	 * the slot of any other becomes padding, joined to the padding beside it.  Removed one
+	 * at a time, each cost a reading of the whole chunk list and a merge of its padding, and
+	 * a file states how many there are: twenty thousand empty chunks held a scrub for longer
+	 * than a request may run.
+	 * @param int[] $indexes The places of the chunks among the top-level chunks.
+	 */
+	protected function removeChunks(array $indexes): void
+	{
+		$riff = $this->getRIFF();
+		$chunks = $riff->getChunks();
+		$free = $this->getCanRearrange();
+		$movi = $this->findMoviIndex();
+		$padded = false;
+		foreach ($indexes as $index) {
+			if ($free || $movi === null || $index > $movi) {
+				unset($chunks[$index]);
+				continue;
+			}
+			$chunks[$index] = $this->junk($chunks[$index]->getSize());
+			$padded = true;
+		}
+		$riff->setChunks($chunks);
+		if ($padded) {
+			$this->mergeAdjacentPadding();
+		}
+	}
+
+	/**
 	 * Writes a chunk into the file's existing padding, if any of it is the right size.  A
 	 * `JUNK` chunk is space the file has already set aside, so filling it moves nothing:
 	 * every byte before and after stays exactly where it was.  The smallest padding that can
@@ -756,11 +786,9 @@ class AVIImage extends ImageFile
 		$found = [];
 		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
 			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
-				// One at a time, found afresh: leaving padding behind moves the others.
-				$next = fn (): ?int => array_key_first(array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name));
-				while (($index = $next()) !== null) {
-					$this->placeChunk($index, null);
-				}
+				// Found afresh, since removing another kind first has moved these, and then
+				// all removed together.
+				$this->removeChunks(array_keys(array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name)));
 			}];
 		}
 		return $found;

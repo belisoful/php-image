@@ -1,5 +1,6 @@
 <?php
 
+use Belisoful\Image\AVIImage;
 use Belisoful\Image\BMFF\BMFFBox;
 use Belisoful\Image\BMFFFile;
 use Belisoful\Image\Compression\GIFLZWCompressor;
@@ -18,6 +19,7 @@ use Belisoful\Image\Meta\Makernote\KonicaMinoltaMakernote;
 use Belisoful\Image\Meta\Makernote\Makernote;
 use Belisoful\Image\Meta\XMP;
 use Belisoful\Image\PNGImage;
+use Belisoful\Image\PrivacyCategory;
 use Belisoful\Image\Stream\BinaryReader;
 use Belisoful\Image\Stream\StreamIO;
 use Belisoful\Image\TIFF\TIFFDataType;
@@ -800,6 +802,42 @@ class HostileInputTest extends PHPUnit\Framework\TestCase
 		self::assertSame('n299', $wide->prefixFor('u:299'));
 	}
 
+	public function testAviChunksOfAKindAreRemovedInOnePass()
+	{
+		// Each removal read the whole chunk list again and merged its padding, and a chunk
+		// costs eight bytes: 160 kilobytes of them held a scrub for the whole time limit.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$riff = static fn (string $body): string => 'RIFF' . pack('V', strlen($body)) . $body;
+		$body = substr(ContainerFixtures::avi(str_repeat($chunk('vndr', 'SECRET-a'), 300)), 8);
+		$after = $chunk('vndr', 'SECRET-b');
+
+		// The index does not measure from the media list, so nothing before it may move:
+		// the chunks before it become one run of padding, and the one after it leaves.
+		$avi = $riff($body . $after);
+		$file = TCountingAVI::fromString($avi);
+		self::assertGreaterThan(0, $file->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertLessThan(10, $file->classified);
+		$out = $file->toBinary();
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame(strlen($avi) - strlen($after), strlen($out));
+		self::assertSame(strpos($avi, 'movi'), strpos($out, 'movi'));
+		self::assertSame(1, substr_count($out, 'JUNK'));
+		self::assertSame([], AVIImage::fromString($out)->getUnreadData());
+
+		// With no index nothing addresses the media, and with no media list nothing can:
+		// the chunks leave and no padding takes their place.
+		$noIndex = $riff(substr($body, 0, -24));
+		$noMedia = $riff(substr($body, 0, strpos($body, 'LIST', 8)) . substr($body, -24));
+		foreach ([$noIndex, $noMedia] as $bytes) {
+			$file = AVIImage::fromString($bytes);
+			$file->clearPrivateData(PrivacyCategory::UnknownBlock);
+			$out = $file->toBinary();
+			self::assertStringNotContainsString('SECRET', $out);
+			self::assertStringNotContainsString('JUNK', $out);
+			self::assertSame(strlen($bytes) - 300 * strlen($chunk('vndr', 'SECRET-a')), strlen($out));
+		}
+	}
+
 	public function testASizeTableIsGoneThroughOnceForAWrite()
 	{
 		// Ten thousand entries: splicing each size in copies the table every time.
@@ -978,5 +1016,20 @@ class TCountingXMP extends XMP
 	{
 		$this->walks++;
 		return parent::getDescriptions();
+	}
+}
+
+/**
+ * An AVI that counts how often its chunks are classified.
+ */
+class TCountingAVI extends AVIImage
+{
+	/** @var int The times the chunks were classified. */
+	public int $classified = 0;
+
+	protected function classifyUnreadChunks(): array
+	{
+		$this->classified++;
+		return parent::classifyUnreadChunks();
 	}
 }
