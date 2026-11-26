@@ -494,6 +494,25 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], JPEGImage::fromString($jpeg)->getUnreadData());
 	}
 
+	public function testAPacketThatDeclaresADocumentTypeIsNoPacket()
+	{
+		// XMP has no document type, and a document type is where entities are declared.
+		// The parser keeps each reference to one as a node, so reading a property's text
+		// expanded them all: a few kilobytes of packet read as hundreds of megabytes.
+		$text = str_replace(
+			['<x:xmpmeta', '</rdf:RDF>'],
+			['<!DOCTYPE x [<!ENTITY a "SECRET-entity">]><x:xmpmeta', '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:source>' . str_repeat('&a;', 200) . '</dc:source></rdf:Description></rdf:RDF>'],
+			$this->packet(),
+		);
+		self::assertStringContainsString('<!DOCTYPE', $text);
+		self::assertFalse(XMP::parse($text));
+		self::assertNotFalse(XMP::parse(str_replace('<!DOCTYPE x [<!ENTITY a "SECRET-entity">]>', '', str_replace('&a;', '', $text))));
+
+		$jpeg = $this->jpeg($this->segment(0xE1, JPEGImage::XMP_IDENTIFIER . $text));
+		self::assertNull(JPEGImage::fromString($jpeg)->getXMP());
+		$this->assertUnread($jpeg, ['XMP packet not read' => PrivacyCategory::UnreadCarrier]);
+	}
+
 	public function testWithoutTheDomExtensionAPacketReadsAsAbsentAndIsStillRemoved()
 	{
 		// The extension is suggested: without it a packet cannot be read, which is no

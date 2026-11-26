@@ -251,8 +251,13 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 	/**
 	 * Parses an XMP packet (raw RDF/XML, with or without the xpacket wrapper).
 	 * @param string $xml The packet text.
+	 * A document that declares a document type is not a packet.  XMP defines none, and a
+	 * document type is where entities are declared: the parser keeps a reference to one as
+	 * a node, so its own guard against expansion never sees it, and reading a property's
+	 * text then expands every reference, in memory the limit does not count until the text
+	 * comes back: a packet of a few kilobytes read as hundreds of megabytes.
 	 * @return false|static The parsed XMP, or false when the text is empty, the XML does
-	 *   not parse, or it carries no rdf:RDF element.
+	 *   not parse, it declares a document type, or it carries no rdf:RDF element.
 	 */
 	public static function parse(string $xml): false|static
 	{
@@ -264,7 +269,7 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 		$loaded = $dom->loadXML($xml);
 		libxml_clear_errors();
 		libxml_use_internal_errors($useErrors);
-		if (!$loaded || $dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->length === 0) {
+		if (!$loaded || $dom->doctype !== null || $dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->length === 0) {
 			return false;
 		}
 		return new static($dom);
