@@ -25,12 +25,14 @@ class CharsetConverterTest extends PHPUnit\Framework\TestCase
 
 	public function testToUTF8PassThroughAndConversion()
 	{
+		TestExtensions::requireIconv();
 		self::assertSame('plain', Utf8Converter::toUTF8('plain', 'UTF-8'));
 		self::assertSame("caf\u{E9}", Utf8Converter::toUTF8("caf\xE9", 'ISO-8859-1'));
 	}
 
 	public function testFromUTF8PassThroughAndConversion()
 	{
+		TestExtensions::requireIconv();
 		self::assertSame('plain', Utf8Converter::fromUTF8('plain', 'UTF-8'));
 		self::assertSame("caf\xE9", Utf8Converter::fromUTF8("caf\u{E9}", 'ISO-8859-1'));
 	}

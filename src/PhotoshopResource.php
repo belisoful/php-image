@@ -77,17 +77,21 @@ class PhotoshopResource
 	/** @var string The payload bytes. */
 	private string $_data;
 
+	/** The longest name a resource can have: it is stored behind one byte that states its length. */
+	public const MaxNameLength = 255;
+
 	/**
 	 * Constructs a resource.
 	 * @param int $id The resource id.
 	 * @param string $data The payload bytes.
 	 * @param string $name The resource name. Default ''.
+	 * @throws \InvalidArgumentException When the name is longer than a resource can state.
 	 */
 	public function __construct(int $id, string $data = '', string $name = '')
 	{
 		$this->_id = $id;
 		$this->_data = $data;
-		$this->_name = $name;
+		$this->setName($name);
 	}
 
 	/**
@@ -110,10 +114,15 @@ class PhotoshopResource
 
 	/**
 	 * Sets the resource name.
-	 * @param string $value The name.
+	 * @param string $value The name, of at most {@see MaxNameLength} bytes.
+	 * @throws \InvalidArgumentException When the name is longer than a resource can state.
 	 */
 	public function setName(string $value): void
 	{
+		if (strlen($value) > self::MaxNameLength) {
+			// Written anyway, the length byte wrapped and the rest of the name was read as the data.
+			throw new \InvalidArgumentException(sprintf('A Photoshop resource name holds at most %d bytes, and this one holds %d.', self::MaxNameLength, strlen($value)));
+		}
 		$this->_name = $value;
 	}
 

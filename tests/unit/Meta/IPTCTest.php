@@ -903,6 +903,7 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 
 	public function testTextWithNoDeclaredCharacterSetIsReadForWhatItIs()
 	{
+		TestExtensions::requireIconv();
 		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
 		$parse = static fn (string $block, ?string $charset = null): false|IPTC => IPTC::parse($block, $charset);
 		// Declared nothing and wrote UTF-8, as much software does.
@@ -915,9 +916,14 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		self::assertSame('grüß “so”', $iptc[IPTCTags::Headline]);
 		self::assertSame($latin, $iptc->toBinary(null, false), 'unchanged, it is written back as read');
 		// A byte Windows-1252 leaves undefined: as Latin-1, where every byte is a character
-		// (and that one a control character, which a headline does not keep).
+		// (and that one a control character, which a headline does not take: held as it was
+		// read, reported, and removed when the set is asked to conform).
 		$iptc = $parse($dataset(105, "a\x81\xE9"));
+		self::assertSame("a\u{81}é", $iptc[IPTCTags::Headline]);
+		self::assertSame([IPTCTags::Headline], array_keys($iptc->validate(ConformanceCategory::Type)));
+		self::assertSame(1, $iptc->conform(ConformanceCategory::Type));
 		self::assertSame('aé', $iptc[IPTCTags::Headline]);
+		self::assertSame([], $iptc->validate(ConformanceCategory::Type));
 
 		// A fallback that is a real character set is the one used; a set given to read() is not second-guessed.
 		IPTC::$fallbackCharset = 'ISO-8859-2';
@@ -935,6 +941,7 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 
 	public function testAnEditedSetThatDeclaredNothingSaysWhatItIsWrittenIn()
 	{
+		TestExtensions::requireIconv();
 		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
 		$parse = static fn (string $block, ?string $charset = null): false|IPTC => IPTC::parse($block, $charset);
 		$declaration = "\x1C\x01\x5A\x00\x03\x1B%G";
@@ -1037,6 +1044,92 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 
 		$iptc->clear();
 		self::assertSame([], $iptc->getUnknownDatasets());
+	}
+
+	public function testARecordOfAVendorsOwnIsKeptAmongTheOthers()
+	{
+		// FotoStation writes a record 240 beside the application record.  Read as no
+		// record set at all, the block was dropped by the first write: by-line with it.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(2, 80, 'Photographer') . $dataset(240, 10, 'station');
+		$iptc = IPTC::parse($block);
+		self::assertNotFalse($iptc);
+		self::assertSame(['Photographer'], $iptc[IPTCTags::ByLine]);
+		self::assertSame([$dataset(240, 10, 'station')], $iptc->getUnknownDatasets());
+		self::assertSame($block, $iptc->toBinary(null, false));
+		$iptc[IPTCTags::City] = 'Oslo';
+		self::assertSame($dataset(2, 80, 'Photographer') . $dataset(240, 10, 'station') . $dataset(2, 90, 'Oslo'), $iptc->toBinary('UTF-8', false));
+	}
+
+	public function testTextLongerThanItsDatasetAllowsIsHeldAsReadUntilTheSetIsAskedToConform()
+	{
+		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
+		$caption = str_repeat('c', 3000);
+		$block = $dataset(120, $caption) . $dataset(25, str_repeat('k', 100)) . $dataset(25, 'short') . $dataset(80, str_repeat('b', 60));
+		$iptc = IPTC::parse($block);
+
+		// Editing something else used to cut each of them to its bound.
+		$iptc[IPTCTags::City] = 'Oslo';
+		self::assertSame($caption, $iptc[IPTCTags::CaptionAbstract]);
+		self::assertSame($block . $dataset(90, 'Oslo'), $iptc->toBinary('UTF-8', false));
+
+		// Reported, and cut when that is asked for -- a repeated dataset value by value.
+		$found = $iptc->validate(ConformanceCategory::Type);
+		self::assertSame([IPTCTags::CaptionAbstract, IPTCTags::Keywords, IPTCTags::ByLine], array_keys($found));
+		self::assertSame(3, $iptc->conform(ConformanceCategory::Type));
+		self::assertSame(2000, strlen($iptc[IPTCTags::CaptionAbstract]));
+		self::assertSame([str_repeat('k', 64), 'short'], $iptc[IPTCTags::Keywords]);
+		self::assertSame([str_repeat('b', 32)], $iptc[IPTCTags::ByLine]);
+		self::assertSame([], $iptc->validate(ConformanceCategory::Type));
+
+		// A value the caller sets is fitted as it is taken.
+		$iptc[IPTCTags::CaptionAbstract] = $caption;
+		self::assertSame(2000, strlen($iptc[IPTCTags::CaptionAbstract]));
+	}
+
+	public function testTextThatIsNotInTheCharacterSetItsBlockDeclaresIsNotLost()
+	{
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		// Declared UTF-8, written as Windows-1252: such a by-line was written empty by the
+		// first edit of anything else, and by a scrub of another category.
+		$block = $dataset(1, 90, "\x1B%G") . $dataset(2, 80, "Jos\xE9") . $dataset(2, 120, 'caption') . $dataset(2, 90, 'Oslo');
+		$iptc = IPTC::parse($block);
+		self::assertSame(['José'], $iptc[IPTCTags::ByLine]);
+		self::assertSame($block, $iptc->toBinary(null, false), 'unchanged, it is written back as read');
+		self::assertSame(1, $iptc->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame($dataset(1, 90, "\x1B%G") . $dataset(2, 80, "Jos\xC3\xA9") . $dataset(2, 120, 'caption'), $iptc->toBinary(null, false));
+
+		// Bytes a caller sets that are not UTF-8 are read the same way, and not emptied.
+		$iptc = new IPTC();
+		$iptc[IPTCTags::Headline] = "gr\xFC\xDF";
+		self::assertSame('grüß', $iptc[IPTCTags::Headline]);
+	}
+
+	public function testADesignationThisLibraryCannotNameIsReplacedWhereTheTextIsWrittenAsUtf8()
+	{
+		TestExtensions::requireIconv();
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$unnamed = $dataset(1, 90, "\x1B(~");
+		$block = $unnamed . $dataset(2, 120, "caf\xE9");
+		$iptc = IPTC::parse($block);
+		self::assertSame('café', $iptc[IPTCTags::CaptionAbstract]);
+		self::assertSame($block, $iptc->toBinary(null, false), 'unchanged, it is written back as read');
+
+		// Edited, the text is written as UTF-8: under the designation it was read with it
+		// would be said to be in a set it is no longer in.
+		$iptc[IPTCTags::City] = 'Oslo';
+		self::assertSame(
+			$dataset(1, 90, "\x1B%G") . $dataset(2, 120, "caf\xC3\xA9") . $dataset(2, 90, 'Oslo'),
+			$iptc->toBinary(null, false),
+		);
+		// A caller that names a character set has chosen, and the designation is left.
+		self::assertSame($unnamed . $dataset(2, 120, "caf\xE9") . $dataset(2, 90, 'Oslo'), $iptc->toBinary('ISO-8859-1', false));
+
+		// Over plain text there is nothing a designation could be wrong about.
+		$plain = $unnamed . $dataset(2, 120, 'plain');
+		$iptc = IPTC::parse($plain);
+		$iptc[IPTCTags::City] = 'Oslo';
+		self::assertSame($plain . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false));
 	}
 
 	public function testUnknownTagKeysAreRefused()
@@ -1355,7 +1448,7 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 
 		// Reading it changes nothing, and it reads in the order the file had.
 		self::assertSame(['one', 'two'], $iptc[IPTCTags::Keywords]);
-		self::assertSame(str_repeat('n', 64), $iptc[IPTCTags::ObjectName]);
+		self::assertSame(str_repeat('n', 70), $iptc[IPTCTags::ObjectName], 'longer than its dataset allows, and held as it was read');
 		self::assertSame(4, $iptc[IPTCTags::EnvelopeRecordVersion]);
 		$order = [IPTCTags::CaptionAbstract, IPTCTags::Keywords, IPTCTags::ObjectName, IPTCTags::EnvelopeRecordVersion];
 		self::assertSame($order, array_keys($iptc->toArray()));
@@ -1373,7 +1466,8 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 	public function testAnEditedSetKeepsTheOrderItWasReadIn()
 	{
 		$block = $this->blockAsAnotherWriterLeftIt();
-		$name = "\x1C\x02\x05\x00\x40" . str_repeat('n', 64);
+		// The name is longer than its dataset allows: an edit of something else leaves it so.
+		$name = "\x1C\x02\x05\x00\x46" . str_repeat('n', 70);
 		$version = "\x1C\x01\x00\x00\x02\x00\x04";
 
 		// A changed value is written where the old one stood; what was read is now written

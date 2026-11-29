@@ -114,8 +114,14 @@ class ICCProfileTest extends PHPUnit\Framework\TestCase
 
 	public function testRepeatedTagContentSharesOneBlock()
 	{
-		// The three identical tone curves of a real profile are stored once.
+		// A profile that was only read is written as the bytes it was read from, its
+		// stored id still the digest of them.
 		$profile = ICCProfile::parse(ICCProfileBuilder::sRgb());
+		self::assertSame(bin2hex(ICCProfileBuilder::sRgb()), bin2hex($profile->toBinary()));
+
+		// Laid out afresh once it is changed, the three identical tone curves of a real
+		// profile are stored once.
+		$profile->setTag('cprt', ICCProfileBuilder::textTag('Edited'));
 		$bytes = $profile->toBinary();
 		$reparsed = ICCProfile::parse($bytes);
 		self::assertSame($profile->getTag('rTRC'), $reparsed->getTag('bTRC'));

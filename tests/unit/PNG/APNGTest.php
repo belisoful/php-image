@@ -110,6 +110,7 @@ class APNGTest extends PHPUnit\Framework\TestCase
 
 	public function testMetadataCoexistsWithAnimation()
 	{
+		TestExtensions::requireZlib();
 		$apng = PNGImage::fromString($this->animation()->toBinary());
 		$apng->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"></x:xmpmeta>');
 		$apng->setICCProfile(ICCProfileBuilder::sRgb());

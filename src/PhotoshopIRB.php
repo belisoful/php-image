@@ -254,6 +254,20 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	}
 
 	/**
+	 * Indicates whether the block holds an IPTC resource (0x0404) that does not read as a
+	 * record set: {@see getIPTC()} answers null for it as for a block with none, and this
+	 * tells the two apart.  A container writing its own record set into the block leaves
+	 * such a resource where it is, since removing what did not read is how a rewrite that
+	 * changed nothing came to drop it; it is reported as an unread carrier.
+	 * @return bool Whether an IPTC resource is there and was not read.
+	 */
+	public function getHasUnreadIptc(): bool
+	{
+		$data = (string) $this->getResource(PhotoshopResource::IptcNaa)?->getData();
+		return $data !== '' && static::IptcClass::parse($data) === false;
+	}
+
+	/**
 	 * Sets (or removes, when null) the embedded IPTC record set.  A resource already
 	 * holding those very bytes is left as it is, name and all.
 	 * @param ?IPTC $iptc The IPTC, or null to remove the resource.
@@ -510,6 +524,7 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	{
 		$kinds = [
 			'copies of Exif and XMP' => [PrivacyCategory::UnreadCarrier, 'a carrier held a second time, which does not read as one', []],
+			'IPTC resource not read' => [PrivacyCategory::UnreadCarrier, 'does not read as a record set', []],
 			'resources that repeat an id' => [PrivacyCategory::UnreadCarrier, 'only the first of an id is read', []],
 			'resources with no known purpose' => [PrivacyCategory::UnknownBlock, 'not a resource this library knows the purpose of', []],
 		];
@@ -525,6 +540,10 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 			} elseif (in_array($id, self::CarrierCopyResources, true)) {
 				if (!($read[$id] ?? false)) {
 					$kinds['copies of Exif and XMP'][2][] = $index;
+				}
+			} elseif ($id === PhotoshopResource::IptcNaa) {
+				if ($this->getHasUnreadIptc()) {
+					$kinds['IPTC resource not read'][2][] = $index;
 				}
 			} elseif (!self::isKnownResource($id)) {
 				$kinds['resources with no known purpose'][2][] = $index;

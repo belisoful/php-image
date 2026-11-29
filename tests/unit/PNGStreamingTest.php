@@ -98,4 +98,16 @@ class PNGStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertNotEmpty($png->getChunks());
 		fclose($source);
 	}
+
+	public function testALazyReadOfAPngThatEndsInsideAChunkFails()
+	{
+		// A chunk that states more bytes than the stream has left is no chunk: the reading
+		// is refused, with the exception a file that cannot be read is answered with.
+		$png = "\x89PNG\r\n\x1a\n" . pack('N', 13) . 'IHDR' . pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0) . pack('N', 0)
+			. pack('N', 40) . 'IDAT' . 'short';
+		$this->expectException(\RuntimeException::class);
+		$lazy = PNGImage::fromStreamLazy(TestIOHelper::dataResource($png));
+		$target = fopen('php://temp', 'r+b');
+		$lazy->streamTo($target);
+	}
 }

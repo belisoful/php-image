@@ -119,6 +119,9 @@ class GIFImage extends ImageFile
 	/** @var array<int, GIFExtension|GIFFrame> The block stream, in file order. */
 	private array $_blocks = [];
 
+	/** @var bool Whether a GIF87a stays that version though it holds extensions: it was read so, or the caller set it. */
+	private bool $_keepsVersion = false;
+
 	/** @var string Any bytes following the trailer, preserved verbatim. */
 	private string $_trailingBytes = '';
 
@@ -127,6 +130,12 @@ class GIFImage extends ImageFile
 
 	/** @var int The length of the data the parse has walked, for the part ceiling. */
 	private int $_partBytes = 0;
+
+	/** @var int The bytes a lazy read has read whole, beside the picture data it leaves in its source. */
+	private int $_heldBytes = 0;
+
+	/** The most bytes a lazy read takes from its source in one piece. */
+	protected const ReadPiece = 0x10000;
 
 	/** @var null|false|int Where the parse in progress last found an XMP packet's trailer; false when there is none ahead, null before it has looked. */
 	private null|false|int $_xmpTrailer = null;
@@ -154,10 +163,57 @@ class GIFImage extends ImageFile
 	// ─── Header ──────────────────────────────────────────────────────────────
 	//
 
-	/** @return string The version signature ('GIF87a' or 'GIF89a'). */
+	/**
+	 * Returns the version the file is written as.  A GIF87a given an extension -- a
+	 * comment, an XMP packet, a frame's delay -- is written as GIF89a, the version that
+	 * defines extension blocks.  One that was read holding them already, or that the caller
+	 * set to that version, is left as it is, and {@see validate()} reports it.
+	 * @return string The version signature ('GIF87a' or 'GIF89a').
+	 */
 	public function getVersion(): string
 	{
-		return $this->_version;
+		return $this->_version === self::Signature87a && !$this->_keepsVersion && $this->holdsExtensions() ? self::Signature89a : $this->_version;
+	}
+
+	/**
+	 * Tells whether the file holds an extension block, a frame's graphic control included.
+	 * @return bool Whether any block is one GIF89a defines.
+	 */
+	protected function holdsExtensions(): bool
+	{
+		foreach ($this->_blocks as $block) {
+			if ($block instanceof GIFExtension || $block->getHasGraphicControl()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Reports a GIF87a that holds extension blocks, which that version does not define.
+	 * @param int $types The {@see ConformanceCategory} flags to report.
+	 * @return array<string, string> What is wrong, by field.
+	 */
+	protected function validateFormat(int $types): array
+	{
+		if (($types & ConformanceCategory::Structure) && $this->getVersion() === self::Signature87a && $this->holdsExtensions()) {
+			return ['GIF version' => 'the file is GIF87a and holds extension blocks, which GIF89a defines'];
+		}
+		return [];
+	}
+
+	/**
+	 * Makes a GIF87a that holds extension blocks a GIF89a.
+	 * @param int $types The {@see ConformanceCategory} flags to correct.
+	 * @return int The number of corrections made.
+	 */
+	protected function conformFormat(int $types): int
+	{
+		if ($this->validateFormat($types) === []) {
+			return 0;
+		}
+		$this->_version = self::Signature89a;
+		return 1;
 	}
 
 	/**
@@ -171,6 +227,7 @@ class GIFImage extends ImageFile
 			throw new \InvalidArgumentException(sprintf('\'%s\' is not a GIF version signature; use GIF87a or GIF89a.', $value));
 		}
 		$this->_version = $value;
+		$this->_keepsVersion = true;   // the caller has chosen
 	}
 
 	/** @return int The color resolution bits (0-7). */
@@ -516,7 +573,9 @@ class GIFImage extends ImageFile
 	 * XMP packet and the first color profile are read, and the loop count is the
 	 * animation's: an extension after the first of an identity read only once is an
 	 * unread carrier, as are the record sets ImageMagick writes in extensions of its own;
-	 * any other application's extension is a block of unknown purpose.
+	 * any other application's extension is a block of unknown purpose.  So is a plain text
+	 * extension -- text the format would have drawn over the picture, which no reader in
+	 * use draws -- and an extension under a label the format does not define.
 	 * @return array<int, array{0: string, 1: int, 2: string}> By the block's place in the
 	 *   stream: the name of its kind, the {@see PrivacyCategory::Unread} flag, and what
 	 *   it is.
@@ -529,6 +588,11 @@ class GIFImage extends ImageFile
 		$further = $this->findReadCopies();
 		foreach ($this->_blocks as $index => $block) {
 			$identity = $block instanceof GIFExtension ? $block->getApplicationIdentifier() : null;
+			if ($block instanceof GIFExtension && !$block->getIsApplication() && $block->getLabel() !== GIFBlockType::CommentLabel) {
+				$unread[$index] = $block->getLabel() === GIFBlockType::PlainTextLabel
+					? ['plain text extensions', PrivacyCategory::UnknownBlock, 'text the format would draw over the picture, and no reader in use does']
+					: ['extensions of unknown purpose', PrivacyCategory::UnknownBlock, 'under a label the format does not define'];
+			}
 			if ($identity === null) {
 				continue;
 			}
@@ -888,6 +952,7 @@ class GIFImage extends ImageFile
 			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', sprintf("unexpected block marker 0x%02X at offset %d", $marker, $i)));
 		}
 		$this->_trailingBytes = substr($bytes, $i);
+		$this->_keepsVersion = $this->holdsExtensions();
 	}
 
 	/**
@@ -1098,7 +1163,7 @@ class GIFImage extends ImageFile
 			| ($this->_globalSorted ? 0x08 : 0)
 			| ($this->_globalColorTable !== null ? (GIFFrame::tableSizeBits($this->_globalColorTable) & 0x07) : 0);
 
-		$out = $this->_version
+		$out = $this->getVersion()
 			. pack('vv', $this->getWidthDirect() ?? 0, $this->getHeightDirect() ?? 0)
 			. chr($packed) . chr($this->_backgroundIndex) . chr($this->_aspectRatio);
 		return $this->_globalColorTable !== null ? $out . $this->_globalColorTable : $out;
@@ -1141,6 +1206,7 @@ class GIFImage extends ImageFile
 			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'missing GIF87a or GIF89a signature'));
 		}
 		$this->_partCount = 0;
+		$this->_heldBytes = 0;
 		$this->_version = substr($header, 0, 6);
 		$this->setWidthDirect(unpack('v', substr($header, 6, 2))[1]);
 		$this->setHeightDirect(unpack('v', substr($header, 8, 2))[1]);
@@ -1172,6 +1238,7 @@ class GIFImage extends ImageFile
 			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', sprintf('unexpected block marker 0x%02X', $marker)));
 		}
 		$this->_trailingBytes = $this->readRemaining($binary);
+		$this->_keepsVersion = $this->holdsExtensions();
 	}
 
 	/**
@@ -1238,6 +1305,18 @@ class GIFImage extends ImageFile
 	}
 
 	/**
+	 * Counts bytes a lazy read is about to hold against the
+	 * {@see ImageFile::assertHeldSize() file ceiling}: an extension or what follows the
+	 * trailer may be all of a file, and is read whole where a frame's picture is not.
+	 * @param int $bytes The bytes about to be read.
+	 */
+	private function hold(int $bytes): void
+	{
+		$this->_heldBytes += $bytes;
+		static::assertHeldSize($this->_heldBytes);
+	}
+
+	/**
 	 * Reads a sub-block chain (length-prefixed blocks ended by a zero block) verbatim.
 	 * @param BinaryReader $binary The reader.
 	 * @return string The chain bytes, including the terminating zero.
@@ -1250,6 +1329,7 @@ class GIFImage extends ImageFile
 			$out .= $sizeByte;
 			$size = ord($sizeByte);
 			if ($size !== 0) {
+				$this->hold($size + 1);
 				$out .= $binary->readBytes($size);
 			}
 		} while ($size !== 0);
@@ -1264,12 +1344,25 @@ class GIFImage extends ImageFile
 	private function readUntilTrailer(BinaryReader $binary): string
 	{
 		$trailer = GIFExtension::MagicTrailer;
-		$length = strlen($trailer);
+		$start = $binary->tell();
 		$buffer = '';
-		do {
-			$buffer .= $binary->readBytes(1);
-		} while (strlen($buffer) < $length || substr($buffer, -$length) !== $trailer);
-		return $buffer;
+		while (true) {
+			// Looked for in what is read a piece at a time, from where the last look left
+			// off: asked of every byte as it came, a packet took a read and a comparison for
+			// each byte it has.
+			$from = max(0, strlen($buffer) - strlen($trailer) + 1);
+			$piece = $binary->readUpTo(self::ReadPiece);
+			if ($piece === '') {
+				throw new \RuntimeException('Unexpected end of stream: the XMP packet has no trailer.');
+			}
+			$this->hold(strlen($piece));
+			$buffer .= $piece;
+			$end = strpos($buffer, $trailer, $from);
+			if ($end !== false) {
+				$binary->seek($start + $end + strlen($trailer));
+				return substr($buffer, 0, $end + strlen($trailer));
+			}
+		}
 	}
 
 	/**
@@ -1294,8 +1387,9 @@ class GIFImage extends ImageFile
 	private function readRemaining(BinaryReader $binary): string
 	{
 		$out = '';
-		while (($byte = $this->readByteOrNull($binary)) !== null) {
-			$out .= $byte;
+		while (($piece = $binary->readUpTo(self::ReadPiece)) !== '') {
+			$this->hold(strlen($piece));
+			$out .= $piece;
 		}
 		return $out;
 	}

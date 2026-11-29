@@ -68,6 +68,14 @@ class PNGImage extends ImageFile
 	public const ICCProfileName = 'ICC Profile';
 
 	/**
+	 * The chunks that open with a name of up to 79 characters, which is free text, and the
+	 * name a scrub of {@see PrivacyCategory::Description} gives each in its place: a
+	 * profile is as often named for the screen it was measured on as for what it is.
+	 * @var array<string, string>
+	 */
+	protected const NamedChunks = [PNGChunkType::ICCProfile => self::ICCProfileName, PNGChunkType::SuggestedPalette => 'palette', 'pCAL' => 'calibration'];
+
+	/**
 	 * @var string The text-chunk keyword under which the Photoshop image-resource block
 	 *   (and so the IPTC records inside it) is carried.  PNG defines no IPTC chunk; this
 	 *   hex-in-a-text-chunk convention is what ImageMagick and ExifTool read and write.
@@ -163,6 +171,12 @@ class PNGImage extends ImageFile
 
 	/** @var array<int, ImageChunk> The chunks in file order. */
 	private array $_chunks = [];
+
+	/** @var SourceRange|string The bytes after the last chunk: held, or where a lazy read left them in its source. */
+	private SourceRange|string $_trailing = '';
+
+	/** @var string[] The type of each chunk that was read stating a checksum that was not its own. */
+	private array $_damaged = [];
 
 	/**
 	 * Returns the format name.
@@ -355,6 +369,47 @@ class PNGImage extends ImageFile
 		}
 		$payload = self::ICCProfileName . "\x00" . "\x00" . $this->deflate($profile);
 		$this->setChunk(new (static::ChunkClass)(PNGChunkType::ICCProfile, strlen($payload), 0, $payload));
+		// A file holds a profile or the statement that it is sRGB, never both: the profile
+		// is what a decoder goes by, so the statement would at best repeat it.
+		$this->removeChunk(PNGChunkType::StandardRgb);
+	}
+
+	/**
+	 * Reports what only a PNG can tell of: chunks that were read stating a checksum that
+	 * was not theirs, which means the file was damaged -- a write states each anew, so
+	 * nothing else would ever say so -- and an `sRGB` chunk beside an ICC profile, where a
+	 * file may hold one of the two.  A lazy read does not check the checksums.
+	 * @param int $types The {@see ConformanceCategory} flags to report.
+	 * @return array<string, string> What is wrong, by field.
+	 */
+	protected function validateFormat(int $types): array
+	{
+		$found = [];
+		if (($types & ConformanceCategory::Structure) && $this->_damaged !== []) {
+			$found['PNG checksums'] = sprintf('%d of the chunks read (%s) stated a checksum that was not theirs', count($this->_damaged), implode(', ', array_unique($this->_damaged)));
+		}
+		if (($types & ConformanceCategory::Structure) && $this->getChunk(PNGChunkType::ICCProfile) !== null && $this->getChunk(PNGChunkType::StandardRgb) !== null) {
+			$found['PNG sRGB'] = 'an sRGB chunk beside an ICC profile, where a file may hold one of the two';
+		}
+		return $found;
+	}
+
+	/**
+	 * Corrects what {@see validateFormat()} reports: the `sRGB` chunk is removed, the
+	 * profile being what a decoder goes by, and the checksums are the ones a write states.
+	 * @param int $types The {@see ConformanceCategory} flags to correct.
+	 * @return int The number of corrections made.
+	 */
+	protected function conformFormat(int $types): int
+	{
+		$found = $this->validateFormat($types);
+		if (isset($found['PNG sRGB'])) {
+			$this->removeChunk(PNGChunkType::StandardRgb);
+		}
+		if (isset($found['PNG checksums'])) {
+			$this->_damaged = [];
+		}
+		return count($found);
 	}
 
 	/**
@@ -760,7 +815,8 @@ class PNGImage extends ImageFile
 	 * with the Author/Software/Creation Time keywords also under their own flags).  The
 	 * XMP packet's `iTXt` is not removed here; it is redacted in place by the XMP scrub so
 	 * its non-identifying properties survive, and the `Raw profile type` chunks are
-	 * reached through the IRB/IPTC scrubs the same way.
+	 * reached through the IRB/IPTC scrubs the same way.  The name an `iCCP`, `sPLT` or
+	 * `pCAL` chunk opens with is replaced ({@see NamedChunks}) and the chunk kept.
 	 * @param int $types The {@see PrivacyCategory} flags to remove.
 	 * @return int The number of text chunks removed.
 	 */
@@ -773,10 +829,22 @@ class PNGImage extends ImageFile
 			'Source' => PrivacyCategory::CameraModel | PrivacyCategory::Software,
 		];
 		$removed = 0;
+		$named = [];
 		foreach ($this->_chunks as $index => $chunk) {
 			if ($chunk->getType() === 'tIME' && ($types & PrivacyCategory::Timestamp)) {
 				unset($this->_chunks[$index]);   // when the picture was last changed
 				$removed++;
+			}
+			$nul = strpos($chunk->getData(), "\0");
+			if (isset(self::NamedChunks[$chunk->getType()]) && ($types & PrivacyCategory::Description) && $nul !== false) {
+				// The chunk stays, being the picture's, under a name that says only what it
+				// is: numbered after the first, since two palettes may not share one.
+				$count = $named[$chunk->getType()] = ($named[$chunk->getType()] ?? 0) + 1;
+				$name = self::NamedChunks[$chunk->getType()] . ($count > 1 ? " $count" : '');
+				if (substr($chunk->getData(), 0, $nul) !== $name) {
+					$chunk->setData($name . substr($chunk->getData(), $nul));
+					$removed++;
+				}
 			}
 			if (!in_array($chunk->getType(), self::TextChunks, true)) {
 				continue;
@@ -808,9 +876,17 @@ class PNGImage extends ImageFile
 		foreach ($this->classifyUnreadChunks() as $index => [$name, $category, $what]) {
 			$kinds[$name] ??= [$category, $what, 0, 0];
 			$kinds[$name][2]++;
-			$kinds[$name][3] += $this->_chunks[$index]->getSize();
+			$kinds[$name][3] += $this->_chunks[$index]->getHeldSize();
 		}
 		$found = [];
+		$trailing = $this->getTrailingLength();
+		if ($trailing > 0) {
+			$found['data after the end of the image'] = [
+				PrivacyCategory::TrailingData,
+				sprintf('%d bytes where no decoder of the picture looks', $trailing),
+				fn () => $this->removeTrailingData(),
+			];
+		}
 		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
 			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
 				$unread = array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name);
@@ -1338,6 +1414,7 @@ class PNGImage extends ImageFile
 		}
 
 		$this->_chunks = [];
+		$this->_damaged = [];
 		$i = 8;
 		while ($i + 8 <= $len) {
 			$size = (int) unpack('N', substr($bytes, $i, 4))[1];
@@ -1345,6 +1422,14 @@ class PNGImage extends ImageFile
 			$payload = substr($bytes, $i + 8, $size);
 			self::assertPartCount(count($this->_chunks) + 1, $len);
 			$this->_chunks[] = new (static::ChunkClass)($type, $size, $i + 8, $payload);
+			// A write states every checksum anew, so this is the one place a damaged file
+			// can be told from a sound one.
+			$checksum = hash_init('crc32b');
+			hash_update($checksum, $type);
+			hash_update($checksum, $payload);
+			if (substr($bytes, $i + 8 + $size, 4) !== hash_final($checksum, true)) {
+				$this->_damaged[] = $type;
+			}
 			if ($type === PNGChunkType::Header && strlen($payload) >= 8) {
 				$this->setWidthDirect((int) unpack('N', substr($payload, 0, 4))[1]);
 				$this->setHeightDirect((int) unpack('N', substr($payload, 4, 4))[1]);
@@ -1354,6 +1439,42 @@ class PNGImage extends ImageFile
 				break;
 			}
 		}
+		// What follows the last chunk is not the picture's, and is kept as it is: dropped,
+		// a write lost an appended file without a word, and a scrub never saw it.
+		$this->_trailing = substr($bytes, $i);
+	}
+
+	/**
+	 * Returns the bytes after the last chunk, where a decoder of this image does not look --
+	 * typically an appended file.  They are written back where they stood.
+	 * @return string The trailing bytes, or '' when there are none.
+	 */
+	public function getTrailingData(): string
+	{
+		return is_string($this->_trailing) ? $this->_trailing : $this->_trailing->read();
+	}
+
+	/**
+	 * Returns the length of the bytes after the last chunk, without reading the ones a
+	 * lazy read left in its source.
+	 * @return int The number of trailing bytes.
+	 */
+	public function getTrailingLength(): int
+	{
+		return is_string($this->_trailing) ? strlen($this->_trailing) : $this->_trailing->getLength();
+	}
+
+	/**
+	 * Removes the bytes after the last chunk ({@see getTrailingData()}).
+	 * {@see clearPrivateData()} does this when {@see PrivacyCategory::TrailingData} is
+	 * asked for, as it is by default, since no carrier reaches what they hold.
+	 * @return bool Whether anything was removed.
+	 */
+	public function removeTrailingData(): bool
+	{
+		$removed = $this->getTrailingLength() > 0;
+		$this->_trailing = '';
+		return $removed;
 	}
 
 	/**
@@ -1391,6 +1512,7 @@ class PNGImage extends ImageFile
 			throw new \UnexpectedValueException(sprintf('PNG data is invalid: %s.', 'missing PNG signature'));
 		}
 		$this->_chunks = [];
+		$held = 0;
 		while (true) {
 			$start = $binary->tell();
 			try {
@@ -1407,6 +1529,7 @@ class PNGImage extends ImageFile
 				$binary->seek($start + 8 + $size + 4);
 				continue;
 			}
+			self::assertHeldSize($held += $size);   // before it is read: the size is the file's word
 			$payload = $binary->readBytes($size);
 			$binary->seek($binary->tell() + 4);   // skip the CRC
 			$this->_chunks[] = new (static::ChunkClass)($type, $size, $start + 8, $payload);
@@ -1415,9 +1538,14 @@ class PNGImage extends ImageFile
 				$this->setHeightDirect((int) unpack('N', substr($payload, 4, 4))[1]);
 			}
 			if ($type === PNGChunkType::End) {
+				$start += 8 + $size + 4;
 				break;
 			}
 		}
+		// What follows the last chunk stays in the source, and is copied from there.
+		$binary->seek(0, SEEK_END);
+		$length = $binary->tell() - $start;
+		$this->_trailing = $length > 0 ? new SourceRange($stream, $start, $length) : '';
 	}
 
 	/**
@@ -1443,7 +1571,7 @@ class PNGImage extends ImageFile
 			$data = $chunk->getData();
 			$written += StreamIO::writeAll($target, pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data)));
 		}
-		return $written;
+		return $written + (is_string($this->_trailing) ? StreamIO::writeAll($target, $this->_trailing) : $this->_trailing->writeTo($target));
 	}
 
 	/**
@@ -1462,6 +1590,7 @@ class PNGImage extends ImageFile
 			$parts[] = $data;
 			$parts[] = pack('N', crc32($type . $data));
 		}
+		$parts[] = $this->getTrailingData();
 		return implode('', $parts);
 	}
 

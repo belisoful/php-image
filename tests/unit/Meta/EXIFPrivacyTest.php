@@ -332,6 +332,50 @@ class EXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, TOpenEXIF::category('', 0x7777), 'a directory behind any other pointer is left as it is');
 	}
 
+	public function testTheTimeAPositionWasFixedGoesWithTheOtherTimes()
+	{
+		// Filed under the position alone, a scrub of the times left the date and the time
+		// of day the picture was taken, to the second, in the GPS directory.
+		$build = static function (bool $position): EXIF {
+			$exif = new EXIF();
+			$exif->getIfd0()->setTagValues(33434, TIFFDataType::URational, [[1, 60]]);
+			$gps = $exif->getGpsIfd(true);
+			$gps->setTagValues(EXIF::GpsTimeStampTag, TIFFDataType::URational, [[3, 1], [4, 1], [5, 1]]);
+			$gps->setTagValues(EXIF::GpsDateStampTag, TIFFDataType::Ascii, "2026:01:02\0");
+			if ($position) {
+				$gps->setTagValues(2, TIFFDataType::URational, [[59, 1], [54, 1], [0, 1]]);
+			}
+			return EXIF::fromSegment($exif->toBinary());
+		};
+		$exif = $build(true);
+		self::assertSame(2, $exif->clearPrivateData(PrivacyCategory::Timestamp));
+		self::assertSame([2], array_keys(EXIF::fromSegment($exif->toBinary())->getGpsIfd()->getTags()), 'the position is left');
+		// With nothing else in it, the directory is not kept for its pointer's sake.
+		$exif = $build(false);
+		self::assertSame(2, $exif->clearPrivateData(PrivacyCategory::Timestamp));
+		$round = EXIF::fromSegment($exif->toBinary());
+		self::assertNull($round->getGpsIfd());
+		self::assertSame([33434], array_keys($round->getIfd0()->getTags()));
+		// The position takes all of it, as before.
+		$exif = $build(true);
+		self::assertSame(1, $exif->clearPrivateData(PrivacyCategory::Location));
+		self::assertNull(EXIF::fromSegment($exif->toBinary())->getGpsIfd());
+	}
+
+	public function testADirectoryTheFileAlreadyHadEmptyIsLeftWithItsPointer()
+	{
+		// A scrub drops the pointer of a directory it emptied.  One that was empty as the
+		// file came is the file's own, and nothing of it is a scrub's to change.
+		$exif = new EXIF();
+		$exif->getIfd0()->setTagValues(315, TIFFDataType::Ascii, "artist\0");
+		$exif->getIfd0()->setTagValues(TIFFDocument::SubIfdsTag, TIFFDataType::ULong, [0])->setSubIfd(new TIFFIfd());
+		$exif = EXIF::fromSegment($exif->toBinary());
+		self::assertSame(1, $exif->clearPrivateData(PrivacyCategory::Author));
+		$round = EXIF::fromSegment($exif->toBinary());
+		self::assertSame([TIFFDocument::SubIfdsTag], array_keys($round->getIfd0()->getTags()));
+		self::assertSame([], $round->getIfd0()->getTag(TIFFDocument::SubIfdsTag)->getSubIfds()[0]->getTags());
+	}
+
 	public function testAFieldIsRemovedFromWhicheverDirectoryHoldsIt()
 	{
 		// Bound to the directory a field belongs in, a list is one a file gets round by
@@ -379,10 +423,12 @@ class EXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $build()->getUnreadData(PrivacyCategory::UnreadCarrier | PrivacyCategory::TrailingData));
 
 		foreach ([PrivacyCategory::SerialNumber => [42033], PrivacyCategory::MakerNote => [EXIF::MakerNoteTag], PrivacyCategory::Author => [315, 315],
-			PrivacyCategory::Software => [305], PrivacyCategory::Location => [1, 0x7777, TIFFDocument::GpsIfdTag], PrivacyCategory::UnknownBlock => [41986, 0x7777, 0x7777]] as $flag => $gone) {
+			PrivacyCategory::Software => [305, TIFFDocument::SubIfdsTag], PrivacyCategory::Location => [1, 0x7777, TIFFDocument::GpsIfdTag], PrivacyCategory::UnknownBlock => [41986, 0x7777, 0x7777]] as $flag => $gone) {
 			$exif = $build();
-			// A directory goes with the field that points at it, and counts once.
-			self::assertSame($flag === PrivacyCategory::Location ? 1 : count($gone), $exif->clearPrivateData($flag));
+			// A directory goes with the field that points at it, and counts once; so does
+			// the field pointing at a directory left with nothing in it, which counts for nothing.
+			$counted = [PrivacyCategory::Location => 1, PrivacyCategory::Software => 1][$flag] ?? count($gone);
+			self::assertSame($counted, $exif->clearPrivateData($flag));
 			$left = $all;
 			foreach ($gone as $id) {
 				unset($left[array_search($id, $left, true)]);
@@ -394,7 +440,8 @@ class EXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		$exif = $build();
 		self::assertGreaterThan(0, $exif->clearPrivateData());
 		$round = EXIF::fromSegment($exif->toBinary());
-		self::assertSame([TIFFDocument::SubIfdsTag, 33434, TIFFDocument::ExifIfdTag, 41986, 50721], $held($round));
+		// The picture under the first held only what went, and is not kept for its pointer's sake.
+		self::assertSame([33434, TIFFDocument::ExifIfdTag, 41986, 50721], $held($round));
 		self::assertCount(1, $round->getTiff()->getIfds(), 'the directories after the first went with the thumbnail');
 		self::assertSame([], $round->getUnreadData());
 		self::assertSame(0, $round->clearPrivateData());

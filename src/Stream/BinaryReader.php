@@ -143,6 +143,17 @@ class BinaryReader
 	}
 
 	/**
+	 * Reads up to a number of bytes from the current position: fewer where the source
+	 * ends first, and none at its end.
+	 * @param int $length The most bytes to read.
+	 * @return string The bytes read.
+	 */
+	public function readUpTo(int $length): string
+	{
+		return StreamIO::readAll($this->_source, max(0, $length));
+	}
+
+	/**
 	 * Reads an unsigned 16-bit integer in the configured byte order.
 	 * @throws \RuntimeException When the source ends first.
 	 * @return int The value.

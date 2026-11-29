@@ -125,6 +125,12 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	/** The EXIF-IFD makernote tag. */
 	public const MakerNoteTag = 37500;
 
+	/** The time of day the position was fixed, in the GPS directory (GPSTimeStamp). */
+	public const GpsTimeStampTag = 7;
+
+	/** The date the position was fixed, in the GPS directory (GPSDateStamp). */
+	public const GpsDateStampTag = 29;
+
 	/** The IFD1 thumbnail offset (JPEGInterchangeFormat) tag. */
 	public const ThumbnailOffsetTag = 513;
 
@@ -1530,6 +1536,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 		// asked to go each hold fields of their own.  A field that is removed takes the
 		// directories it points at with it, and what they hold is not counted again.
 		$gone = [];
+		$emptied = [];
 		foreach ($this->classifyFields() as [$directory, $tag, $category]) {
 			$lost = isset($gone[spl_object_id($directory)]) || ($category & $types) !== 0;
 			if ($lost) {
@@ -1539,7 +1546,20 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			}
 			if ($lost && !isset($gone[spl_object_id($directory)])) {
 				$directory->removeTag($tag->getId());
+				$emptied[spl_object_id($directory)] = true;
 				$removed++;
+			}
+		}
+		// A directory this left with no field is not kept for the sake of the field that
+		// points at it: a pointer at an empty directory is what some readers refuse the
+		// file for.  Deepest first, so a directory left holding only such a pointer goes
+		// too; one the file already had empty is the file's, and stays.
+		foreach ($emptied === [] ? [] : array_reverse($this->classifyFields()) as [$directory, $tag]) {
+			$children = $tag->getSubIfds();
+			$kept = array_filter($children, static fn (TIFFIfd $child): bool => $child->getTags() !== [] || !isset($emptied[spl_object_id($child)]));
+			if ($children !== [] && $kept === []) {
+				$directory->removeTag($tag->getId());
+				$emptied[spl_object_id($directory)] = true;
 			}
 		}
 
@@ -1610,6 +1630,11 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	 */
 	protected static function fieldCategory(string $space, int $id): int
 	{
+		if ($space === EXIFTags::GPS && ($id === self::GpsTimeStampTag || $id === self::GpsDateStampTag)) {
+			// When the position was fixed: the directory goes whole with the position, and
+			// these two go from it with the other times where only those are asked for.
+			return PrivacyCategory::Timestamp;
+		}
 		if ($space !== self::MainSpace) {
 			return isset(EXIFTags::Definitions[$space]) && !isset(EXIFTags::Definitions[$space][$id]) ? PrivacyCategory::UnknownBlock : 0;
 		}

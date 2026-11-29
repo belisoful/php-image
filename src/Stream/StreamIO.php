@@ -32,6 +32,9 @@ class StreamIO
 	/** @var int The bytes asked of a stream at a time when a read is bounded. */
 	public const ReadSize = 0x100000;
 
+	/** The most bytes cut from what is left to write, once a target has taken less than it was given. */
+	public const WriteSize = 0x10000;
+
 	/**
 	 * Reads a byte source in full, from its current position.  A string passes through
 	 * unchanged, so a caller can hand any of the three accepted forms straight in.
@@ -89,7 +92,10 @@ class StreamIO
 		$length = strlen($bytes);
 		$total = 0;
 		while ($total < $length) {
-			$slice = $total === 0 ? $bytes : substr($bytes, $total);
+			// Only what a call may take is cut from the rest.  Cut whole on every pass, the
+			// rest was copied once for each write a slow target accepted in part: the
+			// square of their count.
+			$slice = $total === 0 ? $bytes : substr($bytes, $total, self::WriteSize);
 			$written = $isStream ? $target->write($slice) : fwrite($target, $slice);
 			if ($written === false || $written < 1) {
 				throw new \RuntimeException(sprintf('The target stream stopped accepting bytes after %s of %s.', $total, $length));

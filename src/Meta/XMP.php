@@ -286,7 +286,14 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 		if (!$loaded || $dom->doctype !== null || $dom->getElementsByTagNameNS(self::NS_RDF, 'RDF')->length === 0) {
 			return false;
 		}
-		return new static($dom);
+		$xmp = new static($dom);
+		// A packet is written back with the padding it had, and writable or not as it
+		// said.  Given this library's own two kilobytes, a packet that had none came back
+		// from a scrub longer than it went in, and no longer fitted where it had lain.
+		$end = strrpos($xml, '<?xpacket end=');
+		$xmp->_packetPadding = $end === false ? 0 : max(0, $end - strlen(rtrim(substr($xml, 0, $end), " \t\r\n")) - 1);
+		$xmp->_writable = $end === false || substr($xml, $end + 15, 1) !== 'r';
+		return $xmp;
 	}
 
 	/**
@@ -1066,7 +1073,7 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 	protected const PrivacyProperties = [
 		PrivacyCategory::Location => [
 			[self::NS_EXIF, 'GPSLatitude'], [self::NS_EXIF, 'GPSLongitude'], [self::NS_EXIF, 'GPSAltitude'],
-			[self::NS_EXIF, 'GPSAltitudeRef'], [self::NS_EXIF, 'GPSTimeStamp'], [self::NS_EXIF, 'GPSVersionID'],
+			[self::NS_EXIF, 'GPSAltitudeRef'], [self::NS_EXIF, 'GPSVersionID'],
 			[self::NS_EXIF, 'GPSMapDatum'], [self::NS_EXIF, 'GPSImgDirection'], [self::NS_EXIF, 'GPSImgDirectionRef'],
 			[self::NS_EXIF, 'GPSDestLatitude'], [self::NS_EXIF, 'GPSDestLongitude'], [self::NS_EXIF, 'GPSAreaInformation'],
 			[self::NS_EXIF, 'GPSProcessingMethod'], [self::NS_EXIF, 'GPSSpeed'], [self::NS_EXIF, 'GPSSpeedRef'],
@@ -1231,6 +1238,11 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 					self::$_propertyCategories["$uri $local"] = $flag;
 				}
 			}
+		}
+		if ($namespace === self::NS_EXIF && ($name === 'GPSTimeStamp' || $name === 'GPSDateStamp')) {
+			// When the position was fixed is a time as much as it is part of the position:
+			// asked to remove either, a scrub removes it.
+			return PrivacyCategory::Location | PrivacyCategory::Timestamp;
 		}
 		$category = self::$_propertyCategories["$namespace $name"] ?? null;
 		if ($category !== null) {
@@ -1653,7 +1665,9 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 	{
 		$padding = '';
 		if ($pad && $this->_packetPadding > 0) {
-			$padding = str_repeat(str_repeat(' ', 63) . "\n", max(1, intdiv($this->_packetPadding, 64)));
+			// Lines of sixty-four, and what is left over as a shorter one: as many bytes as asked for.
+			$padding = str_repeat(str_repeat(' ', 63) . "\n", intdiv($this->_packetPadding, 64))
+				. ($this->_packetPadding % 64 > 0 ? str_repeat(' ', $this->_packetPadding % 64 - 1) . "\n" : '');
 		}
 		return "<?xpacket begin=\"\u{FEFF}\" id=\"" . self::XPACKET_ID . "\"?>\n"
 			. $this->toXml() . "\n"

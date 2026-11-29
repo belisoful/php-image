@@ -86,6 +86,18 @@ class RIFFContainer
 	/** @var array<int, ImageChunk> The chunks in file order. */
 	private array $_chunks = [];
 
+	/** @var string The bytes of the container after its last whole chunk: fewer than the header of one, and counted in its size. */
+	private string $_remainder = '';
+
+	/** @var SourceRange|string The whole RIFF chunks of one form type that follow the first, as the `AVIX` segments of an OpenDML movie do: held, or where a lazy read left them in its source. */
+	private SourceRange|string $_segments = '';
+
+	/** @var ?string The form type of those, or null when none follows. */
+	private ?string $_segmentForm = null;
+
+	/** @var SourceRange|string The bytes after all of that: held, or where a lazy read left them in its source. */
+	private SourceRange|string $_trailing = '';
+
 	/** @var array<string, true> The ids whose real size a 64-bit container keeps in `ds64`, as the write in progress found them. */
 	private array $_size64Ids = [];
 
@@ -151,13 +163,17 @@ class RIFFContainer
 		$sizes64 = [];
 		$count = 0;
 		$walked = 0;
+		$held = 0;
+		$binary->seek(0, SEEK_END);
+		$length = $binary->tell();
+		$binary->seek(12);
+		$end = $riff->bodyEnd(substr($header, 4, 4), $sizes64, $length);
 		while (true) {
 			$start = $binary->tell();
-			try {
-				$chunkHeader = $binary->readBytes(8);
-			} catch (\RuntimeException $e) {
+			if ($start + 8 > $end) {
 				break;   // no more chunks
 			}
+			$chunkHeader = $binary->readBytes(8);
 			$id = substr($chunkHeader, 0, 4);
 			$size = self::unpackSize(substr($chunkHeader, 4, 4), $big);
 			if ($size === RIFFChunkType::Size64Sentinel && isset($sizes64[$id])) {
@@ -174,9 +190,11 @@ class RIFFContainer
 			if (in_array($id, $deferTypes, true) || ($isList && in_array($qualified, $deferTypes, true))) {
 				$riff->_chunks[] = static::ChunkClass::deferred($id, $size, $start + 8, new SourceRange($stream, $start, $whole));
 			} else {
+				ImageFile::assertHeldSize($held += $size);   // before it is read: the size is the file's word
 				$payload = $binary->readBytes($size);
 				if ($id === RIFFChunkType::DataSize64) {
 					$sizes64 = self::readSize64Chunk($payload);   // the first chunk sizes the rest
+					$end = $riff->bodyEnd(substr($header, 4, 4), $sizes64, $length);
 				}
 				$chunk = $isList
 					? new (static::ListClass)($id, $size, $start + 8, $payload, 0, $big)
@@ -188,6 +206,23 @@ class RIFFContainer
 			}
 			$binary->seek($start + $whole);
 		}
+		// What follows the last whole chunk: the few bytes the container counts as its own,
+		// then what stays in the source and is copied from there -- the RIFF chunks that
+		// follow the container, and the rest.
+		$riff->_remainder = $start < $end ? $binary->readBytes($end - $start) : '';
+		$from = $at = max($start, $end);
+		while ($at + 12 <= $length) {
+			$binary->seek($at);
+			$segment = $riff->readSegmentHeader($binary->readBytes(12), $length - $at);
+			if ($segment === null) {
+				break;
+			}
+			ImageFile::assertPartCount(++$count, $length);
+			$riff->_segmentForm = $segment[0];
+			$at += $segment[1];
+		}
+		$riff->_segments = $at > $from ? new SourceRange($stream, $from, $at - $from) : '';
+		$riff->_trailing = $length > $at ? new SourceRange($stream, $at, $length - $at) : '';
 		return $riff;
 	}
 
@@ -433,6 +468,12 @@ class RIFFContainer
 			$parts[] = str_repeat("\0", strlen($data) & 1);   // pad to an even length
 			$length += 8 + strlen($data) + (strlen($data) & 1);
 		}
+		// What the file held past its last chunk goes back where it stood: the bytes the
+		// container counted as its own, the RIFF chunks that follow it, and the rest.
+		$parts[] = $this->_remainder;
+		$parts[] = is_string($this->_segments) ? $this->_segments : $this->_segments->read();
+		$parts[] = is_string($this->_trailing) ? $this->_trailing : $this->_trailing->read();
+		$length += strlen($this->_remainder);
 		$parts[1] = self::packSize($this->storedSize('', $length), $big);
 		return implode('', $parts);
 	}
@@ -453,9 +494,10 @@ class RIFFContainer
 		$this->updateSize64();
 		$bodyLength = strlen($this->getFormType());
 		foreach ($this->getChunks() as $chunk) {
-			$dataLength = $chunk->getDeferredRange() !== null ? $chunk->getSize() : strlen($chunk->getData());
+			$dataLength = $chunk->getHeldSize();
 			$bodyLength += 8 + $dataLength + ($dataLength & 1);
 		}
+		$bodyLength += strlen($this->_remainder);
 		$written = StreamIO::writeAll($target, $this->_signature . self::packSize($this->storedSize('', $bodyLength), $big) . $this->getFormType());
 		foreach ($this->getChunks() as $chunk) {
 			$range = $chunk->getDeferredRange();
@@ -469,6 +511,10 @@ class RIFFContainer
 				$bytes .= "\0";
 			}
 			$written += StreamIO::writeAll($target, $bytes);
+		}
+		$written += StreamIO::writeAll($target, $this->_remainder);
+		foreach ([$this->_segments, $this->_trailing] as $rest) {
+			$written += is_string($rest) ? StreamIO::writeAll($target, $rest) : $rest->writeTo($target);
 		}
 		return $written;
 	}
@@ -486,7 +532,137 @@ class RIFFContainer
 		}
 		$this->_signature = substr($bytes, 0, 4);
 		$this->_formType = substr($bytes, 8, 4);
-		[$this->_chunks] = self::parseChunks($bytes, 12, $len, 0, 0, $this->getIsBigEndian(), $this->readSize64($bytes));
+		$sizes64 = $this->readSize64($bytes);
+		// The container ends where its size says, and not where the file does.  What lies
+		// past that is kept as it is: read as chunks of the container, an appended file was
+		// rewritten under sizes it never stated, the further segments of an OpenDML movie
+		// were chunks of no known purpose, and what was no whole chunk was dropped.
+		$end = $this->bodyEnd(substr($bytes, 4, 4), $sizes64, $len);
+		$count = 0;
+		$total = $len;
+		[$this->_chunks, $this->_remainder] = self::parseChunks($bytes, 12, $end, 0, 0, $this->getIsBigEndian(), $sizes64, $count, $total);
+		$at = $end;
+		while (($segment = $this->readSegmentHeader(substr($bytes, $at, 12), $len - $at)) !== null) {
+			ImageFile::assertPartCount(++$count, $len);
+			$this->_segmentForm = $segment[0];
+			$at += $segment[1];
+		}
+		$this->_segments = substr($bytes, $end, $at - $end);
+		$this->_trailing = substr($bytes, $at);
+	}
+
+	/**
+	 * Works out where the container ends: eight bytes of header and the size it states,
+	 * with the byte that pads an odd one.  A size that reaches past the end of the file,
+	 * or is too small to hold the form type, says nothing, and the container then runs to
+	 * the end of the file.
+	 * @param string $stored The four bytes of the size, as stored.
+	 * @param array<string, int> $sizes64 The real sizes of a 64-bit container, from its `ds64` chunk.
+	 * @param int $length The length of the file.
+	 * @return int The offset the container ends at.
+	 */
+	protected function bodyEnd(string $stored, array $sizes64, int $length): int
+	{
+		$size = self::unpackSize($stored, $this->getIsBigEndian());
+		if ($size === RIFFChunkType::Size64Sentinel && isset($sizes64[''])) {
+			$size = $sizes64[''];
+		}
+		$end = 8 + $size + ($size & 1);
+		return $size < 4 || $end > $length ? $length : $end;
+	}
+
+	/**
+	 * Reads the header of a RIFF chunk that follows the first: one with the signature of
+	 * this container, whole within the file, and of the form type of the ones before it.
+	 * @param string $header The twelve bytes at its place.
+	 * @param int $room The bytes from there to the end of the file.
+	 * @return ?array{0: string, 1: int} Its form type and its whole length, or null where
+	 *   no such chunk lies.
+	 */
+	protected function readSegmentHeader(string $header, int $room): ?array
+	{
+		if (strlen($header) < 12 || substr($header, 0, 4) !== $this->_signature) {
+			return null;
+		}
+		$size = self::unpackSize(substr($header, 4, 4), $this->getIsBigEndian());
+		$form = substr($header, 8, 4);
+		if ($size < 4 || 8 + $size > $room || ($this->_segmentForm ?? $form) !== $form) {
+			return null;
+		}
+		return [$form, min($room, 8 + $size + ($size & 1))];
+	}
+
+	/**
+	 * Returns the form type of the RIFF chunks that follow the first.  An OpenDML movie
+	 * longer than its first chunk may be continues in chunks of the form `AVIX`, which are
+	 * as much the movie as the first; after any other file, a further RIFF chunk is an
+	 * appended file.  Which it is is the format's to say: this class keeps them, writes
+	 * them back where they stood, and removes them only when asked ({@see removeSegments()}).
+	 * @return ?string The form type they share, or null when none follows.
+	 */
+	public function getSegmentForm(): ?string
+	{
+		return $this->_segmentForm;
+	}
+
+	/**
+	 * Returns the length of the RIFF chunks that follow the first.
+	 * @return int Their length in bytes.
+	 */
+	public function getSegmentsLength(): int
+	{
+		return is_string($this->_segments) ? strlen($this->_segments) : $this->_segments->getLength();
+	}
+
+	/**
+	 * Removes the RIFF chunks that follow the first ({@see getSegmentForm()}).
+	 * @return bool Whether anything was removed.
+	 */
+	public function removeSegments(): bool
+	{
+		$removed = $this->getSegmentsLength() > 0;
+		$this->_segments = '';
+		$this->_segmentForm = null;
+		return $removed;
+	}
+
+	/**
+	 * Returns the bytes no chunk accounts for, where a reader of this file does not look:
+	 * what the container holds after its last whole chunk, unless that is padding, and what
+	 * follows the container and any further RIFF chunks -- typically an appended file.
+	 * They are written back where they stood.
+	 * @return string The trailing bytes, or '' when there are none.
+	 */
+	public function getTrailingData(): string
+	{
+		return (trim($this->_remainder, "\0") === '' ? '' : $this->_remainder) . (is_string($this->_trailing) ? $this->_trailing : $this->_trailing->read());
+	}
+
+	/**
+	 * Returns the length of the bytes no chunk accounts for ({@see getTrailingData()}),
+	 * without reading the ones a lazy read left in its source.
+	 * @return int The number of trailing bytes.
+	 */
+	public function getTrailingLength(): int
+	{
+		return (trim($this->_remainder, "\0") === '' ? 0 : strlen($this->_remainder))
+			+ (is_string($this->_trailing) ? strlen($this->_trailing) : $this->_trailing->getLength());
+	}
+
+	/**
+	 * Removes the bytes no chunk accounts for ({@see getTrailingData()}).  Where further
+	 * RIFF chunks follow the container, the bytes after its last chunk are made padding
+	 * and not taken out: taken out, everything after them would move.
+	 * @return bool Whether anything was removed.
+	 */
+	public function removeTrailingData(): bool
+	{
+		$removed = $this->getTrailingLength() > 0;
+		$this->_trailing = '';
+		if (trim($this->_remainder, "\0") !== '') {   // padding is the file's own, and stays
+			$this->_remainder = $this->_segmentForm === null ? '' : str_repeat("\0", strlen($this->_remainder));
+		}
+		return $removed;
 	}
 
 	/**

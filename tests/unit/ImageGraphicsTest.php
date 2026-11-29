@@ -591,7 +591,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 		// GD refuses an allocation whose size overflows; both entry points answer false
 		// rather than handing back a broken image.
 		$huge = 200000000;
-		self::assertFalse(@ImageGraphics::fromRgbPixels('', $huge, $huge, ImageGraphicsMode::GD));
+		self::assertFalse(@ImageGraphics::getLibrary(ImageGraphicsMode::GD)->fromRgbPixels('', $huge, $huge));
 		self::assertFalse(@ImageGraphics::resampled($this->gdImage(4, 4), $huge, $huge));
 	}
 

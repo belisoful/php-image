@@ -2,6 +2,7 @@
 
 use Belisoful\Image\ConformableInterface;
 use Belisoful\Image\ConformanceCategory;
+use Belisoful\Image\GIFImage;
 use Belisoful\Image\ImageFile;
 use Belisoful\Image\JPEGImage;
 use Belisoful\Image\Meta\EXIF;
@@ -353,6 +354,82 @@ class ConformanceTest extends PHPUnit\Framework\TestCase
 		self::assertSame(['XMP dc:subject', 'XMP dc:title', 'XMP dc:creator', 'XMP xmpMM:DerivedFrom'], array_keys($read->validate()));
 		self::assertSame(3, $read->conform());
 		self::assertSame(['XMP xmpMM:DerivedFrom'], array_keys(PNGImage::fromString($read->toBinary())->validate()));
+	}
+
+	public function testAGif87aGivenAnExtensionIsWrittenAsGif89a()
+	{
+		// One frame of one pixel, and nothing GIF89a defines.
+		$gif = 'GIF87a' . pack('vv', 1, 1) . "\x80\x00\x00" . "\x00\x00\x00\xFF\xFF\xFF"
+			. ',' . pack('vvvv', 0, 0, 1, 1) . "\x00" . "\x02\x02\x44\x01\x00" . ';';
+		$image = GIFImage::fromString($gif);
+		self::assertSame('GIF87a', $image->getVersion());
+		self::assertSame($gif, $image->toBinary());
+		self::assertSame([], $image->validate());
+
+		// Extension blocks are what the later version added: given one, the file is that version.
+		$image->addComment('a comment');
+		self::assertSame('GIF89a', $image->getVersion());
+		$written = $image->toBinary();
+		self::assertStringStartsWith('GIF89a', $written);
+		self::assertSame([], $image->validate());
+
+		// One that came holding them is written as it came, and reported; so is one the
+		// caller set to that version.
+		$odd = 'GIF87a' . substr($written, 6);
+		$image = GIFImage::fromString($odd);
+		self::assertSame($odd, $image->toBinary());
+		self::assertSame(['GIF version'], array_keys($image->validate()));
+		self::assertSame([], $image->validate(ConformanceCategory::All & ~ConformanceCategory::Structure));
+		self::assertSame(0, $image->conform(ConformanceCategory::Type));
+		self::assertSame(1, $image->conform());
+		self::assertSame($written, $image->toBinary());
+		self::assertSame(0, $image->conform());
+		$image->setVersion('GIF87a');
+		self::assertSame($odd, $image->toBinary());
+		self::assertSame(['GIF version'], array_keys($image->validate()));
+	}
+
+	public function testAPngHoldsAProfileOrTheStatementThatItIsSrgbAndSaysWhenItWasDamaged()
+	{
+		TestExtensions::requireZlib();
+		$chunk = static fn (string $type, string $data): string => pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data));
+		$png = static fn (string $chunks): string => "\x89PNG\r\n\x1A\n" . $chunk('IHDR', pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0)) . $chunks
+			. $chunk('IDAT', (string) gzcompress("\0\0")) . $chunk('IEND', '');
+		$srgb = $png($chunk('sRGB', "\x00"));
+		$image = PNGImage::fromString($srgb);
+		self::assertSame([], $image->validate());
+
+		// Given a profile, the file no longer says it is sRGB as well.
+		$image->setICCProfile(ICCProfileBuilder::sRgb());
+		self::assertNull($image->getChunk('sRGB'));
+		self::assertNotNull($image->getChunk('iCCP'));
+		$withProfile = $image->toBinary();
+		self::assertSame([], PNGImage::fromString($withProfile)->validate());
+
+		// One that came with both is reported, and corrected when that is asked for.
+		$iccp = substr($withProfile, strpos($withProfile, 'iCCP') - 4);
+		$iccp = substr($iccp, 0, 12 + unpack('N', $iccp)[1]);
+		$both = PNGImage::fromString($png($iccp . $chunk('sRGB', "\x00")));
+		self::assertSame(['PNG sRGB'], array_keys($both->validate()));
+		self::assertSame([], $both->validate(ConformanceCategory::Type));
+		self::assertSame(1, $both->conform());
+		self::assertNull($both->getChunk('sRGB'));
+		self::assertSame([], $both->validate());
+
+		// A chunk whose checksum is not its own: the file was damaged.  A write states
+		// every checksum anew, so reading is the one place that can say so.
+		$damaged = $srgb;
+		$at = strpos($damaged, 'sRGB') + 5;
+		$damaged[$at] = $damaged[$at] ^ "\xFF";
+		$image = PNGImage::fromString($damaged);
+		$found = $image->validate();
+		self::assertSame(['PNG checksums'], array_keys($found));
+		self::assertStringStartsWith('1 of the chunks read (sRGB)', $found['PNG checksums']);
+		self::assertSame([], $image->validate(ConformanceCategory::Required));
+		self::assertSame($srgb, $image->toBinary());
+		self::assertSame(1, $image->conform());
+		self::assertSame([], $image->validate());
+		self::assertSame([], PNGImage::fromString($image->toBinary())->validate());
 	}
 
 	public function testAnExtendedXmpPacketNotNamedByItsDigestIsReported()

@@ -74,6 +74,9 @@ class RIFFChunkType
 	public const Index = 'idx1';
 	public const OpenDmlIndex = 'indx';
 
+	/** The form type of the RIFF chunks an OpenDML movie continues in after its first. */
+	public const OpenDmlSegment = 'AVIX';
+
 	// Padding, which an AVI writer uses to hold a size steady without moving anything.
 	public const Junk = 'JUNK';
 

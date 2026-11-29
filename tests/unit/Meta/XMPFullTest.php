@@ -498,6 +498,17 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		}
 		self::assertSame(PrivacyCategory::Description, TOpenXMP::category(XMP::NS_CRS, 'RawFileName'), 'named in a namespace that is otherwise kept');
 		self::assertSame(PrivacyCategory::Location, TOpenXMP::category(XMP::NS_EXIF, 'GPSSatellites'));
+		// When the position was fixed is a time as much as it is part of the position.
+		self::assertSame(PrivacyCategory::Location | PrivacyCategory::Timestamp, TOpenXMP::category(XMP::NS_EXIF, 'GPSTimeStamp'));
+		foreach ([PrivacyCategory::Location, PrivacyCategory::Timestamp] as $flag) {
+			$xmp = XMP::blank();
+			$xmp->setProperty(XMP::NS_EXIF, 'GPSTimeStamp', '2026-01-02T03:04:05Z');
+			$xmp->setProperty(XMP::NS_EXIF, 'FNumber', '28/10');
+			self::assertSame(0, $xmp->clearPrivateData(PrivacyCategory::All & ~(PrivacyCategory::Location | PrivacyCategory::Timestamp)));
+			self::assertSame(1, $xmp->clearPrivateData($flag));
+			self::assertNull($xmp->getProperty(XMP::NS_EXIF, 'GPSTimeStamp'));
+			self::assertSame('28/10', $xmp->getProperty(XMP::NS_EXIF, 'FNumber'));
+		}
 		self::assertSame(PrivacyCategory::SerialNumber, TOpenXMP::category(XMP::NS_MM, 'PreservedFileName'));
 		self::assertSame(PrivacyCategory::UnknownBlock, TOpenXMP::category(XMP::NS_EXIF, 'NoSuchProperty'));
 		self::assertSame(PrivacyCategory::UnknownBlock, TOpenXMP::category('http://vendor.example/ns/', 'Owner'));
@@ -565,6 +576,33 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $round->getUnreadData());
 		self::assertSame(0, $round->clearPrivateData());
 		self::assertStringNotContainsString('text', preg_replace('/<[^>]*>/', '', $round->toXml()));
+	}
+
+	public function testAPacketIsWrittenBackWithThePaddingItHadAndAsWritableAsItSaid()
+	{
+		// Given this library's own two kilobytes of padding, a packet that had none came
+		// back from a scrub longer than it went in, and no longer fitted where it had lain.
+		$fresh = XMP::blank();
+		$fresh->setProperty(XMP::NS_DC, 'format', 'image/jpeg');
+		self::assertSame(2048, $fresh->getPacketPadding());
+		foreach ([0, 1, 64, 100, 2048] as $padding) {
+			$fresh->setPacketPadding($padding);
+			$text = $fresh->toPacketText();
+			self::assertSame(strlen($fresh->toPacketText(false)) + $padding, strlen($text), "padding of $padding");
+			$read = XMP::parse($text);
+			self::assertSame($padding, $read->getPacketPadding());
+			self::assertSame($text, $read->toPacketText());
+		}
+		$fresh->setPacketPadding(0);
+		$fresh->setIsWritable(false);
+		$read = XMP::parse($fresh->toPacketText());
+		self::assertFalse($read->getIsWritable());
+		self::assertSame($fresh->toPacketText(), $read->toPacketText());
+
+		// Text with no packet around it had no padding either.
+		$bare = XMP::parse($fresh->toXml());
+		self::assertSame(0, $bare->getPacketPadding());
+		self::assertTrue($bare->getIsWritable());
 	}
 
 	public function testMergeCopiesEachDescriptionWithTheNamespacesItDeclares()
