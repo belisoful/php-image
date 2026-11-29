@@ -640,7 +640,7 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	{
 		$metaType = self::TAG_MAP[$tag][self::TYPE_KEY];
 		if ($metaType === self::TYPE_UINT8) {
-			return ord($value);
+			return ord($value[0] ?? "\0");
 		}
 		// A numeric dataset shorter than its type reads as the big-endian number its bytes
 		// spell, so a truncated one is a small value rather than an out-of-range offset.

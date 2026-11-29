@@ -280,7 +280,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	 */
 	public static function scanFile(string $path): static
 	{
-		$handle = @fopen($path, 'rb');
+		$handle = static::isFilePath($path) && !is_dir($path) ? @fopen($path, 'rb') : false;
 		if ($handle === false) {
 			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be read.', $path));
 		}

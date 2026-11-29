@@ -82,6 +82,9 @@ trait StreamIOTrait
 	 */
 	protected function writeFile(string $path, string $bytes): int
 	{
+		if (!static::isFilePath($path)) {
+			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be written.', $path));
+		}
 		if (stripos($path, 'file://') === 0) {
 			$path = substr($path, 7);   // a file by its long name is replaced like any other
 		}
@@ -193,6 +196,18 @@ trait StreamIOTrait
 	}
 
 	/**
+	 * Tells whether a path can name a file at all: it is not empty, and holds no NUL.
+	 * PHP answers either with an error of another kind than a file that cannot be opened,
+	 * so both are turned away before they are tried.
+	 * @param string $path The path.
+	 * @return bool Whether the path can be opened.
+	 */
+	protected static function isFilePath(string $path): bool
+	{
+		return $path !== '' && !str_contains($path, "\0");
+	}
+
+	/**
 	 * Reads a file whole, within the {@see ImageFile::getMaxFileSize() file ceiling}.
 	 * @param string $path The file path.
 	 * @throws \RuntimeException When the file cannot be read.
@@ -201,7 +216,7 @@ trait StreamIOTrait
 	 */
 	protected static function readFile(string $path): string
 	{
-		$handle = @fopen($path, 'rb');
+		$handle = static::isFilePath($path) && !is_dir($path) ? @fopen($path, 'rb') : false;
 		if ($handle === false) {
 			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be read.', $path));
 		}
