@@ -1041,7 +1041,8 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$header = $list(
 			'hdrl',
 			$chunk('avih', pack('VVVVVVVVVVVVVV', 40000, 0, 0, 0x10, 12, 0, 1, 0, 320, 240, 0, 0, 0, 0)),
-			$list('strl', $chunk('strh', str_repeat("\0", 56)), $chunk('strf', str_repeat("\0", 40)), $chunk('strn', "SECRET-streamname\0"), $chunk('strd', 'SECRET-streamdata'), $chunk('JUNK', 'SECRET-headerjunk'), $chunk('JUNK', "\0\0\0\0")),
+			$list('strl', $chunk('strh', str_repeat("\0", 56)), $chunk('strf', str_repeat("\0", 40)), $chunk('strn', "SECRET-streamname\0"), $chunk('strd', 'KEEP-codecdata.'), $chunk('zzzz', 'SECRET-headerchunk'), $chunk('JUNK', 'SECRET-headerjunk'), $chunk('JUNK', "\0\0\0\0")),
+			$list('strl', $chunk('strh', str_repeat("\0", 56)), $chunk('strf', str_repeat("\0", 40)), $chunk('strd', "AVIF\0\0\0\0SECRET-camerastream")),
 			$list('INFO', $chunk('IART', "SECRET-headerartist\0")),
 		);
 		$body = 'AVI ' . $header
@@ -1060,7 +1061,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			'padding that holds data' => $unknown,
 			'INFO tags of unknown purpose' => $unknown,
 			'exif tags of unknown purpose' => $unknown,
-		], ['KEEP-dimensions']);
+		], ['KEEP-codecdata', 'KEEP-dimensions']);
 		self::assertSame(strpos($avi, 'movi'), strpos($round->toBinary(), 'movi'), 'the media has not moved');
 		self::assertSame('0230', $round->getRIFF()->getList('exif')->getChunk('ever')->getData());
 
@@ -1068,20 +1069,57 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$gone = [
 			PrivacyCategory::Location => ['SECRET-archive'],
 			PrivacyCategory::CameraModel => ['SECRET-maker'],
-			PrivacyCategory::MakerNote => ['SECRET-makernote'],
+			PrivacyCategory::MakerNote => ['SECRET-makernote', 'SECRET-camerastream'],
 			PrivacyCategory::Description => ['SECRET-usercomment', 'SECRET-streamname'],
 		];
 		foreach ($gone as $flag => $markers) {
 			$file = AVIImage::fromString($avi);
 			self::assertSame(count($markers), $file->clearPrivateData($flag), "flag $flag");
 			$out = $file->toBinary();
-			$all = ['SECRET-streamname', 'SECRET-streamdata', 'SECRET-headerjunk', 'SECRET-headerartist', 'SECRET-archive', 'SECRET-unknowntag',
+			$all = ['SECRET-streamname', 'SECRET-camerastream', 'SECRET-headerchunk', 'SECRET-headerjunk', 'SECRET-headerartist', 'SECRET-archive', 'SECRET-unknowntag',
 				'SECRET-maker' . "\0", 'SECRET-makernote', 'SECRET-usercomment', 'SECRET-unknownfield', 'SECRET-timecode'];
 			foreach ($all as $marker) {
 				self::assertSame(!in_array(rtrim($marker, "\0"), $markers, true), str_contains($out, $marker), "flag $flag: " . rtrim($marker, "\0"));
 			}
 			self::assertSame(strpos($avi, 'movi'), strpos($out, 'movi'), "flag $flag");
 		}
+	}
+
+	public function testStreamDataIsTheCodecsUnlessTheCallerSaysOtherwise()
+	{
+		// What a stream holds for its codec is not read, and some codecs cannot play the
+		// stream without it: a scrub leaves it, says how much there is, and removes it
+		// for a caller who asks.
+		$chunk = [ContainerFixtures::class, 'chunk'];
+		$list = static fn (string $type, string ...$chunks): string => $chunk('LIST', $type . implode('', $chunks));
+		$body = 'AVI '
+			. $list('hdrl', $list('strl', $chunk('strh', str_repeat("\0", 56)), $chunk('strf', str_repeat("\0", 40)), $chunk('strd', 'KEEP-codecdata')))
+			. $list('movi', $chunk('00dc', str_repeat("\x11", 64)))
+			. $chunk('idx1', str_repeat("\x22", 16));
+		$avi = 'RIFF' . pack('V', strlen($body)) . $body;
+
+		$file = AVIImage::fromString($avi);
+		self::assertFalse($file->getRemoveStreamData());
+		self::assertSame(strlen('KEEP-codecdata'), $file->getStreamDataLength());
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(0, $file->clearPrivateData());
+		self::assertSame($avi, $file->toBinary());
+
+		$file->setRemoveStreamData(true);
+		self::assertTrue($file->getRemoveStreamData());
+		self::assertSame(
+			[AVIImage::CodecStreamData => '1 chunk, 14 bytes: what a stream keeps for its codec'],
+			$file->getUnreadData()
+		);
+		self::assertSame([], $file->getUnreadData(PrivacyCategory::All & ~PrivacyCategory::UnknownBlock));
+		self::assertSame(0, $file->clearPrivateData(PrivacyCategory::All & ~PrivacyCategory::UnknownBlock));
+		self::assertSame(1, $file->clearPrivateData(PrivacyCategory::UnknownBlock));
+		$out = $file->toBinary();
+		self::assertStringNotContainsString('KEEP-codecdata', $out);
+		self::assertSame(strlen($avi), strlen($out));
+		self::assertSame(strpos($avi, 'movi'), strpos($out, 'movi'), 'the media has not moved');
+		self::assertSame(0, $file->getStreamDataLength());
+		self::assertSame(0, AVIImage::fromString($out)->getStreamDataLength());
 	}
 
 	public function testAnAviWithNoHeaderListHasNoHeaderChunksToSort()

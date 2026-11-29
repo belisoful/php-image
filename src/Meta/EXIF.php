@@ -1321,6 +1321,9 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			self::MakerNoteTag,
 			50740,   // DNGPrivateData: the maker note, kept by a converter
 		],
+		PrivacyCategory::Thumbnail => [
+			37724,   // ImageSourceData: Photoshop's layers, the picture as it was before it was flattened
+		],
 		PrivacyCategory::Interoperability => [
 			TIFFDocument::InteropIfdTag,
 		],
