@@ -289,7 +289,10 @@ class TIFFImage extends ImageFile
 	protected function composeAsRead(): ?string
 	{
 		$bytes = $this->getBytesDirect();
-		return $this->_exif === null || $bytes === '' ? null : static::ExifClass::fromTiffString($bytes)->toBinary();
+		if ($this->_exif === null || $bytes === '' || $this->_exif->getTiff()->getDropsUnowned()) {
+			return null;   // bytes no field owns were asked to go, and the bytes as read hold them
+		}
+		return static::ExifClass::fromTiffString($bytes)->toBinary();
 	}
 
 	/**

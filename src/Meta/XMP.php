@@ -1254,7 +1254,7 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 		if ($namespace === self::NS_MM) {
 			return PrivacyCategory::SerialNumber;   // the identifiers and the history of a document
 		}
-		$kept = self::PictureProperties[$namespace] ?? [];
+		$kept = self::PictureProperties[(string) $namespace] ?? [];   // an attribute may be in no namespace
 		return $kept === true || in_array($name, $kept, true) ? 0 : PrivacyCategory::UnknownBlock;
 	}
 

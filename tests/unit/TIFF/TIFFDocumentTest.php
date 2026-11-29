@@ -475,6 +475,39 @@ class TIFFDocumentTest extends PHPUnit\Framework\TestCase
 		fclose($source);
 	}
 
+	public function testBytesNoFieldOwnsAreFoundAndPaddingIsNot()
+	{
+		// Between the directories, the values and the blocks, and after the last of them,
+		// a file has room for anything: what a vendor's own pointer leads to, or what an
+		// editor left when it removed a field by unlinking it.
+		$build = static function (string $gap, string $tail = ''): string {
+			$at = 8 + strlen($gap);
+			return 'II*' . "\0" . pack('V', $at) . $gap
+				. pack('v', 1) . pack('vvVV', 270, 2, 8, $at + 18) . pack('V', 0) . "caption\0" . $tail;
+		};
+		self::assertSame([], TIFFDocument::fromString($build(''))->getUnownedRanges());
+		self::assertSame([], TIFFDocument::fromString($build("\0\0\0\0", "\0\0"))->getUnownedRanges(), 'zeros are padding');
+		self::assertSame([[8, 4]], TIFFDocument::fromString($build('GAP!'))->getUnownedRanges());
+		self::assertSame([[38, 4]], TIFFDocument::fromString($build("\0\0\0\0", 'TAIL'))->getUnownedRanges());
+
+		$document = TIFFDocument::fromString($build('GAP!', 'TAIL'));
+		self::assertSame([[8, 4], [38, 4]], $document->getUnownedRanges());
+		self::assertFalse($document->getDropsUnowned());
+		self::assertStringNotContainsString('GAP!', $document->toBinary(), 'a fresh layout does not carry them');
+		self::assertSame(2, $document->dropUnowned());
+		self::assertSame([], $document->getUnownedRanges());
+		self::assertTrue($document->getDropsUnowned());
+		self::assertSame(0, $document->dropUnowned());
+		self::assertTrue($document->getDropsUnowned(), 'said once, it stays said');
+
+		// A document that was built holds none, and has none to let go.
+		$built = new TIFFDocument();
+		self::assertSame([], $built->getUnownedRanges());
+		self::assertSame(0, $built->dropUnowned());
+		self::assertFalse($built->getDropsUnowned());
+		self::assertSame([], TIFFDocument::fromString($built->toBinary())->getUnownedRanges());
+	}
+
 	public function testByteCountsTagIsRetypedForExternalData()
 	{
 		// A byte-counts tag of an inapplicable type is retyped to ULong on compose.
