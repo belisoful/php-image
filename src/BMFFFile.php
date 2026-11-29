@@ -263,6 +263,9 @@ class BMFFFile extends ImageFile
 	/** @var ?array<int, BMFFItem> The items of the `meta` box, or null until read. */
 	private ?array $_items = null;
 
+	/** @var bool Whether an item's old bytes are overwritten where another extent shares them. */
+	private bool $_overwriteShared = false;
+
 	/**
 	 * Returns the format name, from the `ftyp` brand.
 	 * @return string The format name (`HEIF`, `AVIF`, `MP4`, `MOV`, or `BMFF`).
@@ -380,6 +383,21 @@ class BMFFFile extends ImageFile
 	 */
 	public function getItemData(BMFFItem $item): ?string
 	{
+		$composed = null;
+		return $this->readItemData($item, $composed);
+	}
+
+	/**
+	 * Reads the bytes an item locates from the file as composed, which is composed when the
+	 * first item located by a file offset asks and kept for however many follow: composed
+	 * for each, a file of a thousand items was laid out a thousand times over.
+	 * @param BMFFItem $item The item.
+	 * @param ?string &$composed The composed file, null until it is needed.  Whoever holds
+	 *   it lets it go when the file is changed.
+	 * @return ?string The bytes, or null when the location cannot be resolved.
+	 */
+	private function readItemData(BMFFItem $item, ?string &$composed): ?string
+	{
 		if ($item->getLength() === 0) {
 			return null;
 		}
@@ -390,8 +408,55 @@ class BMFFFile extends ImageFile
 		if ($item->getConstructionMethod() !== BMFFItem::FileConstruction) {
 			return null;   // offsets relative to another item are not resolved
 		}
-		$data = substr($this->compose(), $item->getOffset(), $item->getLength());
+		$composed ??= $this->compose();
+		$data = substr($composed, $item->getOffset(), $item->getLength());
 		return $data === '' ? null : $data;
+	}
+
+	/**
+	 * Tells whether an item's old bytes are overwritten where another item's extent takes
+	 * in the same bytes.
+	 * @return bool Whether they are; false unless {@see setOverwriteShared()} asked for it.
+	 */
+	public function getOverwriteShared(): bool
+	{
+		return $this->_overwriteShared;
+	}
+
+	/**
+	 * Says whether an item's old bytes are overwritten where another item's extent takes in
+	 * the same bytes.  They are not unless this is asked for: bytes two items share are not
+	 * one item's to change, so {@see setItemData()} leaves them as they are and puts the new
+	 * bytes elsewhere -- and what the item held stays in the file, no longer referred to.
+	 * Asked for, the new bytes are written over the old where they fit, the old are zeroed
+	 * where they do not, and a write that can do neither is refused.  A scrub
+	 * ({@see clearPrivateData()}) always works this way, whatever is said here, since
+	 * leaving what it was asked to remove is the one thing it may not do.
+	 * @param bool $value Whether to overwrite bytes that are shared.
+	 */
+	public function setOverwriteShared(bool $value): void
+	{
+		$this->_overwriteShared = $value;
+	}
+
+	/**
+	 * Removes identifying information from the whole file by category
+	 * ({@see ImageFile::clearPrivateData()}), {@see setOverwriteShared() overwriting} the
+	 * bytes of an item that another extent shares for as long as the scrub runs.
+	 * @param int $types The {@see PrivacyCategory} flags to remove. Default {@see PrivacyCategory::All}.
+	 * @throws \RuntimeException When an item that was cleaned holds bytes that cannot be taken
+	 *   out of the file.
+	 * @return int The number of fields, records, resources, and directories removed across every carrier.
+	 */
+	public function clearPrivateData(int $types = PrivacyCategory::All): int
+	{
+		$asked = $this->_overwriteShared;
+		$this->_overwriteShared = true;
+		try {
+			return parent::clearPrivateData($types);
+		} finally {
+			$this->_overwriteShared = $asked;
+		}
 	}
 
 	/**
@@ -404,11 +469,15 @@ class BMFFFile extends ImageFile
 	 * what the item used to hold is gone from the file, which is what a caller removing a
 	 * name or a place from it expects.  That holds for bytes that sit in a media data box and
 	 * that no other extent shares; any others are not this item's alone to overwrite, so they
-	 * are left as they are and the new bytes are appended.
+	 * are left as they are and the new bytes are appended -- unless
+	 * {@see setOverwriteShared()} asked otherwise, as a scrub does: shared bytes are then
+	 * overwritten like any others, and old bytes that no media data box holds, which cannot
+	 * be zeroed without breaking the box they lie in, refuse the write.
 	 * @param BMFFItem $item The item to repoint.
 	 * @param string $data The new bytes.
-	 * @throws \RuntimeException When the item cannot be repointed in place, or the new offset or
-	 *   length would not fit the field widths `iloc` already uses.
+	 * @throws \RuntimeException When the item cannot be repointed in place, the new offset or
+	 *   length would not fit the field widths `iloc` already uses, or the old bytes were to
+	 *   be overwritten and cannot be.
 	 */
 	public function setItemData(BMFFItem $item, string $data): void
 	{
@@ -429,7 +498,7 @@ class BMFFFile extends ImageFile
 		if ($meta === null || $iloc === null || !$item->getIsWritable()) {
 			throw new \RuntimeException(sprintf('The %s item cannot be repointed in place: it has no single file-located extent.', $item->getType()));
 		}
-		$home = $this->isExtentShared($item, $iloc->getPayload()) ? null : $this->findExtentHome($item);
+		$home = !$this->_overwriteShared && $this->isExtentShared($item, $iloc->getPayload()) ? null : $this->findExtentHome($item);
 		if ($home !== null && strlen($data) <= $was) {
 			// Written where the old bytes were: the slot keeps its size, so nothing moves.
 			[$box, $at] = $home;
@@ -440,7 +509,11 @@ class BMFFFile extends ImageFile
 		// The payload lands in a new mdat appended after the last box; its offset is where
 		// that box's payload will begin once the current boxes are composed.  Bytes after
 		// the last box that are no box stay last, so they are not counted.
-		$offset = strlen($this->compose()) - strlen($this->_remainder) + 8;
+		$composed = $this->compose();
+		if ($home === null && $this->_overwriteShared && trim(substr($composed, $item->getOffset(), $was), "\0") !== '') {
+			throw new \RuntimeException(sprintf('The %s item\'s old bytes cannot be taken out of the file: no media data box holds them.', $item->getType()));
+		}
+		$offset = strlen($composed) - strlen($this->_remainder) + 8;
 		if (!$item->fits($offset, strlen($data))) {
 			throw new \RuntimeException(sprintf("The %s item's new location does not fit the field widths iloc already uses.", $item->getType()));
 		}
@@ -1236,23 +1309,109 @@ class BMFFFile extends ImageFile
 	/**
 	 * Finds the media data box whose payload wholly holds the bytes an item locates.
 	 * @param BMFFItem $item The item.
+	 * @param ?array<int, array{0: int, 1: int, 2: BMFFBox}> $media Where the media data
+	 *   boxes lie ({@see findMediaData()}), for a caller that places many items; found
+	 *   here when not given.
 	 * @return ?array{0: BMFFBox, 1: int} The box and where in its payload the bytes begin;
 	 *   null when the item locates nothing or its bytes are not inside one such box.
 	 */
-	private function findExtentHome(BMFFItem $item): ?array
+	private function findExtentHome(BMFFItem $item, ?array $media = null): ?array
 	{
+		$media ??= $this->findMediaData();
 		$from = $item->getOffset();
 		$to = $from + $item->getLength();
-		$end = 0;
-		foreach ($this->_boxes as $box) {
-			$whole = strlen($box->toBinary());
-			$start = $end + $whole - strlen($box->getPayload());
-			$end += $whole;
-			if ($box->getType() === self::MediaDataBox && $to > $from && $from >= $start && $to <= $end) {
-				return [$box, $from - $start];
+		// The last box that begins at or before the bytes, by halving: a file may hold as
+		// many boxes as items, and looking at each for each is the square of them.
+		$low = 0;
+		$high = count($media) - 1;
+		$found = null;
+		while ($low <= $high) {
+			$middle = ($low + $high) >> 1;
+			if ($media[$middle][0] <= $from) {
+				$found = $middle;
+				$low = $middle + 1;
+			} else {
+				$high = $middle - 1;
 			}
 		}
-		return null;
+		if ($found === null || $to <= $from || $to > $media[$found][1]) {
+			return null;
+		}
+		return [$media[$found][2], $from - $media[$found][0]];
+	}
+
+	/**
+	 * Lists where the payload of each top-level media data box lies in the file as it
+	 * would be written.  A box's length is the sum of its parts, so nothing is composed.
+	 * @return array<int, array{0: int, 1: int, 2: BMFFBox}> For each, in file order: where
+	 *   its payload begins, where it ends, and the box.
+	 */
+	private function findMediaData(): array
+	{
+		$media = [];
+		$end = 0;
+		foreach ($this->_boxes as $box) {
+			$whole = array_sum(array_map('strlen', $box->toParts()));
+			if ($box->getType() === self::MediaDataBox) {
+				$media[] = [$end + $whole - strlen($box->getPayload()), $end + $whole, $box];
+			}
+			$end += $whole;
+		}
+		return $media;
+	}
+
+	/**
+	 * Empties items in one pass over the file: the bytes of each are zeroed where they
+	 * lie, shared or not, and its length is written as none.  It is what
+	 * {@see setItemData()} does with no bytes for one item, {@see setOverwriteShared()}
+	 * asked for, done for many at the cost of the file once: one at a time, each wrote
+	 * the media data and the location table again.
+	 * @param BMFFItem[] $items The items, each holding bytes.
+	 * @throws \RuntimeException When an item has no single file-located extent, or its bytes
+	 *   are held by no media data box.
+	 */
+	private function blankItems(array $items): void
+	{
+		$meta = $this->getMetaBox();
+		$iloc = $meta?->getChild(self::ItemLocationBox);
+		$idat = $meta?->getChild(self::ItemDataBox);
+		$media = $this->findMediaData();
+		$table = (string) $iloc?->getPayload();
+		$spans = [];
+		foreach ($items as $item) {
+			if ($item->getConstructionMethod() === BMFFItem::IdatConstruction && $idat !== null) {
+				// In the item data box: zeroed as far as the box goes, the item left as it is.
+				$spans[spl_object_id($idat)][] = [$idat, $item->getOffset(), min($item->getLength(), max(0, strlen($idat->getPayload()) - $item->getOffset()))];
+				continue;
+			}
+			if (!$item->getIsWritable()) {
+				throw new \RuntimeException(sprintf('The %s item cannot be repointed in place: it has no single file-located extent.', $item->getType()));
+			}
+			$home = $this->findExtentHome($item, $media);
+			if ($home === null) {
+				throw new \RuntimeException(sprintf('The %s item\'s old bytes cannot be taken out of the file: no media data box holds them.', $item->getType()));
+			}
+			$spans[spl_object_id($home[0])][] = [$home[0], $home[1], $item->getLength()];
+			$item->writeLocationInto($table, $item->getOffset(), 0);
+		}
+		foreach ($spans as $held) {
+			// Each box is written once: its payload between the spans, and zeros in them.
+			usort($held, static fn (array $one, array $other): int => $one[1] <=> $other[1]);
+			$box = $held[0][0];
+			$payload = $box->getPayload();
+			$parts = [];
+			$at = 0;
+			foreach ($held as [, $from, $length]) {
+				$to = max($at, $from + $length);
+				$from = max($at, $from);   // two items may name the same bytes
+				$parts[] = substr($payload, $at, $from - $at);
+				$parts[] = str_repeat("\0", $to - $from);
+				$at = $to;
+			}
+			$parts[] = substr($payload, $at);
+			$box->setPayload(implode('', $parts));
+		}
+		$iloc?->setPayload($table);
 	}
 
 	/**
@@ -1496,11 +1655,7 @@ class BMFFFile extends ImageFile
 			$found['metadata items not read'] = [
 				PrivacyCategory::UnreadCarrier,
 				self::describeUnread(count($items), 'item', $bytes, 'a second copy, one that did not parse, or the copy that is not the one read'),
-				function (): void {
-					foreach ($this->findUnreadItems() as $item) {
-						$this->setItemData($item, '');
-					}
-				},
+				fn () => $this->blankItems($this->findUnreadItems()),
 			];
 		}
 		$size = static fn (array $boxes): int => array_sum(array_map(static fn (BMFFBox $box): int => strlen($box->toBinary()), $boxes));
@@ -1559,8 +1714,9 @@ class BMFFFile extends ImageFile
 	protected function findUnreadItems(): array
 	{
 		$unread = [];
-		// The second copies that read are cleaned by category, and are not unread.
-		$further = array_column(array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null), 3);
+		// The second copies that are read are cleaned by category, and are not unread.
+		$further = array_column(array_intersect_key($this->findFurtherCopies(), $this->findReadCopies()), 3);
+		$composed = null;   // the file as it would be written, composed once for all the items
 		$exif = false;
 		$xmp = array_filter($this->_boxes, static fn (BMFFBox $box): bool => $box->getUserType() === self::XmpUuid) !== [];
 		foreach ($this->getItems() as $item) {
@@ -1573,7 +1729,7 @@ class BMFFFile extends ImageFile
 			} else {
 				continue;
 			}
-			if ($second && trim((string) $this->getItemData($item), "\0") !== '' && !in_array($item, $further, true)) {
+			if ($second && trim((string) $this->readItemData($item, $composed), "\0") !== '' && !in_array($item, $further, true)) {
 				$unread[] = $item;
 			}
 		}
@@ -1583,12 +1739,15 @@ class BMFFFile extends ImageFile
 	/**
 	 * Lists the Exif and XMP items beside the one of each that is read: a second item,
 	 * and an XMP item in a file whose packet is read from its `uuid` box.
-	 * @return array<int, array{0: string, 1: string, 2: \Closure, 3: BMFFItem}> The copies, as
-	 *   {@see ImageFile::findFurtherCopies()} gives them, each with its item.
+	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure, 3: ?BMFFItem}> The
+	 *   copies, as {@see ImageFile::findFurtherCopies()} gives them, each with its item.
 	 */
 	protected function findFurtherCopies(): array
 	{
 		$copies = [];
+		// The file as it would be written, composed when the first copy is read and kept
+		// for the ones after it, until one of them is written.
+		$composed = null;
 		$seen = ['XMP' => array_filter($this->_boxes, static fn (BMFFBox $box): bool => $box->getUserType() === self::XmpUuid) !== []];
 		foreach ($this->getItems() as $item) {
 			$kind = $item->getType() === BMFFItem::ExifType ? 'Exif' : ($item->getIsXmp() ? 'XMP' : null);
@@ -1596,10 +1755,13 @@ class BMFFFile extends ImageFile
 				continue;
 			}
 			if ($seen[$kind] ?? false) {
-				$data = (string) $this->getItemData($item);
-				// An Exif item opens with the four-byte offset of its TIFF header.
-				$skip = $kind === 'Exif' ? 4 + (int) (unpack('N', str_pad(substr($data, 0, 4), 4, "\0"))[1]) : 0;
-				$copies[] = [$kind, substr($data, $skip), function (string $bytes) use ($item, $kind): void {
+				$copies[] = [$kind, function () use ($item, $kind, &$composed): string {
+					$data = (string) $this->readItemData($item, $composed);
+					// An Exif item opens with the four-byte offset of its TIFF header.
+					$skip = $kind === 'Exif' ? 4 + (int) (unpack('N', str_pad(substr($data, 0, 4), 4, "\0"))[1]) : 0;
+					return substr($data, $skip);
+				}, function (string $bytes) use ($item, $kind, &$composed): void {
+					$composed = null;
 					$this->setItemData($item, ($kind === 'Exif' ? pack('N', 0) : '') . $bytes);
 				}, $item];
 			}

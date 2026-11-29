@@ -831,8 +831,8 @@ class PNGImage extends ImageFile
 		$carrier = ['metadata chunks not read', PrivacyCategory::UnreadCarrier, 'a second copy, one that did not parse, or another tool\'s own form of a carrier'];
 		$unread = [];
 		$seen = [];
-		// The second copies that read are cleaned by category, and are not unread.
-		$further = array_filter($this->findFurtherCopies(), fn (array $copy): bool => $this->readFurtherCarrier($copy[0], $copy[1]) !== null);
+		// The second copies that are read are cleaned by category, and are not unread.
+		$further = $this->findReadCopies();
 		$profiles = $this->findCarrierProfiles();
 		foreach ($this->_chunks as $index => $chunk) {
 			$type = $chunk->getType();
@@ -889,7 +889,9 @@ class PNGImage extends ImageFile
 				$bytes = $data;
 			} elseif ($type === PNGChunkType::InternationalText && str_starts_with($data, $prefix)) {
 				$kind = 'XMP';
-				$bytes = (string) $this->iTxtText(substr($data, strlen($prefix)));
+				// Read when it is asked for: a compressed packet is then inflated on its
+				// own, and not with every other the file has.
+				$bytes = fn (): string => (string) $this->iTxtText(substr($data, strlen($prefix)));
 			} else {
 				continue;
 			}

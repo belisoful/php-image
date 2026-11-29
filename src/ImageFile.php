@@ -10,6 +10,7 @@
 
 namespace Belisoful\Image;
 
+use Belisoful\Image\ICC\ICCProfile;
 use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\XMP;
@@ -71,6 +72,24 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 *   A subclass names its own here to have that created instead.
 	 */
 	public const IrbClass = PhotoshopIRB::class;
+
+	/**
+	 * @var class-string<ICCProfile> The class an ICC profile is read with, to tell whether
+	 *   the bytes in a profile's place are one.  A subclass names its own here to have
+	 *   that used instead.
+	 */
+	public const IccClass = ICCProfile::class;
+
+	/**
+	 * @var int The most carriers beside the ones the accessors read that are read and
+	 *   cleaned by category: a second Exif block, a second packet, the same in another
+	 *   tool's form.  A file has one or two.  Each is read, cleaned and written back in its
+	 *   place, which costs what the container's own write of one costs, so a file may not
+	 *   have that done as many times as it likes: the copies after this many are carriers
+	 *   that are not read, reported as such and removed whole when that is asked for.  A
+	 *   subclass names a higher number here to have more read.
+	 */
+	public const MaxFurtherCopies = 16;
 
 	/**
 	 * @var class-string<XMP> The class created for XMP packets.
@@ -814,7 +833,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 
 		// What the container does not read goes first, while it is still what was found:
 		// once the first of two copies is cleaned away, the second is no longer a second.
-		foreach ($this->findUnreadPacket() + $this->findUnreadData() as [$category, , $remove]) {
+		foreach ($this->findUnreadPacket() + $this->findUnreadProfile() + $this->findUnreadData() as [$category, , $remove]) {
 			if ($types & $category) {
 				$remove();
 				$removed++;
@@ -892,7 +911,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 				$unread["$name: $inner"] = $what;
 			}
 		}
-		foreach ($this->findUnreadPacket() + $this->findUnreadData() as $name => [$category, $what]) {
+		foreach ($this->findUnreadPacket() + $this->findUnreadProfile() + $this->findUnreadData() as $name => [$category, $what]) {
 			if ($types & $category) {
 				$unread[$name] = $what;
 			}
@@ -905,10 +924,13 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 * segment, chunk, box or item of a kind that is read once, and a carrier in the form
 	 * another tool gives it.  A container lists each with its bytes as they lie and the
 	 * means of writing new bytes in that same place; whether the bytes read as a carrier
-	 * is not its concern.
-	 * @return array<int, array{0: string, 1: string, 2: \Closure}> For each: `Exif`,
-	 *   `XMP`, `IPTC` or `Photoshop`, its bytes, and a function that takes the bytes to
-	 *   put in their place.
+	 * is not its concern.  Bytes that cost something to get at -- a compressed chunk, an
+	 * item located in the file as it would be written -- are given as a function that
+	 * reads them, so that listing a thousand copies reads none.
+	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure}> For each, by
+	 *   its place in the container: `Exif`, `XMP`, `IPTC` or `Photoshop`, its bytes or a
+	 *   function that returns them, and a function that takes the bytes to put in their
+	 *   place.
 	 */
 	protected function findFurtherCopies(): array
 	{
@@ -940,21 +962,41 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	}
 
 	/**
-	 * Reads the {@see findFurtherCopies() further copies} that read as what they are.
-	 * One that does not is an unread carrier, which the container reports as such.
-	 * @return array<int, array{0: string, 1: EXIF|IPTC|PhotoshopIRB|XMP, 2: \Closure}> For
-	 *   each: its name in a report, the carrier, and the function that writes its bytes back.
+	 * Reads the {@see findFurtherCopies() further copies} that read as what they are, one
+	 * at a time: each is handed over before the next is read, so that the copies are
+	 * never all held at once, however many the file has.  Only the first
+	 * {@see MaxFurtherCopies} are read.  One that does not read, and every one after
+	 * those, is an unread carrier, which the container reports as such.
+	 * @return \Generator<int, array{0: string, 1: EXIF|IPTC|PhotoshopIRB|XMP, 2: \Closure}>
+	 *   For each, by its place in the container: its name in a report, the carrier, and
+	 *   the function that writes its bytes back.
 	 */
-	protected function findFurtherCarriers(): array
+	protected function findFurtherCarriers(): \Generator
 	{
-		$carriers = [];
-		foreach ($this->findFurtherCopies() as [$kind, $bytes, $write]) {
-			$carrier = $this->readFurtherCarrier($kind, $bytes);
+		$left = static::MaxFurtherCopies;
+		foreach ($this->findFurtherCopies() as $place => [$kind, $bytes, $write]) {
+			if ($left-- <= 0) {
+				break;
+			}
+			$carrier = $this->readFurtherCarrier($kind, $bytes instanceof \Closure ? $bytes() : $bytes);
 			if ($carrier !== null) {
-				$carriers[] = ['other ' . $kind, $carrier, $write];
+				yield $place => ['other ' . $kind, $carrier, $write];
 			}
 		}
-		return $carriers;
+	}
+
+	/**
+	 * Tells which of the {@see findFurtherCopies() further copies} are read, and so are
+	 * cleaned by category and are not unread carriers.
+	 * @return array<int, true> The place of each in the container.
+	 */
+	protected function findReadCopies(): array
+	{
+		$read = [];
+		foreach ($this->findFurtherCarriers() as $place => $copy) {
+			$read[$place] = true;
+		}
+		return $read;
 	}
 
 	/**
@@ -974,6 +1016,26 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 			PrivacyCategory::UnreadCarrier,
 			sprintf('%d bytes that do not parse as a packet', strlen($text)),
 			fn () => $this->setXmpText(null),
+		]];
+	}
+
+	/**
+	 * Finds an ICC profile the file holds that does not read as one.  A profile says how
+	 * the picture's colors are to be shown and stays through a scrub; bytes in its place
+	 * that are no profile say nothing of the kind, and are an unread carrier.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> The profile, in the form
+	 *   {@see findUnreadData()} gives; empty when there is none or it reads.
+	 */
+	protected function findUnreadProfile(): array
+	{
+		$profile = $this->getICCProfile();
+		if ($profile === null || static::IccClass::parse($profile) !== null) {
+			return [];
+		}
+		return ['ICC profile not read' => [
+			PrivacyCategory::UnreadCarrier,
+			sprintf('%d bytes that do not parse as a profile', strlen($profile)),
+			fn () => $this->setICCProfile(null),
 		]];
 	}
 
