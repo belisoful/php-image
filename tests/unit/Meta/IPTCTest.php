@@ -1057,6 +1057,48 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		self::assertSame("\x01\x02\x03", $this->obj[IPTCTags::ColorCalibrationMatrix]);
 	}
 
+	public function testEveryDatasetIsOneOfTheThreeThingsAScrubKnows()
+	{
+		// A dataset gives the record set its form or describes the picture, and is kept;
+		// or identifies someone or something, and is removed by its category; or is one
+		// this class can say nothing of, reported and removed when that is asked for.
+		$private = array_merge(...array_values(TOpenIPTC::PrivacyDatasets));
+		$lists = ['private' => $private, 'kept' => TOpenIPTC::KeptDatasets, 'unvouched' => TOpenIPTC::UnvouchedDatasets];
+		foreach ($lists as $name => $list) {
+			self::assertSame($list, array_values(array_unique($list)), "$name: each dataset once");
+		}
+		self::assertSame([], array_intersect($private, TOpenIPTC::KeptDatasets));
+		self::assertSame([], array_intersect($private, TOpenIPTC::UnvouchedDatasets));
+		self::assertSame([], array_intersect(TOpenIPTC::KeptDatasets, TOpenIPTC::UnvouchedDatasets));
+		$named = array_filter((new \ReflectionClass(IPTCTags::class))->getConstants(), static fn ($value): bool => is_string($value) && preg_match('/^\d#\d{3}$/', $value) === 1);
+		$listed = array_merge(...array_values($lists));
+		sort($named);
+		sort($listed);
+		self::assertSame(array_values($named), $listed, 'every dataset this library names is in one list');
+
+		$iptc = new IPTC('');
+		$iptc[IPTCTags::ServiceIdentifier] = 'ACME';
+		$iptc[IPTCTags::Urgency] = '5';
+		$iptc[IPTCTags::Prefs] = '0:0:0:000001';
+		$iptc[IPTCTags::CatalogSets] = 'a catalog';
+		$iptc[IPTCTags::IPTCPictureNumber] = '0123456789012345';
+		self::assertSame(['datasets of unknown purpose' => '1 of them (' . IPTCTags::Prefs . '): an application\'s own, or the object the record set carries'], $iptc->getUnreadData());
+		self::assertSame([], $iptc->getUnreadData(PrivacyCategory::UnreadCarrier));
+
+		$scrub = static function (int $flag) use ($iptc): array {
+			$copy = clone $iptc;
+			return [$copy->clearPrivateData($flag), array_values(array_filter(
+				[IPTCTags::Urgency, IPTCTags::Prefs, IPTCTags::CatalogSets, IPTCTags::IPTCPictureNumber],
+				static fn (string $dataset): bool => $copy->contains($dataset),
+			)), $copy[IPTCTags::ServiceIdentifier]];
+		};
+		self::assertSame([1, [IPTCTags::Urgency, IPTCTags::CatalogSets, IPTCTags::IPTCPictureNumber], 'ACME'], $scrub(PrivacyCategory::UnknownBlock));
+		self::assertSame([1, [IPTCTags::Urgency, IPTCTags::Prefs, IPTCTags::IPTCPictureNumber], 'ACME'], $scrub(PrivacyCategory::Description));
+		self::assertSame([1, [IPTCTags::Urgency, IPTCTags::Prefs, IPTCTags::CatalogSets], 'ACME'], $scrub(PrivacyCategory::SerialNumber));
+		self::assertSame([1, [IPTCTags::Urgency, IPTCTags::Prefs, IPTCTags::CatalogSets, IPTCTags::IPTCPictureNumber], IPTC::ScrubbedServiceIdentifier], $scrub(PrivacyCategory::Author));
+		self::assertSame([4, [IPTCTags::Urgency], IPTC::ScrubbedServiceIdentifier], $scrub(PrivacyCategory::All));
+	}
+
 	public function testClearPrivateDataRederivesAnInconsistentEnvelopeNumber()
 	{
 		$iptc = new IPTC('');
@@ -1065,13 +1107,14 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		$iptc[IPTCTags::EnvelopeNumber] = '12345678';   // not derived from the pair above
 		$iptc[IPTCTags::City] = 'Oslo';
 
-		// The city goes, the envelope date is replaced, and the envelope number that no
-		// longer matches it is re-derived from the scrubbed date.
-		self::assertEquals(3, $iptc->clearPrivateData());
+		// The city goes, the envelope date and the name of the sender are replaced, and the
+		// envelope number that no longer matches them is re-derived from what replaced them.
+		self::assertEquals(4, $iptc->clearPrivateData());
+		self::assertEquals(IPTC::ScrubbedServiceIdentifier, $iptc[IPTCTags::ServiceIdentifier]);
 		self::assertFalse($iptc->contains(IPTCTags::City));
 		self::assertEquals(IPTC::ScrubbedDate, $iptc[IPTCTags::DateSent]);
 		self::assertEquals(
-			IPTC::computeEnvelopeNumber('ACME', IPTC::ScrubbedDate),
+			IPTC::computeEnvelopeNumber(IPTC::ScrubbedServiceIdentifier, IPTC::ScrubbedDate),
 			$iptc[IPTCTags::EnvelopeNumber],
 		);
 
@@ -1533,4 +1576,14 @@ class TIPTCNonSeekableStream implements Psr\Http\Message\StreamInterface
 	{
 		return $key === null ? [] : null;
 	}
+}
+
+/** A record set that shows the lists a scrub goes by. */
+class TOpenIPTC extends IPTC
+{
+	public const PrivacyDatasets = parent::PrivacyDatasets;
+
+	public const KeptDatasets = parent::KeptDatasets;
+
+	public const UnvouchedDatasets = parent::UnvouchedDatasets;
 }

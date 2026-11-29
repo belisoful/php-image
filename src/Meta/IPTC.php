@@ -115,6 +115,13 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 */
 	public const ScrubbedDate = '00010101';
 
+	/**
+	 * @var string The value a scrub leaves in the mandatory envelope's ServiceIdentifier,
+	 *   which names who sent the object: IIM requires the field, so it is replaced, by a
+	 *   word that is plainly no one's.
+	 */
+	public const ScrubbedServiceIdentifier = 'SCRUBBED';
+
 	public const TIMEVALUE_REGEX = '/^(?:[01]\d|2[0-3])[0-5]\d[0-5]\d[-+](?:0\d|1[012])[0-5]\d$/i'; // "HHMMSS±HHMM"
 
 	/**
@@ -910,11 +917,19 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 */
 	public function getUnreadData(int $types = PrivacyCategory::Unread): array
 	{
-		if (($types & PrivacyCategory::UnknownBlock) === 0 || $this->_unknown === []) {
+		if (($types & PrivacyCategory::UnknownBlock) === 0) {
 			return [];
 		}
-		$bytes = array_sum(array_map('strlen', $this->getUnknownDatasets()));
-		return ['datasets with no definition' => sprintf('%d of them, %d bytes, kept as read and not interpreted', count($this->_unknown), $bytes)];
+		$unread = [];
+		if ($this->_unknown !== []) {
+			$bytes = array_sum(array_map('strlen', $this->getUnknownDatasets()));
+			$unread['datasets with no definition'] = sprintf('%d of them, %d bytes, kept as read and not interpreted', count($this->_unknown), $bytes);
+		}
+		$unlisted = $this->findUnlistedDatasets();
+		if ($unlisted !== []) {
+			$unread['datasets of unknown purpose'] = sprintf('%d of them (%s): an application\'s own, or the object the record set carries', count($unlisted), implode(', ', $unlisted));
+		}
+		return $unread;
 	}
 
 	/**
@@ -1320,6 +1335,7 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			IPTCTags::Keywords, IPTCTags::SpecialInstructions, IPTCTags::SubjectReference,
 			IPTCTags::Category, IPTCTags::SupplementalCategories, IPTCTags::EditStatus,
 			IPTCTags::FixtureIdentifier, IPTCTags::DocumentNotes, IPTCTags::DocumentHistory,
+			IPTCTags::AudioOutcue, IPTCTags::CatalogSets,
 		],
 		PrivacyCategory::CameraModel => [
 			IPTCTags::ExifCameraInfo,
@@ -1329,6 +1345,7 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			IPTCTags::UniqueDocumentID, IPTCTags::OwnerID, IPTCTags::UniqueObjectName,
 			IPTCTags::OriginalTransmissionReference,
 			IPTCTags::ReferenceService, IPTCTags::ReferenceNumber,
+			IPTCTags::IPTCPictureNumber,   // the maker and the device of the picture, a date and a sequence number
 		],
 		PrivacyCategory::Timestamp => [
 			IPTCTags::DateCreated, IPTCTags::TimeCreated,
@@ -1345,6 +1362,53 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			IPTCTags::RasterizedCaption,
 		],
 	];
+
+	/**
+	 * @var string[] The datasets that stay through a scrub: the ones that give a record
+	 *   set its form, and the ones that describe the picture or the recording.  The three
+	 *   of the envelope that IIM requires are among them, and are
+	 *   {@see clearPrivateData() replaced} where they identify someone.
+	 */
+	protected const KeptDatasets = [
+		IPTCTags::EnvelopeRecordVersion, IPTCTags::FileFormat, IPTCTags::FileVersion, IPTCTags::ServiceIdentifier,
+		IPTCTags::EnvelopeNumber, IPTCTags::EnvelopePriority, IPTCTags::DateSent, IPTCTags::CodedCharacterSet,
+		IPTCTags::ARMIdentifier, IPTCTags::ARMVersion, IPTCTags::ApplicationRecordVersion,
+		IPTCTags::ObjectTypeReference, IPTCTags::ObjectAttributeReference, IPTCTags::EditorialUpdate, IPTCTags::Urgency,
+		IPTCTags::ActionAdvised, IPTCTags::ObjectCycle, IPTCTags::ImageType, IPTCTags::ImageOrientation,
+		IPTCTags::LanguageIdentifier, IPTCTags::AudioType, IPTCTags::AudioSamplingRate,
+		IPTCTags::AudioSamplingResolution, IPTCTags::AudioDuration,
+		IPTCTags::NewsPhotoVersion, IPTCTags::IPTCImageWidth, IPTCTags::IPTCImageHeight, IPTCTags::IPTCPixelWidth,
+		IPTCTags::IPTCPixelHeight, IPTCTags::SupplementalType, IPTCTags::ColorRepresentation,
+		IPTCTags::InterchangeColorSpace, IPTCTags::ColorSequence, IPTCTags::ICC_Profile,
+		IPTCTags::ColorCalibrationMatrix, IPTCTags::LookupTable, IPTCTags::NumIndexEntries, IPTCTags::ColorPalette,
+		IPTCTags::IPTCBitsPerSample, IPTCTags::SampleStructure, IPTCTags::ScanningDirection, IPTCTags::IPTCImageRotation,
+		IPTCTags::DataCompressionMethod, IPTCTags::QuantizationMethod, IPTCTags::EndPoints, IPTCTags::ExcursionTolerance,
+		IPTCTags::BitsPerComponent, IPTCTags::MaximumDensityRange, IPTCTags::GammaCompensatedValue,
+		IPTCTags::SizeMode, IPTCTags::MaxSubfileSize, IPTCTags::ObjectSizeAnnounced, IPTCTags::MaximumObjectSize,
+		IPTCTags::ConfirmedObjectSize,
+	];
+
+	/**
+	 * @var string[] The datasets this class has a name for and can say nothing more of:
+	 *   what an application keeps for itself, and the object a record set carries.  They
+	 *   are of unknown purpose like a dataset with no definition, reported as such and
+	 *   removed when that is asked for.  With {@see PrivacyDatasets} and
+	 *   {@see KeptDatasets} they are every dataset {@see IPTCTags} names.
+	 */
+	protected const UnvouchedDatasets = [
+		IPTCTags::Prefs, IPTCTags::ClassifyState, IPTCTags::SimilarityIndex, IPTCTags::SubFile,
+	];
+
+	/**
+	 * Lists the datasets held that are neither kept nor removed by a category: the
+	 * {@see UnvouchedDatasets} and any other in no list.
+	 * @return string[] Their tag ids.
+	 */
+	protected function findUnlistedDatasets(): array
+	{
+		$listed = array_merge(self::KeptDatasets, ...array_values(self::PrivacyDatasets));
+		return array_values(array_diff(array_keys($this->_d), $listed));
+	}
 
 	/**
 	 * Removes identifying information from the record set by category — the IIM homes of
@@ -1367,6 +1431,11 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			$this->_raw = null;
 			$removed++;
 		}
+		foreach ($types & PrivacyCategory::UnknownBlock ? $this->findUnlistedDatasets() : [] as $dataset) {
+			$this->_raw = null;
+			unset($this->_d[$dataset]);
+			$removed++;
+		}
 		foreach (self::PrivacyDatasets as $flag => $datasets) {
 			if (($types & $flag) === 0) {
 				continue;
@@ -1387,6 +1456,12 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		// re-derived from it -- replaced, never minted: a set built from nothing is left for
 		// the writer to stamp as freshly sent, which it is, and a set read from bytes with no
 		// envelope is written back without one.
+		// The service identifier names who sent the object: it is replaced likewise, by a
+		// word that is plainly no one's.
+		if (($types & PrivacyCategory::Author) && $this->contains(IPTCTags::ServiceIdentifier) && $this[IPTCTags::ServiceIdentifier] !== self::ScrubbedServiceIdentifier) {
+			$this[IPTCTags::ServiceIdentifier] = self::ScrubbedServiceIdentifier;
+			$removed++;
+		}
 		if (($types & PrivacyCategory::Timestamp) && $this->contains(IPTCTags::DateSent) && $this[IPTCTags::DateSent] !== self::ScrubbedDate) {
 			$this[IPTCTags::DateSent] = self::ScrubbedDate;
 			$removed++;

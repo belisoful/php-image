@@ -41,8 +41,8 @@ class TIFFTag
 	/** @var array|string The value set (a byte string for Ascii/Undefined and for a long field of bytes). */
 	private array|string $_values;
 
-	/** @var ?TIFFIfd The parsed child IFD of a sub-IFD pointer tag. */
-	private ?TIFFIfd $_subIfd = null;
+	/** @var TIFFIfd[] The parsed child IFDs of a sub-IFD pointer tag: one, or as many as a SubIFDs field points at. */
+	private array $_subIfds = [];
 
 	/** @var ?int The value-area offset the tag was read from, when out-of-line. */
 	private ?int $_offset = null;
@@ -204,12 +204,13 @@ class TIFFTag
 	}
 
 	/**
-	 * Returns the parsed child IFD of a sub-IFD pointer tag.
+	 * Returns the parsed child IFD of a sub-IFD pointer tag: the first, where the tag
+	 * points at several.
 	 * @return ?TIFFIfd The child IFD, or null.
 	 */
 	public function getSubIfd(): ?TIFFIfd
 	{
-		return $this->_subIfd;
+		return $this->_subIfds[0] ?? null;
 	}
 
 	/**
@@ -218,7 +219,28 @@ class TIFFTag
 	 */
 	public function setSubIfd(?TIFFIfd $value): void
 	{
-		$this->_subIfd = $value;
+		$this->_subIfds = $value === null ? [] : [$value];
+	}
+
+	/**
+	 * Returns every child IFD the tag points at.  The Exif, GPS and Interoperability
+	 * pointers have one; the SubIFDs field has one for each offset it holds, which is
+	 * where a file keeps the full picture under a preview, or the levels of a pyramid.
+	 * @return TIFFIfd[] The child IFDs, in the order of the offsets.
+	 */
+	public function getSubIfds(): array
+	{
+		return $this->_subIfds;
+	}
+
+	/**
+	 * Sets the child IFDs the tag points at.  The offsets are worked out when the file is
+	 * written, one for each.
+	 * @param TIFFIfd[] $value The child IFDs; none makes the tag a plain value again.
+	 */
+	public function setSubIfds(array $value): void
+	{
+		$this->_subIfds = array_values($value);
 	}
 
 	/**

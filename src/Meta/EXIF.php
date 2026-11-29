@@ -1212,63 +1212,157 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	//
 
 	/**
-	 * @var array<int, array<int, array{0: string, 1: int}>> The tags each
-	 *   {@see PrivacyCategory} flag removes, as [group, tag id] pairs.  The IFD-level
-	 *   categories (Location, MakerNote, Thumbnail, Interoperability) are handled
-	 *   structurally by {@see clearPrivateData()} rather than listed here.
+	 * @var array<int, int[]> The fields each {@see PrivacyCategory} flag removes, by tag
+	 *   id.  A field is removed from whichever directory holds it: the directories of the
+	 *   chain, the ones under them, and the Exif directory of each -- a list bound to the
+	 *   directory a field belongs in is one a file gets round by putting it in another.
+	 *   The pointers that take a whole directory with them (GPS, Interoperability) and
+	 *   the maker note are fields like the rest; a thumbnail is a directory, which
+	 *   {@see clearPrivateData()} removes by its place.
 	 */
 	protected const PrivacyTags = [
 		PrivacyCategory::Author => [
-			[EXIFTags::TIFF, 315],    // Artist
-			[EXIFTags::TIFF, 33432],  // Copyright
-			[EXIFTags::TIFF, 40093],  // XPAuthor
-			[EXIFTags::EXIF, 42032],  // CameraOwnerName
-			[EXIFTags::EXIF, 42039],  // Photographer (Exif 3.0)
-			[EXIFTags::EXIF, 42040],  // ImageEditor (Exif 3.0)
+			315,     // Artist
+			33432,   // Copyright
+			40093,   // XPAuthor
+			42032,   // CameraOwnerName
+			42039,   // Photographer (Exif 3.0)
+			42040,   // ImageEditor (Exif 3.0)
+			50003,   // Kodak Meta: CaptureDeviceCameraOwnerEK
+			50942,   // DNG ProfileCopyright
 		],
 		PrivacyCategory::Description => [
-			[EXIFTags::TIFF, 269],    // DocumentName
-			[EXIFTags::TIFF, 270],    // ImageDescription
-			[EXIFTags::TIFF, 285],    // PageName
-			[EXIFTags::TIFF, 40091],  // XPTitle
-			[EXIFTags::TIFF, 40092],  // XPComment
-			[EXIFTags::TIFF, 40094],  // XPKeywords
-			[EXIFTags::TIFF, 40095],  // XPSubject
-			[EXIFTags::EXIF, 37510],  // UserComment
-			[EXIFTags::EXIF, 42038],  // Title (Exif 3.0)
+			269,     // DocumentName
+			270,     // ImageDescription
+			285,     // PageName
+			32781,   // ImageID: the path of the image this one stands in for
+			40091,   // XPTitle
+			40092,   // XPComment
+			40094,   // XPKeywords
+			40095,   // XPSubject
+			37510,   // UserComment
+			40964,   // RelatedSoundFile: a file name
+			42038,   // Title (Exif 3.0)
+			50005,   // Kodak Meta: SceneContentGroupCaptionUserSelectGroupTitle
+			50200,   // Kodak Meta: ImageContainerSourceImageDirectory
+			50201,   // Kodak Meta: ImageContainerSourceImageFileName
+			50202,   // Kodak Meta: ImageContainerSourceImageVolumeName
+			50827,   // DNG OriginalRawFileName
+			51081,   // CinemaDNG ReelName
 		],
 		PrivacyCategory::CameraModel => [
-			[EXIFTags::TIFF, 271],    // Make
-			[EXIFTags::TIFF, 272],    // Model
-			[EXIFTags::EXIF, 42034],  // LensSpecification
-			[EXIFTags::EXIF, 42035],  // LensMake
-			[EXIFTags::EXIF, 42036],  // LensModel
+			271,     // Make
+			272,     // Model
+			33405,   // Model2
+			42034,   // LensSpecification
+			42035,   // LensMake
+			42036,   // LensModel
+			50012,   // Kodak Meta: CaptureDeviceScannerModelAndVersion
+			50708,   // DNG UniqueCameraModel
+			50709,   // DNG LocalizedCameraModel
+			50736,   // DNG LensInfo
 		],
 		PrivacyCategory::SerialNumber => [
-			[EXIFTags::EXIF, 42016],  // ImageUniqueID
-			[EXIFTags::EXIF, 42033],  // BodySerialNumber
-			[EXIFTags::EXIF, 42037],  // LensSerialNumber
+			42016,   // ImageUniqueID
+			42033,   // BodySerialNumber
+			42037,   // LensSerialNumber
+			50004,   // Kodak Meta: CaptureDeviceSerialNumberCamera
+			50006,   // Kodak Meta: OutputOrderInformationDealerIDNumber
+			50007,   // Kodak Meta: CaptureDeviceFID
+			50008,   // Kodak Meta: OutputOrderInformationEnvelopeNumber
+			50020,   // Kodak Meta: DigitalProcessRollGuidElements
+			50021,   // Kodak Meta: ImageContainerMetadataNumber
+			50735,   // DNG CameraSerialNumber
+			50781,   // DNG RawDataUniqueID
+			51105,   // CinemaDNG CameraLabel
 		],
 		PrivacyCategory::Timestamp => [
-			[EXIFTags::TIFF, 306],    // DateTime
-			[EXIFTags::EXIF, 36867],  // DateTimeOriginal
-			[EXIFTags::EXIF, 36868],  // DateTimeDigitized
-			[EXIFTags::EXIF, 36880],  // OffsetTime
-			[EXIFTags::EXIF, 36881],  // OffsetTimeOriginal
-			[EXIFTags::EXIF, 36882],  // OffsetTimeDigitized
-			[EXIFTags::EXIF, 37520],  // SubSecTime
-			[EXIFTags::EXIF, 37521],  // SubSecTimeOriginal
-			[EXIFTags::EXIF, 37522],  // SubSecTimeDigitized
+			306,     // DateTime
+			36867,   // DateTimeOriginal
+			36868,   // DateTimeDigitized
+			36880,   // OffsetTime
+			36881,   // OffsetTimeOriginal
+			36882,   // OffsetTimeDigitized
+			37520,   // SubSecTime
+			37521,   // SubSecTimeOriginal
+			37522,   // SubSecTimeDigitized
+			50971,   // DNG PreviewDateTime
+			51043,   // CinemaDNG TimeCodes
 		],
 		PrivacyCategory::Software => [
-			[EXIFTags::TIFF, 305],    // Software
-			[EXIFTags::TIFF, 316],    // HostComputer
-			[EXIFTags::EXIF, 42041],  // CameraFirmware
-			[EXIFTags::EXIF, 42042],  // RAWDevelopingSoftware
-			[EXIFTags::EXIF, 42043],  // ImageEditingSoftware
-			[EXIFTags::EXIF, 42044],  // MetadataEditingSoftware
+			11,      // ProcessingSoftware
+			305,     // Software
+			316,     // HostComputer
+			337,     // TargetPrinter
+			42041,   // CameraFirmware
+			42042,   // RAWDevelopingSoftware
+			42043,   // ImageEditingSoftware
+			42044,   // MetadataEditingSoftware
+			50966,   // DNG PreviewApplicationName
+			50967,   // DNG PreviewApplicationVersion
+			50968,   // DNG PreviewSettingsName
+		],
+		PrivacyCategory::Location => [
+			TIFFDocument::GpsIfdTag,   // the pointer takes the whole GPS directory with it
+			33550,   // GeoTIFF ModelPixelScale
+			33922,   // GeoTIFF ModelTiepoint: where on the earth the picture lies
+			34264,   // GeoTIFF ModelTransformation
+			34735,   // GeoTIFF GeoKeyDirectory
+			34736,   // GeoTIFF GeoDoubleParams
+			34737,   // GeoTIFF GeoAsciiParams
+		],
+		PrivacyCategory::MakerNote => [
+			self::MakerNoteTag,
+			50740,   // DNGPrivateData: the maker note, kept by a converter
+		],
+		PrivacyCategory::Interoperability => [
+			TIFFDocument::InteropIfdTag,
 		],
 	];
+
+	/**
+	 * @var int[] The fields that describe the picture and stay through a scrub, beside the
+	 *   ones {@see EXIFTags} defines: the fields of TIFF 6.0 and its supplements that say
+	 *   how the raster is stored and read, those of TIFF/EP, and those of DNG that a raw
+	 *   converter develops the picture from.  With the fields of {@see PrivacyTags} they
+	 *   are every field this class knows: any other is of unknown purpose, reported as
+	 *   such and removed when that is asked for.
+	 */
+	protected const PictureTags = [
+		// TIFF 6.0: the raster, its layout and its color
+		254, 255, 263, 264, 265, 266, 280, 281, 286, 287, 288, 289, 290, 291, 292, 293, 297,
+		317, 320, 321, 322, 323, 324, 325, 330, 332, 333, 334, 336, 338, 339, 340, 341, 342,
+		346, 347, 512, 515, 517, 518, 519, 520, 521, 559,
+		34675,   // the ICC profile
+		32995, 32996, 32997, 32998,   // Matteing, DataType, ImageDepth, TileDepth
+		33421, 33422, 37398, 37399,   // TIFF/EP: CFARepeatPatternDim, CFAPattern, TIFF/EPStandardID, SensingMethod
+		// DNG: the version, the mosaic, the levels, the crop, the color and the profiles
+		50706, 50707, 50710, 50711, 50712, 50713, 50714, 50715, 50716, 50717, 50718, 50719,
+		50720, 50721, 50722, 50723, 50724, 50725, 50726, 50727, 50728, 50729, 50730, 50731,
+		50732, 50733, 50734, 50737, 50738, 50739, 50741, 50778, 50779, 50780, 50829, 50830,
+		50831, 50832, 50833, 50834, 50879, 50931, 50932, 50934, 50935, 50936, 50937, 50938,
+		50939, 50940, 50941, 50964, 50965, 50969, 50970, 50972, 50973, 50974, 50975, 50981,
+		50982, 51008, 51009, 51022, 51041, 51044, 51058, 51089, 51090, 51091, 51107, 51108,
+		51109, 51110, 51111, 51112, 51125,
+	];
+
+	/** @var string The fields of the chain's directories, the ones under them and their Exif directories: one run of tag ids. */
+	protected const MainSpace = 'main';
+
+	/**
+	 * @var array<int, string> The directory a pointer of the {@see MainSpace main} fields
+	 *   leads to, where its fields are the same run of ids or a known run of their own.
+	 *   A directory behind any other pointer is left as it is.
+	 */
+	protected const PointerSpaces = [
+		TIFFDocument::ExifIfdTag => self::MainSpace,
+		TIFFDocument::SubIfdsTag => self::MainSpace,
+		TIFFDocument::GpsIfdTag => EXIFTags::GPS,
+		TIFFDocument::InteropIfdTag => EXIFTags::Interoperability,
+	];
+
+	/** @var ?array<int, int> What each known field of the main run is to a scrub, by tag id; built when first asked. */
+	private static ?array $_fieldCategories = null;
 
 	/**
 	 * Reports what the carriers held as fields of the first directory hold unread: an XMP
@@ -1283,6 +1377,19 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	public function getUnreadData(int $types = PrivacyCategory::Unread): array
 	{
 		$unread = [];
+		if ($types & PrivacyCategory::UnknownBlock) {
+			$count = 0;
+			$bytes = 0;
+			foreach ($this->classifyFields() as [, $tag, $category]) {
+				if ($category === PrivacyCategory::UnknownBlock) {
+					$count++;
+					$bytes += TIFFDataType::getSize($tag->getType()) * $tag->getCount();
+				}
+			}
+			if ($count > 0) {
+				$unread['fields of unknown purpose'] = sprintf('%d field%s, %d bytes: not a field this library knows', $count, $count === 1 ? '' : 's', $bytes);
+			}
+		}
 		foreach ($this->findNestedCarriers() as $name => [$tag, $carrier]) {
 			if ($carrier === null) {
 				if ($types & PrivacyCategory::UnreadCarrier) {
@@ -1397,7 +1504,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			}
 		}
 
-		$removed += $this->clearDirectory($this->getIfd0(), $types);
+		$this->getIfd0();   // a block with no directory yet has its first
 		if ($types & PrivacyCategory::Thumbnail) {
 			// A thumbnail set and not yet given its directory is one too.
 			$pending = $this->_tiff->getIfd(1) === null && $this->_thumbnail !== null;
@@ -1418,47 +1525,105 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			}
 		}
 
-		// The directories after the first hold fields of their own: the other pages of a
-		// TIFF file, and a thumbnail that was not asked to go.
-		foreach (array_slice($this->_tiff->getIfds(), 1) as $directory) {
-			$removed += $this->clearDirectory($directory, $types);
+		// Every directory is gone through, the ones after the first as well: the other
+		// pages of a TIFF file, the pictures under a page, and a thumbnail that was not
+		// asked to go each hold fields of their own.  A field that is removed takes the
+		// directories it points at with it, and what they hold is not counted again.
+		$gone = [];
+		foreach ($this->classifyFields() as [$directory, $tag, $category]) {
+			$lost = isset($gone[spl_object_id($directory)]) || ($category & $types) !== 0;
+			if ($lost) {
+				foreach ($tag->getSubIfds() as $child) {
+					$gone[spl_object_id($child)] = true;
+				}
+			}
+			if ($lost && !isset($gone[spl_object_id($directory)])) {
+				$directory->removeTag($tag->getId());
+				$removed++;
+			}
 		}
 
 		return $removed;
 	}
 
 	/**
-	 * Removes the identifying fields of one directory of the chain, and of the Exif
-	 * directory it points to: the {@see PrivacyTags} of each category asked for, and the
-	 * pointers that take a whole directory with them.
-	 * @param TIFFIfd $directory The directory: the first, a page after it, or a thumbnail.
-	 * @param int $types The {@see PrivacyCategory} flags to remove.
-	 * @return int The number of fields and directories removed.
+	 * Says what every field of the block is to a scrub: the fields of each directory of
+	 * the chain and of the directories under it, a directory always after the field that
+	 * points at it.
+	 * @return array<int, array{0: TIFFIfd, 1: TIFFTag, 2: int}> For each field: the
+	 *   directory holding it, the field, and what it is -- 0 for one that describes the
+	 *   picture and is kept, the {@see PrivacyCategory} flag that removes it, or
+	 *   {@see PrivacyCategory::UnknownBlock} for one of no known purpose.
 	 */
-	protected function clearDirectory(TIFFIfd $directory, int $types): int
+	protected function classifyFields(): array
 	{
-		$removed = 0;
-		$exif = $this->subIfd($directory, TIFFDocument::ExifIfdTag, false);
-		foreach (self::PrivacyTags as $flag => $tags) {
-			if (($types & $flag) === 0) {
-				continue;
-			}
-			foreach ($tags as [$group, $id]) {
-				if (($group === EXIFTags::EXIF ? $exif : $directory)?->removeTag($id) !== null) {
-					$removed++;
+		$fields = [];
+		$pending = [];
+		foreach (array_reverse($this->_tiff->getIfds()) as $ifd) {
+			$pending[] = [$ifd, self::MainSpace];
+		}
+		while ($pending !== []) {
+			[$directory, $space] = array_pop($pending);
+			foreach ($directory->getTags() as $id => $tag) {
+				$category = static::fieldCategory($space, $id);
+				if ($category === 0 && is_string($tag->getValues()) && $tag->getCount() > 4 && static::isEnumeration($space, $id)) {
+					// One of a few numbered values is what the field is for: text in its
+					// place is not that field, whatever its id says.
+					$category = PrivacyCategory::UnknownBlock;
+				}
+				$fields[] = [$directory, $tag, $category];
+				foreach ($tag->getSubIfds() as $child) {
+					$pending[] = [$child, $space === self::MainSpace ? (self::PointerSpaces[$id] ?? '') : ''];
 				}
 			}
 		}
-		if (($types & PrivacyCategory::Location) && $directory->removeTag(TIFFDocument::GpsIfdTag) !== null) {
-			$removed++;   // the pointer tag takes the whole GPS directory with it
+		return $fields;
+	}
+
+	/**
+	 * Tells whether a field is defined as one of an enumeration of values.
+	 * @param string $space The run of tag ids its directory holds.
+	 * @param int $id The tag id.
+	 * @return bool Whether {@see EXIFTags} defines the field as a lookup.
+	 */
+	protected static function isEnumeration(string $space, int $id): bool
+	{
+		foreach ($space === self::MainSpace ? [EXIFTags::TIFF, EXIFTags::EXIF, EXIFTags::Meta] : [$space] as $group) {
+			if (isset(EXIFTags::Definitions[$group][$id])) {
+				return EXIFTags::Definitions[$group][$id]['type'] === 'Lookup';
+			}
 		}
-		if (($types & PrivacyCategory::MakerNote) && $exif?->removeTag(self::MakerNoteTag) !== null) {
-			$removed++;
+		return false;
+	}
+
+	/**
+	 * Says what a field is to a scrub, by the run of tag ids its directory holds and its
+	 * id.  Every field is one of three things: one that describes the picture, which is
+	 * kept; one that identifies someone or something, which its category removes; or one
+	 * of no purpose this class knows, which is reported and removed when that is asked
+	 * for.  A list of what to remove alone leaves whatever it does not name in the file,
+	 * and says nothing of it.
+	 * @param string $space {@see MainSpace}, {@see EXIFTags::GPS} or
+	 *   {@see EXIFTags::Interoperability}; the fields of any other directory are kept.
+	 * @param int $id The tag id.
+	 * @return int 0 for a field that is kept, else the {@see PrivacyCategory} flag.
+	 */
+	protected static function fieldCategory(string $space, int $id): int
+	{
+		if ($space !== self::MainSpace) {
+			return isset(EXIFTags::Definitions[$space]) && !isset(EXIFTags::Definitions[$space][$id]) ? PrivacyCategory::UnknownBlock : 0;
 		}
-		if (($types & PrivacyCategory::Interoperability) && $exif?->removeTag(TIFFDocument::InteropIfdTag) !== null) {
-			$removed++;
+		if (self::$_fieldCategories === null) {
+			$categories = [];
+			foreach (self::PrivacyTags as $flag => $ids) {
+				$categories += array_fill_keys($ids, $flag);
+			}
+			foreach ([EXIFTags::TIFF, EXIFTags::EXIF, EXIFTags::Meta] as $group) {
+				$categories += array_fill_keys(array_keys(EXIFTags::Definitions[$group]), 0);
+			}
+			self::$_fieldCategories = $categories + array_fill_keys(self::PictureTags, 0);
 		}
-		return $removed;
+		return self::$_fieldCategories[$id] ?? PrivacyCategory::UnknownBlock;
 	}
 
 	/**
@@ -1519,7 +1684,9 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 
 	/**
 	 * Indicates whether a directory after the first is a thumbnail.  In an Exif block the
-	 * second directory is the thumbnail and that is all it can be.  In a TIFF file the
+	 * second directory is the thumbnail and that is all it can be, and any after it go
+	 * with it: left behind, the next would be the second of the block as it is read again,
+	 * and a second scrub would remove what the first had kept.  In a TIFF file the
 	 * directories after the first are its other pages, and one is a thumbnail only when
 	 * it says so itself: a reduced-resolution version of another image, by NewSubfileType
 	 * or the older SubfileType.
@@ -1529,7 +1696,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	protected function isThumbnailIfd(int $index): bool
 	{
 		if (!$this->describesTiffFile()) {
-			return $index === 1;
+			return true;   // the second is the thumbnail, and a third is nothing the block defines
 		}
 		$ifd = $this->_tiff->getIfd($index);
 		$kind = $ifd->getTagValue(self::NewSubfileTypeTag);

@@ -109,17 +109,56 @@ class AVIImage extends ImageFile
 	 * is never touched, so a scrubbed AVI is still a playable video.
 	 */
 	protected const PrivacyInfoTags = [
+		PrivacyCategory::Location => ['IARL'],   // where the original is archived
 		PrivacyCategory::Author => [
 			self::InfoArtist, self::InfoCopyright, self::InfoEngineer,
 			self::InfoTechnician, self::InfoSource, self::InfoProduct,
+			'ICMS',   // who commissioned it
 		],
 		PrivacyCategory::Description => [
 			self::InfoName, self::InfoComment, self::InfoKeywords,
 			self::InfoSubject, self::InfoGenre,
+			'IMED', 'ISRF',   // the medium and the form of the original
 		],
-		PrivacyCategory::Timestamp => [self::InfoCreationDate],
+		PrivacyCategory::Timestamp => [self::InfoCreationDate, RIFFChunkType::DigitizationTime, 'ISMP'],
 		PrivacyCategory::Software => [self::InfoSoftware],
 	];
+
+	/** @var string[] The INFO tags that describe the picture and stay through a scrub: its cropping, dimensions, resolution, lightness, palette, sharpness and language. */
+	protected const KeptInfoTags = ['ICRP', 'IDIM', 'IDPI', 'ILGT', 'ILNG', 'IPLT', 'ISHP'];
+
+	/**
+	 * The fields of a `LIST exif` list each {@see PrivacyCategory} removes: the Exif
+	 * fields a camera writes into a movie, each a chunk named for its field.
+	 */
+	protected const PrivacyExifTags = [
+		PrivacyCategory::Description => ['erel', 'eucm'],   // the related sound file, the user comment
+		PrivacyCategory::CameraModel => ['ecor', 'emdl'],   // the maker, the model
+		PrivacyCategory::Timestamp => ['etim'],
+		PrivacyCategory::MakerNote => ['emnt'],
+	];
+
+	/** @var string[] The fields of a `LIST exif` list that stay through a scrub: the version of Exif. */
+	protected const KeptExifTags = ['ever'];
+
+	/**
+	 * @var array<string, array{0: array<int, string[]>, 1: string[]}> The lists of tags a
+	 *   scrub goes through, by list type: what each category removes of it, and what is
+	 *   kept.  A tag in neither is of unknown purpose.
+	 */
+	protected const TagLists = [
+		RIFFChunkType::InfoList => [self::PrivacyInfoTags, self::KeptInfoTags],
+		RIFFChunkType::ExifList => [self::PrivacyExifTags, self::KeptExifTags],
+	];
+
+	/** @var string[] The lists a file holds at its top level that this class knows: the header, the media, and the two lists of tags. */
+	public const KnownLists = [RIFFChunkType::HeaderList, RIFFChunkType::MovieList, RIFFChunkType::InfoList, RIFFChunkType::ExifList];
+
+	/** @var string[] The chunks of the header list and of the lists in it that say how the streams are stored and played. */
+	public const KnownHeaderChunks = [RIFFChunkType::AviHeader, RIFFChunkType::StreamHeader, RIFFChunkType::StreamFormat, RIFFChunkType::OpenDmlIndex, 'dmlh', 'vprp', RIFFChunkType::Junk];
+
+	/** @var string[] The lists the header list holds that are gone into: one for each stream, and the OpenDML header. */
+	public const HeaderLists = [RIFFChunkType::StreamList, 'odml'];
 
 	/** @var string[] The top-level chunks read as carriers, the first of each: the `INFO` list, the XMP packet and the digitization time. */
 	public const ReadOnceChunks = [RIFFChunkType::RiffList . ':' . RIFFChunkType::InfoList, RIFFChunkType::XmpRiff, RIFFChunkType::DigitizationTime];
@@ -745,26 +784,128 @@ class AVIImage extends ImageFile
 	protected function clearFormatPrivateData(int $types): int
 	{
 		$removed = 0;
-		$info = $this->getInfo();
-		foreach (self::PrivacyInfoTags as $category => $ids) {
-			if (!($types & $category)) {
-				continue;
-			}
-			foreach ($ids as $id) {
-				if (isset($info[$id])) {
-					unset($info[$id]);
-					$removed++;
-				}
+		foreach (array_keys(self::TagLists) as $listType) {
+			$tags = $this->readTagList($listType);
+			$kept = array_filter($tags, fn (string $id): bool => ($this->tagCategory($listType, $id) & $types) === 0, ARRAY_FILTER_USE_KEY);
+			if (count($kept) < count($tags)) {
+				$this->writeTagList($listType, $kept);
+				$removed += count($tags) - count($kept);
 			}
 		}
-		if ($removed > 0) {
-			$this->setInfo($info);
+		foreach ($this->classifyHeaderChunks() as [$list, $index, , $category]) {
+			if ($category & $types & ~PrivacyCategory::Unread) {
+				$this->blankHeaderChunk($list, $index);
+				$removed++;
+			}
 		}
 		if (($types & PrivacyCategory::Timestamp) && $this->getDigitizationTime() !== null) {
 			$this->setDigitizationTime(null);
 			$removed++;
 		}
 		return $removed;
+	}
+
+	/**
+	 * Returns the tags of a list of tags at the top level, each as the bytes it holds.
+	 * @param string $listType The list type: `INFO` or `exif`.
+	 * @return array<string, string> The tags in file order, by id; none when the list is absent.
+	 */
+	protected function readTagList(string $listType): array
+	{
+		$tags = [];
+		foreach ($this->getRIFF()->getList($listType)?->getChunks() ?? [] as $chunk) {
+			$tags[$chunk->getType()] = $chunk->getData();
+		}
+		return $tags;
+	}
+
+	/**
+	 * Writes a list of tags in the place of the one the file holds, each tag as the bytes
+	 * given.  None drops the list.
+	 * @param string $listType The list type: `INFO` or `exif`.
+	 * @param array<string, string> $tags The tags, by id.
+	 */
+	protected function writeTagList(string $listType, array $tags): void
+	{
+		$existing = $this->findChunkIndex(RIFFChunkType::RiffList, $listType);
+		if ($tags === []) {
+			$this->placeChunk($existing, null);
+			return;
+		}
+		$payload = $listType;
+		foreach ($tags as $id => $data) {
+			$payload .= substr(str_pad((string) $id, 4), 0, 4) . pack('V', strlen($data)) . $data . (strlen($data) & 1 ? "\0" : '');
+		}
+		$this->placeChunk($existing, new (static::ListClass)(RIFFChunkType::RiffList, strlen($payload), 0, $payload));
+	}
+
+	/**
+	 * Says what a tag of a list of tags is to a scrub.
+	 * @param string $listType The list type: `INFO` or `exif`.
+	 * @param int|string $id The tag's four-character id.
+	 * @return int 0 for a tag that is kept, the {@see PrivacyCategory} flag that removes
+	 *   it, or {@see PrivacyCategory::UnknownBlock} for one in neither list.
+	 */
+	protected function tagCategory(string $listType, int|string $id): int
+	{
+		[$private, $kept] = self::TagLists[$listType];
+		foreach ($private as $category => $ids) {
+			if (in_array((string) $id, $ids, true)) {
+				return $category;
+			}
+		}
+		return in_array((string) $id, $kept, true) ? 0 : PrivacyCategory::UnknownBlock;
+	}
+
+	/**
+	 * Says which chunks of the header list a scrub should know of, in it and in the
+	 * lists of its streams.  The header says how the streams are stored and played; it
+	 * also has room for a name for each stream, for data a codec or a camera keeps for
+	 * itself, and for anything else a writer puts there.
+	 * @return array<int, array{0: RIFFList, 1: int, 2: string, 3: int, 4: string}> For
+	 *   each: the list holding it, its place there, the name of its kind, the
+	 *   {@see PrivacyCategory} flag that removes it, and what it is.
+	 */
+	protected function classifyHeaderChunks(): array
+	{
+		$found = [];
+		$header = $this->getRIFF()->getList(RIFFChunkType::HeaderList);
+		$pending = $header === null ? [] : [$header];
+		while ($pending !== []) {
+			$list = array_pop($pending);
+			foreach ($list->getChunks() as $index => $chunk) {
+				$type = $chunk->getType();
+				if ($chunk instanceof RIFFList) {
+					if (in_array($chunk->getListType(), self::HeaderLists, true)) {
+						$pending[] = $chunk;
+					} else {
+						$found[] = [$list, $index, 'lists in the header not read', PrivacyCategory::UnreadCarrier, 'a list where the header has none this library reads'];
+					}
+				} elseif ($type === 'strn') {
+					$found[] = [$list, $index, 'stream names', PrivacyCategory::Description, 'the name a stream was given'];
+				} elseif ($type === RIFFChunkType::Junk) {
+					if (trim($chunk->getData(), "\0") !== '') {
+						$found[] = [$list, $index, 'padding that holds data', PrivacyCategory::UnknownBlock, 'bytes left where padding is declared'];
+					}
+				} elseif (!in_array($type, self::KnownHeaderChunks, true)) {
+					$found[] = [$list, $index, 'header chunks of unknown purpose', PrivacyCategory::UnknownBlock, 'not a chunk of the header this library knows'];
+				}
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Empties a chunk of the header list where it lies: padding of the same length takes
+	 * its place, so the header keeps its length and the media after it does not move.
+	 * @param RIFFList $list The list holding the chunk.
+	 * @param int $index The chunk's place in it.
+	 */
+	protected function blankHeaderChunk(RIFFList $list, int $index): void
+	{
+		$chunks = $list->getChunks();
+		$chunks[$index] = $this->junk($chunks[$index]->getSize());
+		$list->setChunks($chunks);
 	}
 
 	/**
@@ -783,13 +924,39 @@ class AVIImage extends ImageFile
 			$kinds[$name][2]++;
 			$kinds[$name][3] += $chunks[$index]->getSize();
 		}
+		foreach ($this->classifyHeaderChunks() as [$list, $index, $name, $category, $what]) {
+			if ($category & PrivacyCategory::Unread) {
+				$kinds[$name] ??= [$category, $what, 0, 0];
+				$kinds[$name][2]++;
+				$kinds[$name][3] += $list->getChunks()[$index]->getSize();
+			}
+		}
 		$found = [];
 		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
 			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
 				// Found afresh, since removing another kind first has moved these, and then
 				// all removed together.
 				$this->removeChunks(array_keys(array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name)));
+				foreach ($this->classifyHeaderChunks() as [$list, $index, $kind]) {
+					if ($kind === $name) {
+						$this->blankHeaderChunk($list, $index);
+					}
+				}
 			}];
+		}
+		foreach (array_keys(self::TagLists) as $listType) {
+			$unknown = fn (): array => array_filter(
+				$this->readTagList($listType),
+				fn (string $id): bool => $this->tagCategory($listType, $id) === PrivacyCategory::UnknownBlock,
+				ARRAY_FILTER_USE_KEY,
+			);
+			if ($unknown() !== []) {
+				$found["$listType tags of unknown purpose"] = [
+					PrivacyCategory::UnknownBlock,
+					self::describeUnread(count($unknown()), 'tag', array_sum(array_map('strlen', $unknown())), 'not a tag this library knows'),
+					fn () => $this->writeTagList($listType, array_diff_key($this->readTagList($listType), $unknown())),
+				];
+			}
 		}
 		return $found;
 	}
@@ -841,6 +1008,10 @@ class AVIImage extends ImageFile
 					$unread[$index] = ['metadata chunks not read', PrivacyCategory::UnreadCarrier, 'a second copy, where only the first is read'];
 				}
 				$seen[$key] = true;
+			} elseif ($chunk instanceof RIFFList && !in_array($chunk->getListType(), self::KnownLists, true)) {
+				$unread[$index] = ['lists of unknown purpose', PrivacyCategory::UnknownBlock, 'not a list this library knows'];
+			} elseif ($type === RIFFChunkType::Junk && trim($chunk->getData(), "\0") !== '') {
+				$unread[$index] = ['padding that holds data', PrivacyCategory::UnknownBlock, 'bytes left where padding is declared'];
 			} elseif (!in_array($type, self::KnownChunks, true)) {
 				$unread[$index] = ['chunks of unknown purpose', PrivacyCategory::UnknownBlock, 'not a chunk this library knows'];
 			}

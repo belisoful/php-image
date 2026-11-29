@@ -35,7 +35,8 @@ class TIFFDocumentTest extends PHPUnit\Framework\TestCase
 		self::assertSame(8, TIFFDataType::getSize(TIFFDataType::Double));
 		self::assertSame(8, TIFFDataType::getSize(TIFFDataType::SRational));
 		self::assertFalse(TIFFDataType::isValid(0));
-		self::assertFalse(TIFFDataType::isValid(13));
+		self::assertSame(4, TIFFDataType::getSize(TIFFDataType::Ifd));
+		self::assertFalse(TIFFDataType::isValid(14));
 	}
 
 	public function testDataTypePackUnpackRoundTrip()
@@ -70,13 +71,14 @@ class TIFFDocumentTest extends PHPUnit\Framework\TestCase
 	public function testEveryKnownDataTypeIsPackable()
 	{
 		// Every type getSize() admits is handled: the three string types by the early
-		// return, the other ten by an arm of the pack/unpack match, so no value set that
+		// return, the other eleven by an arm of the pack/unpack match, so no value set that
 		// clears getSize() can fall through the codec.
 		$samples = [
 			TIFFDataType::UByte => [1],
 			TIFFDataType::Ascii => "a\0",
 			TIFFDataType::UShort => [1],
 			TIFFDataType::ULong => [1],
+			TIFFDataType::Ifd => [8],
 			TIFFDataType::URational => [[1, 2]],
 			TIFFDataType::SByte => [-1],
 			TIFFDataType::Undefined => "\x01\x02",
@@ -231,9 +233,86 @@ class TIFFDocumentTest extends PHPUnit\Framework\TestCase
 		self::assertNull($tiff->getIfd(0)->getTag(271));
 	}
 
+	public function testThePicturesUnderAPictureAreWrittenBack()
+	{
+		// A small picture in the first directory and the real one under its SubIFDs field
+		// is how a DNG and most camera raw files are laid out.  The field was read as a
+		// number, so a write left it pointing where the directory had been, and the
+		// directory, its strips and a JPEG preview behind tags 513 and 514 were gone.
+		$picture = static function (string $strip, int $kind): TIFFIfd {
+			$ifd = new TIFFIfd();
+			$ifd->setTagValues(254, TIFFDataType::ULong, [$kind]);
+			$ifd->setTagValues(256, TIFFDataType::ULong, [1]);
+			$ifd->setTagValues(273, TIFFDataType::ULong, [0])->setExternalData([$strip]);
+			$ifd->setTagValues(279, TIFFDataType::ULong, [strlen($strip)]);
+			return $ifd;
+		};
+		foreach ([TIFFDataType::ULong, TIFFDataType::Ifd] as $type) {
+			$tiff = new TIFFDocument();
+			$first = $picture('SMALL', 1);
+			$first->setTagValues(TIFFDocument::SubIfdsTag, $type, [0, 0])->setSubIfds([$picture('FULL-PICTURE', 0), $picture('ANOTHER-LEVEL', 1)]);
+			$first->setTagValues(513, TIFFDataType::ULong, [0])->setExternalData(['A-JPEG-PREVIEW']);
+			$first->setTagValues(514, TIFFDataType::ULong, [14]);
+			$tiff->addIfd($first);
+			$bytes = $tiff->toBinary();
+
+			$read = TIFFDocument::fromString($bytes);
+			self::assertSame([], $read->getWarnings());
+			$field = $read->getIfd(0)->getTag(TIFFDocument::SubIfdsTag);
+			self::assertSame($type, $field->getType());
+			self::assertCount(2, $field->getSubIfds());
+			self::assertSame($field->getSubIfds()[0], $field->getSubIfd());
+			self::assertSame(['FULL-PICTURE'], $field->getSubIfds()[0]->getTag(273)->getExternalData());
+			self::assertSame(['ANOTHER-LEVEL'], $field->getSubIfds()[1]->getTag(273)->getExternalData());
+			self::assertSame(['A-JPEG-PREVIEW'], $read->getIfd(0)->getTag(513)->getExternalData());
+			self::assertSame($bytes, $read->toBinary(), 'and a write gives the file back');
+
+			// Each offset leads to its directory, wherever a write puts it.
+			$read->getIfd(0)->setTagValues(270, TIFFDataType::Ascii, str_repeat('moved ', 20) . "\0");
+			$again = TIFFDocument::fromString($read->toBinary());
+			self::assertSame(['FULL-PICTURE'], $again->getIfd(0)->getTag(TIFFDocument::SubIfdsTag)->getSubIfds()[0]->getTag(273)->getExternalData());
+			self::assertSame(['ANOTHER-LEVEL'], $again->getIfd(0)->getTag(TIFFDocument::SubIfdsTag)->getSubIfds()[1]->getTag(273)->getExternalData());
+
+			// Read without its strips, they are carried through a write all the same.
+			$scanned = TIFFDocument::scanStream(TestIOHelper::dataResource($bytes), null, 16777216, true);
+			self::assertCount(2, $scanned->getIfd(0)->getTag(TIFFDocument::SubIfdsTag)->getSubIfds());
+			$target = fopen('php://temp', 'r+b');
+			$scanned->streamTo($target);
+			rewind($target);
+			self::assertSame($bytes, stream_get_contents($target));
+			fclose($target);
+		}
+
+		// One directory is read once, however many offsets lead to it, and an offset that
+		// leads to none is left out: the field keeps the directories that were read.
+		$at = strpos($bytes, pack('nnN', TIFFDocument::SubIfdsTag, TIFFDataType::Ifd, 2));
+		$offsets = unpack('N', substr($bytes, $at + 8, 4))[1];
+		$same = substr_replace($bytes, substr($bytes, $offsets, 4), $offsets + 4, 4);
+		$read = TIFFDocument::fromString($same);
+		self::assertCount(1, $read->getIfd(0)->getTag(TIFFDocument::SubIfdsTag)->getSubIfds());
+		self::assertStringContainsString('already read', implode(' ', $read->getWarnings()));
+		$none = substr_replace($bytes, pack('N', strlen($bytes) + 100), $offsets + 4, 4);
+		self::assertCount(1, TIFFDocument::fromString($none)->getIfd(0)->getTag(TIFFDocument::SubIfdsTag)->getSubIfds());
+
+		// A field with no directory read for it is a plain value again.
+		$field = new TIFFTag(TIFFDocument::SubIfdsTag, TIFFDataType::ULong, [8]);
+		$field->setSubIfd(new TIFFIfd());
+		$field->setSubIfd(null);
+		self::assertSame([], $field->getSubIfds());
+		self::assertNull($field->getSubIfd());
+
+		// The thumbnail of an Exif block is the block's own to keep: the second directory
+		// of the chain is where it lies, and its pair is not captured there.
+		$exif = new \Belisoful\Image\Meta\EXIF();
+		$exif->setThumbnail("\xFF\xD8thumb\xFF\xD9");
+		$block = \Belisoful\Image\Meta\EXIF::fromSegment($exif->toBinary());
+		self::assertNull($block->getTiff()->getIfd(1)->getTag(513)->getExternalData());
+		self::assertSame("\xFF\xD8thumb\xFF\xD9", $block->getThumbnail());
+	}
+
 	public function testDataTypeSizeRejectsAnUnknownType()
 	{
-		foreach ([0, 13, 128] as $type) {
+		foreach ([0, 14, 128] as $type) {
 			try {
 				TIFFDataType::getSize($type);
 				self::fail("getSize accepted data type $type");

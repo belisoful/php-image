@@ -258,7 +258,7 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 			self::assertFalse($iptc->contains($dataset), "$dataset should be gone");
 		}
 		// The mandatory envelope stays, pinned to the sentinel, and the reparse kept it that way.
-		self::assertSame('SVC', $iptc[IPTCTags::ServiceIdentifier], 'an existing service id is kept, not re-minted');
+		self::assertSame(IPTC::ScrubbedServiceIdentifier, $iptc[IPTCTags::ServiceIdentifier], 'who sent it is replaced by a word that is no one\'s, and none is minted');
 		self::assertSame(IPTC::ScrubbedDate, $iptc[IPTCTags::DateSent]);
 		self::assertTrue($iptc->contains(IPTCTags::ImageOrientation));
 		self::assertSame(0, $iptc->clearPrivateData(), 'idempotent');

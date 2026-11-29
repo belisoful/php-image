@@ -41,6 +41,12 @@ class TIFFDataType
 	public const Float = 11;
 	public const Double = 12;
 
+	/**
+	 * The offset of a directory (TIFF Technical Note 1): a LONG by another name, which
+	 * some writers give the SubIFDs field.
+	 */
+	public const Ifd = 13;
+
 	/** The EXIF 3.0 UTF-8 string type (a NUL-terminated byte string, like Ascii). */
 	public const Utf8 = 129;
 
@@ -50,6 +56,7 @@ class TIFFDataType
 		self::Ascii => 1,
 		self::UShort => 2,
 		self::ULong => 4,
+		self::Ifd => 4,
 		self::URational => 8,
 		self::SByte => 1,
 		self::Undefined => 1,
@@ -91,7 +98,7 @@ class TIFFDataType
 	public static function getSize(int $type): int
 	{
 		if (!isset(self::Sizes[$type])) {
-			throw new \InvalidArgumentException(sprintf('\'%s\' is not a TIFF data type (1-12).', $type));
+			throw new \InvalidArgumentException(sprintf('\'%s\' is not a TIFF data type (1-13).', $type));
 		}
 		return self::Sizes[$type];
 	}
@@ -155,7 +162,7 @@ class TIFFDataType
 	 */
 	public static function isInteger(int $type): bool
 	{
-		return in_array($type, [self::UByte, self::SByte, self::UShort, self::SShort, self::ULong, self::SLong], true);
+		return in_array($type, [self::UByte, self::SByte, self::UShort, self::SShort, self::ULong, self::SLong, self::Ifd], true);
 	}
 
 	/**
@@ -204,7 +211,7 @@ class TIFFDataType
 				self::SByte => chr($value < 0 ? $value + 0x100 : $value),
 				self::UShort => \pack($bigEndian ? 'n' : 'v', $value & 0xFFFF),
 				self::SShort => \pack($bigEndian ? 'n' : 'v', ($value < 0 ? $value + 0x10000 : $value) & 0xFFFF),
-				self::ULong => \pack($bigEndian ? 'N' : 'V', $value & 0xFFFFFFFF),
+				self::ULong, self::Ifd => \pack($bigEndian ? 'N' : 'V', $value & 0xFFFFFFFF),
 				self::SLong => \pack($bigEndian ? 'N' : 'V', ($value < 0 ? $value + 0x100000000 : $value) & 0xFFFFFFFF),
 				self::URational => \pack($bigEndian ? 'N2' : 'V2', $value[0] & 0xFFFFFFFF, $value[1] & 0xFFFFFFFF),
 				self::SRational => \pack(
@@ -241,7 +248,7 @@ class TIFFDataType
 				self::SByte => ($v = ord($chunk)) > 0x7F ? $v - 0x100 : $v,
 				self::UShort => \unpack($bigEndian ? 'n' : 'v', $chunk)[1],
 				self::SShort => ($v = \unpack($bigEndian ? 'n' : 'v', $chunk)[1]) > 0x7FFF ? $v - 0x10000 : $v,
-				self::ULong => \unpack($bigEndian ? 'N' : 'V', $chunk)[1],
+				self::ULong, self::Ifd => \unpack($bigEndian ? 'N' : 'V', $chunk)[1],
 				self::SLong => ($v = \unpack($bigEndian ? 'N' : 'V', $chunk)[1]) > 0x7FFFFFFF ? $v - 0x100000000 : $v,
 				self::URational => array_values(\unpack($bigEndian ? 'N2' : 'V2', $chunk)),
 				self::SRational => array_map(

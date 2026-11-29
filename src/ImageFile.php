@@ -884,6 +884,15 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 			}
 		}
 
+		// The record of the file's own making, where the container has a place for one.
+		if (($types & PrivacyCategory::ContentCredentials) && method_exists($this, 'getJumbfBoxes') && method_exists($this, 'setJumbfBoxes')) {
+			$boxes = count(call_user_func([$this, 'getJumbfBoxes']));
+			if ($boxes > 0) {
+				call_user_func([$this, 'setJumbfBoxes'], []);
+				$removed += $boxes;
+			}
+		}
+
 		// The IPTC record set, which every container answers (some through the IRB).
 		$iptc = $this->getIPTC();
 		if ($iptc !== null) {

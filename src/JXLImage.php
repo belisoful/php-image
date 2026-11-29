@@ -897,6 +897,8 @@ class JXLImage extends ImageFile
 				$unread[$index] = ['compressed boxes not opened', PrivacyCategory::UnreadCarrier, (string) $refused];
 			} elseif ($type === self::JpegReconstructionBox || (isset($seen[$type]) && !isset($further[$index]))) {
 				$unread[$index] = ['metadata boxes not read', PrivacyCategory::UnreadCarrier, 'a second copy, or the segments of the JPEG the picture came from'];
+			} elseif (in_array($box->getType(), ['free', 'skip'], true) && trim($box->getPayload(), "\0") !== '') {
+				$unread[$index] = ['padding that holds data', PrivacyCategory::UnknownBlock, 'bytes left where free space is declared'];
 			} elseif (!in_array($type, self::ReadOnceBoxes, true) && !in_array($type, self::KnownBoxes, true)) {
 				$unread[$index] = ['boxes of unknown purpose', PrivacyCategory::UnknownBlock, 'not a box this library knows'];
 			}

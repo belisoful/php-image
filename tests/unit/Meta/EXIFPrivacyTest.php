@@ -9,6 +9,21 @@ use Belisoful\Image\TIFF\TIFFIfd;
 use Belisoful\Image\TIFFImage;
 use Belisoful\Image\JPEGImage;
 
+/** An Exif block that shows what it takes each field for. */
+class TOpenEXIF extends EXIF
+{
+	public const PrivacyTags = parent::PrivacyTags;
+
+	public const PictureTags = parent::PictureTags;
+
+	public const MainSpace = parent::MainSpace;
+
+	public static function category(string $space, int $id): int
+	{
+		return static::fieldCategory($space, $id);
+	}
+}
+
 /**
  * EXIF::clearPrivateData(): removing identifying information by PrivacyCategory category.
  * Every flag must remove exactly its category and nothing else, and the picture-describing
@@ -283,6 +298,107 @@ class EXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame(1, $exif->clearPrivateData(PrivacyCategory::Thumbnail));
 		self::assertNull($exif->getThumbnail());
 		self::assertSame(0, $exif->clearPrivateData(PrivacyCategory::Thumbnail));
+	}
+
+	public function testEveryKnownFieldIsOneOfTheThreeThingsAScrubKnows()
+	{
+		// A field describes the picture and is kept, or identifies someone or something
+		// and is removed by its category, or is of no known purpose: reported, and removed
+		// when that is asked for.  A list of what to remove alone leaves in the file
+		// whatever it does not name, and says nothing of it.
+		$private = array_merge(...array_values(TOpenEXIF::PrivacyTags));
+		self::assertSame($private, array_values(array_unique($private)), 'a field is removed by one category');
+		self::assertSame(TOpenEXIF::PictureTags, array_values(array_unique(TOpenEXIF::PictureTags)));
+		self::assertSame([], array_values(array_intersect($private, TOpenEXIF::PictureTags)), 'and is not kept as well');
+		$flags = array_keys(TOpenEXIF::PrivacyTags);
+		foreach ([EXIFTags::TIFF, EXIFTags::EXIF, EXIFTags::Meta] as $group) {
+			foreach (array_keys(EXIFTags::Definitions[$group]) as $id) {
+				$category = TOpenEXIF::category(TOpenEXIF::MainSpace, $id);
+				self::assertTrue($category === 0 || in_array($category, $flags, true), "$group field $id is kept or is private");
+				self::assertSame(in_array($id, $private, true), $category !== 0, "$group field $id");
+				self::assertNotContains($id, TOpenEXIF::PictureTags, "$group field $id is known already");
+			}
+		}
+		// What stores the raster of a TIFF file is the picture.
+		foreach ([...TIFFImage::ImageTags, ...TIFFImage::ResolutionTags, ...TOpenEXIF::PictureTags] as $id) {
+			self::assertSame(0, TOpenEXIF::category(TOpenEXIF::MainSpace, $id), "field $id");
+		}
+		self::assertSame(PrivacyCategory::UnknownBlock, TOpenEXIF::category(TOpenEXIF::MainSpace, 0x7777));
+		// The GPS and Interoperability directories number their fields for themselves.
+		self::assertSame(0, TOpenEXIF::category(EXIFTags::GPS, 2));
+		self::assertSame(PrivacyCategory::UnknownBlock, TOpenEXIF::category(EXIFTags::GPS, 315));
+		self::assertSame(0, TOpenEXIF::category(EXIFTags::Interoperability, 4096));
+		self::assertSame(PrivacyCategory::UnknownBlock, TOpenEXIF::category(EXIFTags::Interoperability, 3));
+		self::assertSame(0, TOpenEXIF::category('', 0x7777), 'a directory behind any other pointer is left as it is');
+	}
+
+	public function testAFieldIsRemovedFromWhicheverDirectoryHoldsIt()
+	{
+		// Bound to the directory a field belongs in, a list is one a file gets round by
+		// putting the field in another.
+		$build = static function (): EXIF {
+			$exif = new EXIF();
+			$first = $exif->getIfd0();
+			$first->setTagValues(42033, TIFFDataType::Ascii, "serial\0");               // BodySerialNumber, in the first directory
+			$first->setTagValues(EXIF::MakerNoteTag, TIFFDataType::Undefined, 'note');  // the maker note, in the first directory
+			$first->setTagValues(33434, TIFFDataType::URational, [[1, 60]]);            // ExposureTime: the picture's
+			$first->setTagValues(50721, TIFFDataType::SRational, [[1, 1]]);             // DNG ColorMatrix1: the picture's
+			$first->setTagValues(0x7777, TIFFDataType::Ascii, "unknown\0");
+			$first->setTagValues(41986, TIFFDataType::Ascii, "text where one of three values belongs\0");   // ExposureMode
+			$inner = $exif->getExifIfd(true);
+			$inner->setTagValues(315, TIFFDataType::Ascii, "artist\0");                 // Artist, in the Exif directory
+			$inner->setTagValues(41986, TIFFDataType::UShort, [1]);
+			$gps = new TIFFIfd();
+			$inner->setTagValues(TIFFDocument::GpsIfdTag, TIFFDataType::ULong, [0])->setSubIfd($gps);   // a GPS directory under the Exif one
+			$gps->setTagValues(1, TIFFDataType::Ascii, "N\0");
+			$gps->setTagValues(0x7777, TIFFDataType::Ascii, "unknown too\0");
+			$under = new TIFFIfd();
+			$first->setTagValues(TIFFDocument::SubIfdsTag, TIFFDataType::ULong, [0])->setSubIfd($under);   // a picture under the first
+			$under->setTagValues(305, TIFFDataType::Ascii, "software\0");
+			$exif->getTiff()->addIfd(new TIFFIfd());
+			$exif->getTiff()->addIfd(new TIFFIfd());   // a third directory, which an Exif block does not define
+			$exif->getTiff()->getIfd(2)->setTagValues(315, TIFFDataType::Ascii, "another\0");
+			return EXIF::fromSegment($exif->toBinary());
+		};
+		$held = static function (EXIF $exif): array {
+			$found = [];
+			$pending = $exif->getTiff()->getIfds();
+			while ($pending !== []) {
+				foreach (array_shift($pending)->getTags() as $id => $tag) {
+					$found[] = $id;
+					array_push($pending, ...$tag->getSubIfds());
+				}
+			}
+			sort($found);
+			return $found;
+		};
+		$all = $held($build());
+
+		$report = $build()->getUnreadData();
+		self::assertSame(['fields of unknown purpose' => '3 fields, 59 bytes: not a field this library knows'], $report);
+		self::assertSame([], $build()->getUnreadData(PrivacyCategory::UnreadCarrier | PrivacyCategory::TrailingData));
+
+		foreach ([PrivacyCategory::SerialNumber => [42033], PrivacyCategory::MakerNote => [EXIF::MakerNoteTag], PrivacyCategory::Author => [315, 315],
+			PrivacyCategory::Software => [305], PrivacyCategory::Location => [1, 0x7777, TIFFDocument::GpsIfdTag], PrivacyCategory::UnknownBlock => [41986, 0x7777, 0x7777]] as $flag => $gone) {
+			$exif = $build();
+			// A directory goes with the field that points at it, and counts once.
+			self::assertSame($flag === PrivacyCategory::Location ? 1 : count($gone), $exif->clearPrivateData($flag));
+			$left = $all;
+			foreach ($gone as $id) {
+				unset($left[array_search($id, $left, true)]);
+			}
+			self::assertSame(array_values($left), $held(EXIF::fromSegment($exif->toBinary())), "flag $flag");
+		}
+
+		// Everything: what describes the picture is what stays, and a second scrub finds nothing.
+		$exif = $build();
+		self::assertGreaterThan(0, $exif->clearPrivateData());
+		$round = EXIF::fromSegment($exif->toBinary());
+		self::assertSame([TIFFDocument::SubIfdsTag, 33434, TIFFDocument::ExifIfdTag, 41986, 50721], $held($round));
+		self::assertCount(1, $round->getTiff()->getIfds(), 'the directories after the first went with the thumbnail');
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(0, $round->clearPrivateData());
+		self::assertSame($exif->toBinary(), $round->toBinary());
 	}
 
 	public function testEveryDirectoryOfTheChainIsScrubbed()
