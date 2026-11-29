@@ -1,5 +1,6 @@
 <?php
 
+use Belisoful\Image\GIF\GIFExtension;
 use Belisoful\Image\GIFImage;
 use Belisoful\Image\Meta\XMP;
 
@@ -88,6 +89,34 @@ class GIFStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame([24, 16], [$round->getWidth(), $round->getHeight()]);
 	}
 
+	public function testALazyReadFindsTheEndOfAPacketLongerThanOnePiece()
+	{
+		// The trailer of an XMP packet is looked for in what is read a piece at a time: a
+		// packet longer than a piece ends in a later one, and here the trailer itself lies
+		// across the end of the first.
+		$piece = 0x10000;
+		$build = function (int $length): string {
+			$gif = GIFImage::fromString($this->gifBytes());
+			$xmp = XMP::blank();
+			$xmp->setProperty(XMP::NS_PHOTOSHOP, 'Instructions', str_repeat('i', $length));
+			$gif->setXMP($xmp);
+			return (string) $gif->toBinary();
+		};
+		$trailerAt = static function (string $bytes): int {
+			$start = strpos($bytes, 'XMP DataXMP') + 11;
+			return strpos($bytes, GIFExtension::MagicTrailer, $start) - $start;
+		};
+		$bytes = $build(1);
+		$bytes = $build(1 + $piece - 100 - $trailerAt($bytes));
+		self::assertSame($piece - 100, $trailerAt($bytes), 'the trailer begins in one piece and ends in the next');
+
+		$source = TestIOHelper::dataResource($bytes);
+		$gif = GIFImage::fromStreamLazy($source);
+		self::assertSame($piece - 100 - $trailerAt($build(1)) + 1, strlen((string) $gif->getXMP()?->getProperty(XMP::NS_PHOTOSHOP, 'Instructions')));
+		self::assertSame(bin2hex($bytes), bin2hex((string) $gif->toBinary()));
+		fclose($source);
+	}
+
 	public function testFromStreamLazyRejectsANonSeekableStream()
 	{
 		self::expectException(\RuntimeException::class);
@@ -123,6 +152,14 @@ class GIFStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(bin2hex((string) GIFImage::fromString($gif)->toBinary()), bin2hex((string) stream_get_contents($target)));
 		fclose($source);
 		fclose($target);
+	}
+
+	public function testALazyReadOfAGifWithNoTrailerEndsWhereTheFileDoes()
+	{
+		$gif = 'GIF89a' . pack('vv', 1, 1) . "\x00\x00\x00" . "\x21\xFE\x04keep\x00";
+		$image = GIFImage::fromStreamLazy(TestIOHelper::dataResource($gif));
+		self::assertSame(['keep'], $image->getComments());
+		self::assertSame('', $image->getTrailingData());
 	}
 
 	public function testALazyReadOfAGifThatEndsInsideABlockFails()

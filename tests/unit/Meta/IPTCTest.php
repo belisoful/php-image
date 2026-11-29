@@ -1046,6 +1046,23 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $iptc->getUnknownDatasets());
 	}
 
+	public function testADatasetKeptForThePictureIsHeldToItsDefinitionByAScrubOfEverything()
+	{
+		// The kind of audio is two characters, and is kept for saying it.  Held as it was
+		// read, the dataset keeps whatever was put there under its number.
+		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(150, '1A and something that is none of its business') . $dataset(120, str_repeat('c', 3000));
+		$iptc = IPTC::parse($block);
+		self::assertSame(['datasets holding more than they are defined to'], array_keys($iptc->getUnreadData()));
+		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::All & ~(PrivacyCategory::UnknownBlock | PrivacyCategory::Description)));
+		self::assertSame($block, $iptc->toBinary(null, false));
+		self::assertSame(1, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertSame('1A', $iptc[IPTCTags::AudioType]);
+		self::assertSame(3000, strlen($iptc[IPTCTags::CaptionAbstract]), 'a caption is removed as a description, or left as it is');
+		self::assertSame([], $iptc->getUnreadData());
+		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
+	}
+
 	public function testARecordOfAVendorsOwnIsKeptAmongTheOthers()
 	{
 		// FotoStation writes a record 240 beside the application record.  Read as no

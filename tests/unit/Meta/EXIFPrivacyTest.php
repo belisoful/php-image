@@ -376,6 +376,33 @@ class EXIFPrivacyTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $round->getIfd0()->getTag(TIFFDocument::SubIfdsTag)->getSubIfds()[0]->getTags());
 	}
 
+	public function testADirectoryBehindAnyOtherPointerIsLeftAsItIs()
+	{
+		// A field is judged by the run of ids its directory holds.  Behind a pointer this
+		// class does not know, or behind any pointer of a directory that is not one of the
+		// main run, the ids mean what their writer meant by them, and nothing is said of
+		// them: the pointer is what is of unknown purpose, and its directory goes with it.
+		$exif = new EXIF();
+		$private = new TIFFIfd();
+		$exif->getIfd0()->setTagValues(0x7778, TIFFDataType::ULong, [0])->setSubIfd($private);
+		$private->setTagValues(315, TIFFDataType::Ascii, "an artist, by its id\0");
+		$deeper = new TIFFIfd();
+		$private->setTagValues(0x7779, TIFFDataType::ULong, [0])->setSubIfd($deeper);
+		$deeper->setTagValues(0x7777, TIFFDataType::Ascii, "unknown, by its id\0");
+		// A field of the GPS directory is held to its definition as one of the first is.
+		$gps = new TIFFIfd();
+		$exif->getIfd0()->setTagValues(TIFFDocument::GpsIfdTag, TIFFDataType::ULong, [0])->setSubIfd($gps);
+		$gps->setTagValues(5, TIFFDataType::Ascii, "text where one of two values belongs\0");   // GPSAltitudeRef
+
+		self::assertSame(['fields of unknown purpose' => '2 fields, 41 bytes: not a field this library knows'], $exif->getUnreadData());
+		self::assertSame(0, $exif->clearPrivateData(PrivacyCategory::Author));
+		self::assertSame("an artist, by its id\0", $private->getTag(315)->getValues());
+		self::assertSame(1, $exif->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame(['fields of unknown purpose' => '1 field, 4 bytes: not a field this library knows'], $exif->getUnreadData());
+		self::assertSame(1, $exif->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertSame([], $exif->getIfd0()->getTags());
+	}
+
 	public function testAFieldIsRemovedFromWhicheverDirectoryHoldsIt()
 	{
 		// Bound to the directory a field belongs in, a list is one a file gets round by

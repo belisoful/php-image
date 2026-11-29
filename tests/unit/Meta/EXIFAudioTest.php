@@ -297,6 +297,14 @@ class EXIFAudioTest extends PHPUnit\Framework\TestCase
 	{
 		$riff = 'RIFF' . pack('V', 4) . 'AVI ';
 		self::assertFalse(EXIFAudio::isWave($riff));
+		// The form type is four bytes of the file, which may be anything: the message shows
+		// them as text only where they are text.
+		try {
+			EXIFAudio::fromString('RIFF' . pack('V', 4) . "A\xFF\x00I");
+			self::fail('a container of another form is not an Exif audio file');
+		} catch (\RuntimeException $e) {
+			self::assertStringContainsString("the form type is 'A??I'", $e->getMessage());
+		}
 		self::expectException(\RuntimeException::class);
 		EXIFAudio::fromString($riff);
 	}

@@ -139,7 +139,8 @@ class EXIFAudio
 	{
 		$riff = static::RiffClass::fromString($bytes);
 		if ($riff->getFormType() !== self::FormType) {
-			throw new \UnexpectedValueException(sprintf('An Exif audio file must be a RIFF WAVE container; the form type is \'%s\'.', $riff->getFormType()));
+			// The four bytes are the file's, and may be anything: shown as text only where they are.
+			throw new \UnexpectedValueException(sprintf('An Exif audio file must be a RIFF WAVE container; the form type is \'%s\'.', preg_replace('/[^\x20-\x7E]/', '?', $riff->getFormType())));
 		}
 		return new static($riff);
 	}

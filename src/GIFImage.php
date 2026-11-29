@@ -1346,7 +1346,7 @@ class GIFImage extends ImageFile
 		$trailer = GIFExtension::MagicTrailer;
 		$start = $binary->tell();
 		$buffer = '';
-		while (true) {
+		do {
 			// Looked for in what is read a piece at a time, from where the last look left
 			// off: asked of every byte as it came, a packet took a read and a comparison for
 			// each byte it has.
@@ -1358,11 +1358,9 @@ class GIFImage extends ImageFile
 			$this->hold(strlen($piece));
 			$buffer .= $piece;
 			$end = strpos($buffer, $trailer, $from);
-			if ($end !== false) {
-				$binary->seek($start + $end + strlen($trailer));
-				return substr($buffer, 0, $end + strlen($trailer));
-			}
-		}
+		} while ($end === false);
+		$binary->seek($start + $end + strlen($trailer));
+		return substr($buffer, 0, $end + strlen($trailer));
 	}
 
 	/**
