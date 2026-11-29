@@ -541,6 +541,45 @@ class JXLImageTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $jxl->getJumbfBoxes());
 	}
 
+	public function testCompressedBoxesAreOpenedWithinOneCeilingForAllOfThem(): void
+	{
+		// Twenty boxes, each a few bytes that open to the ceiling, were twenty times the
+		// ceiling held, in a file of 572 bytes: every box was opened to find one of a type,
+		// and what each opened to was kept.
+		$block = fn (string $artist): string => pack('N', 0) . $this->exif($artist)->toBinary();
+		$first = $this->compressed(JXLImage::ExifBox, $block('first-artist..'));
+		$second = $this->compressed(JXLImage::ExifBox, $block('SECRET-second.'));
+		$packet = $this->compressed(JXLImage::XmlBox, $this->xmp()->toPacketText());
+		$bytes = $this->container($first, $second, $packet);
+
+		// Each is read as it is asked for, one after another and again.
+		$file = JXLWithStandInBrotli::fromString($bytes);
+		self::assertStringContainsString('A JXL', (string) $file->getXmpText());
+		self::assertSame('first-artist..', $file->getEXIF()->getValueByName('Artist'));
+		self::assertNotNull($file->getXMP());
+		self::assertSame([], $file->getUnreadData());
+		self::assertSame(2, $file->clearPrivateData(PrivacyCategory::Author));
+		self::assertStringNotContainsString('SECRET', $file->toBinary());
+		self::assertStringNotContainsString(bin2hex('SECRET'), $file->toBinary());
+
+		// What one opens to is taken from what the next may: with room for the first and
+		// little more, the second does not open, though alone it would.
+		try {
+			PNGImage::setMaxInflatedSize(strlen($first) - 8 - 4 + 3);
+			$alone = JXLWithStandInBrotli::fromString($this->container($second));
+			self::assertSame('SECRET-second.', $alone->getEXIF()->getValueByName('Artist'));
+			$file = JXLWithStandInBrotli::fromString($bytes);
+			self::assertSame('first-artist..', $file->getEXIF()->getValueByName('Artist'));
+			self::assertNull($file->getXMP());
+			$report = $file->getUnreadData();
+			self::assertSame(['compressed boxes not opened'], array_keys($report));
+			self::assertStringStartsWith('2 boxes', $report['compressed boxes not opened']);
+			self::assertStringEndsWith(JXLImage::BrotliOverCeiling, $report['compressed boxes not opened']);
+		} finally {
+			PNGImage::setMaxInflatedSize(null);
+		}
+	}
+
 	public function testACompressedCarrierIsCleanedByCategory(): void
 	{
 		$credited = function (string $creator): string {

@@ -1460,6 +1460,9 @@ class EXIFTags
 	{
 		$values = $tag->getValues();
 		if (!is_array($values)) {
+			if (strlen($values) > TIFFDataType::MaxUnpackedBytes) {
+				return sprintf('(%d bytes)', strlen($values));   // too many to spell out, each a number
+			}
 			return $values === '' ? '' : implode(' ', array_map('ord', str_split($values)));
 		}
 		$parts = [];

@@ -599,7 +599,7 @@ class TIFFDocument
 	 */
 	protected function countValues(int $type, int $count): void
 	{
-		$this->_valueBytes += $count * TIFFDataType::getUnpackedSize($type);
+		$this->_valueBytes += $count * TIFFDataType::getUnpackedSize($type, $count);
 		ImageFile::assertPartCount($this->_entryCount + intdiv($this->_valueBytes, ImageFile::BudgetBytesPerPart), $this->_entryBytes);
 	}
 

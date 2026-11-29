@@ -847,7 +847,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 		if ($xmp === null) {
 			$this->getIfd0()->removeTag(self::XmpTag);
 		} else {
-			$this->getIfd0()->setTagValues(self::XmpTag, TIFFDataType::UByte, array_map('ord', str_split($xmp)));
+			$this->getIfd0()->setTagValues(self::XmpTag, TIFFDataType::UByte, $xmp);
 		}
 	}
 

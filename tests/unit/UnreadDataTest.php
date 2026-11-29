@@ -20,6 +20,47 @@ use Belisoful\Image\TIFF\TIFFIfd;
 use Belisoful\Image\TIFFImage;
 use Belisoful\Image\WebPImage;
 
+/** A container with no place of its own for anything: what the base class says of one. */
+class TBareImage extends ImageFile
+{
+	protected function parse(): void
+	{
+	}
+
+	protected function compose(): string
+	{
+		return '';
+	}
+
+	public function getFormat(): string
+	{
+		return 'bare';
+	}
+
+	public function streamTo(mixed $target): int
+	{
+		return 0;
+	}
+
+	public function getXMP(): ?XMP
+	{
+		return null;
+	}
+
+	public function setXMP(?XMP $xmp): void
+	{
+	}
+
+	public function getXmpText(): ?string
+	{
+		return null;
+	}
+
+	public function setXmpText(?string $xmp): void
+	{
+	}
+}
+
 /** Stands in for an installation without ext-dom, which is suggested and not required. */
 class TNoDomXMP extends XMP
 {
@@ -855,6 +896,13 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$blank = new TIFFImage();
 		self::assertSame([], $blank->getUnreadData());
 		self::assertSame(0, $blank->clearPrivateData());
+	}
+
+	public function testAContainerThatListsNothingOfItsOwnHoldsNothingUnread()
+	{
+		$bare = new TBareImage();
+		self::assertSame([], $bare->getUnreadData());
+		self::assertSame(0, $bare->clearPrivateData());
 	}
 
 	public function testBytesInAProfilesPlaceThatAreNoProfileAreReported()

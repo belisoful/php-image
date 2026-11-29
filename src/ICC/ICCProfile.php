@@ -72,6 +72,12 @@ class ICCProfile
 	/** @var array<int, int> The parameter count of each `parametricCurveType` function. */
 	public const ParametricParameterCounts = [0 => 1, 1 => 3, 2 => 4, 3 => 5, 4 => 7];
 
+	/**
+	 * @var int The most samples of a sampled tone curve that are decoded.  Profiles state
+	 *   256, 1024 or 4096; the transform reads a curve at 256 points whatever it holds.
+	 */
+	public const MaxCurveSamples = 65536;
+
 	/** @var string[] The tag signatures whose content is a multi-dimensional lookup table. */
 	public const LutTags = ['A2B0', 'A2B1', 'A2B2', 'B2A0', 'B2A1', 'B2A2', 'gamt', 'pre0', 'pre1', 'pre2'];
 
@@ -916,6 +922,9 @@ class ICCProfile
 	 * `['type' => 'identity']`, `['type' => 'gamma', 'gamma' => float]`,
 	 * `['type' => 'table', 'samples' => float[]]` (a sampled `curv`), or
 	 * `['type' => 'parametric', 'function' => int, 'parameters' => float[]]` (a `para`).
+	 * A sampled curve of more than {@see MaxCurveSamples} is not decoded: its count is
+	 * bounded only by the length of the tag, a profile arrives deflated a thousand to one,
+	 * and each sample becomes a number in an array.
 	 * @param string $signature The four-character tag signature, such as 'rTRC'.
 	 * @return ?array The curve description, or null when absent or unsupported.
 	 */
@@ -930,8 +939,8 @@ class ICCProfile
 			if ($count === 0) {
 				return ['type' => 'identity'];
 			}
-			if (strlen($content) < 12 + $count * 2) {
-				return null;
+			if (strlen($content) < 12 + $count * 2 || $count > static::MaxCurveSamples) {
+				return null;   // more samples than are read: not evaluated here, as a lookup table is not
 			}
 			if ($count === 1) {
 				// One entry is a u8Fixed8 gamma.

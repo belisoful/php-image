@@ -873,7 +873,7 @@ class PNGImage extends ImageFile
 	/**
 	 * Lists the `eXIf` chunks and the XMP `iTXt` chunks after the first of each, and the
 	 * raw profiles that hold a carrier beside the one that is read.
-	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
+	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure}> The copies by the place
 	 *   of each chunk, as {@see ImageFile::findFurtherCopies()} gives them.
 	 */
 	protected function findFurtherCopies(): array

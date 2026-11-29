@@ -75,6 +75,9 @@ class ImageGraphics
 	/** @var ?int The pixel ceiling set at run time, or null for the budget's. */
 	private static ?int $_maxPixels = null;
 
+	/** @var ?int The ceiling on a picture a library decodes, set at run time, or null for the budget's. */
+	private static ?int $_maxDecodedPixels = null;
+
 	/**
 	 * Returns the pixel ceiling: the most pixels a raster may declare and still be decoded
 	 * by the pure-PHP decoders ({@see \Belisoful\Image\TIFF\TIFFRaster::toRgb()},
@@ -113,6 +116,47 @@ class ImageGraphics
 		$ceiling = self::getMaxPixels();
 		if ($width * $height > $ceiling) {
 			throw new \UnexpectedValueException(sprintf('A %dx%d raster exceeds the ceiling of %d pixels; raise it with ImageGraphics::setMaxPixels().', $width, $height, $ceiling));
+		}
+	}
+
+	/**
+	 * Returns the most pixels a picture may state and still be handed to a graphics
+	 * library to {@see decode() decode}.  GD and ImageMagick size the picture from the
+	 * dimensions in its header, before they read a pixel: a JPEG of 693 bytes that states
+	 * 30,000 by 30,000 took between 1.7 and 3.8 gigabytes, in memory PHP's limit does not
+	 * count where the library is the system's own.
+	 * @return int The ceiling, in pixels: the one {@see setMaxDecodedPixels() set}, else
+	 *   the {@see ImageFile::getMemoryBudget() memory budget}'s, else {@see DefaultMaxPixels}.
+	 */
+	public static function getMaxDecodedPixels(): int
+	{
+		return self::$_maxDecodedPixels ?? ImageFile::getBudgetCeiling(ImageFile::BudgetBytesPerDecodedPixel) ?? self::DefaultMaxPixels;
+	}
+
+	/**
+	 * Sets the ceiling on a picture a graphics library decodes.  Raise it, with the memory
+	 * the machine has, to decode a larger photograph.
+	 * @param ?int $pixels The ceiling in pixels, or null to leave it to the
+	 *   {@see ImageFile::getMemoryBudget() memory budget} again.  Zero or less refuses
+	 *   every picture.
+	 */
+	public static function setMaxDecodedPixels(?int $pixels): void
+	{
+		self::$_maxDecodedPixels = $pixels;
+	}
+
+	/**
+	 * Refuses a picture whose stated dimensions exceed the
+	 * {@see getMaxDecodedPixels() ceiling on what a graphics library decodes}.
+	 * @param int $width The stated width in pixels.
+	 * @param int $height The stated height in pixels.
+	 * @throws \UnexpectedValueException When the picture is over the ceiling.
+	 */
+	public static function assertDecodedPixelCount(int $width, int $height): void
+	{
+		$ceiling = self::getMaxDecodedPixels();
+		if ($width * $height > $ceiling) {
+			throw new \UnexpectedValueException(sprintf('A %dx%d picture exceeds the ceiling of %d pixels a graphics library is given to decode; raise it with ImageGraphics::setMaxDecodedPixels().', $width, $height, $ceiling));
 		}
 	}
 
@@ -347,13 +391,20 @@ class ImageGraphics
 	}
 
 	/**
-	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.
+	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.  The dimensions the
+	 * bytes state are read first, and a picture of more pixels than the
+	 * {@see getMaxDecodedPixels() ceiling} is not given to the library at all.
 	 * @param string $bytes The encoded image bytes.
 	 * @param ?string $mode The {@see ImageGraphicsMode} to decode in; null for the default.
+	 * @throws \UnexpectedValueException When the picture states more pixels than the ceiling.
 	 * @return false|\GdImage|\Imagick The decoded image, or false when undecodable.
 	 */
 	public static function decode(string $bytes, ?string $mode = null): false|\GdImage|\Imagick
 	{
+		$size = @getimagesizefromstring($bytes);
+		if ($size !== false) {
+			self::assertDecodedPixelCount($size[0], $size[1]);
+		}
 		return static::getLibrary($mode)->decode($bytes);
 	}
 
