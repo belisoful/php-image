@@ -101,16 +101,34 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		$iptc->mergeWith('not iterable');
 	}
 
+	/**
+	 * The date a test should find where the library has stamped today's.  A test that runs
+	 * through midnight reads two days from the clock, and either is right: this answers the
+	 * stamped date where it is the day the test began on or the day it is now, and the day
+	 * the test began on otherwise, so a date that is neither still fails against a right one.
+	 * @param string $began
+	 * @param mixed $stamped
+	 */
+	private function stampedDay(string $began, mixed $stamped): string
+	{
+		return in_array($stamped, [$began, date('Ymd')], true) ? $stamped : $began;
+	}
+
 	public function testIPTCDate()
 	{
 		self::assertEquals("20000101", IPTC::formatIPTCDate(946684800));
-		self::assertEquals(date('Ymd'), IPTC::formatIPTCDate());
+		$began = date('Ymd');
+		$date = IPTC::formatIPTCDate();
+		self::assertEquals($this->stampedDay($began, $date), $date);
 	}
 
 	public function testIPTCTime()
 	{
 		self::assertEquals("000000+0000", IPTC::formatIPTCTime(946684800));
-		self::assertEquals(date('HisO'), IPTC::formatIPTCTime());
+		// The clock is read here and in the call, and a second can end between the two.
+		$began = time();
+		$time = IPTC::formatIPTCTime();
+		self::assertContains($time, array_map(static fn (int $at): string => date('HisO', $at), range($began, time())));
 	}
 
 	public function testFormatTag()
@@ -353,6 +371,7 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		$this->obj[IPTCTags::ApplicationRecordVersion] = 4;
 		$this->obj[IPTCTags::NewsPhotoVersion] = 4;
 		self::assertEquals(3, count($this->obj));
+		$began = date('Ymd');
 		$this->obj->conform(ConformanceCategory::All);
 		self::assertEquals(7, count($this->obj));
 		self::assertEquals(false, $this->obj->contains(IPTCTags::ApplicationRecordVersion));
@@ -362,7 +381,7 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		self::assertEquals(1, $this->obj[IPTCTags::FileFormat]);
 		self::assertEquals(4, $this->obj[IPTCTags::FileVersion]);
 		self::assertSame(IPTC::DefaultServiceIdentifier, $this->obj[IPTCTags::ServiceIdentifier]);
-		self::assertEquals(date('Ymd'), $this->obj[IPTCTags::DateSent]);
+		self::assertEquals($this->stampedDay($began, $this->obj[IPTCTags::DateSent]), $this->obj[IPTCTags::DateSent]);
 		self::assertEquals(8, strlen($this->obj[IPTCTags::EnvelopeNumber]));
 
 
@@ -402,9 +421,7 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		$ff = "\x1c\x01\x14\x00\x02\x00\x01";
 		$fv = "\x1c\x01\x16\x00\x02\x00\x04";
 		$svid = "\x1c\x01\x1E" . pack('n', strlen(IPTC::DefaultServiceIdentifier)) . IPTC::DefaultServiceIdentifier;
-		$date = "\x1c\x01\x46\x00\x08" . date('Ymd');
-		$val = IPTC::DefaultServiceIdentifier . date('Ymd');
-		$envNum = "\x1c\x01\x28\x00\x08" . str_pad(crc32($val) % 100000000, 8, '0', STR_PAD_LEFT);
+		$began = date('Ymd');
 
 		$this->obj[IPTCTags::ByLine] = ['abc', '123'];
 		$this->obj[IPTCTags::ByLineTitle] = 'def';
@@ -412,7 +429,12 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		$bl = "\x1c\x02\x50\x00\x03abc\x1c\x02\x50\x00\x03123";
 		$blt = "\x1c\x02\x55\x00\x03def";
 
-		self::assertEquals($iptcData = $envVer . $ff . $fv . $svid . $envNum . $date . $char . $appRec . $bl . $blt, $this->obj->toBinary(false));
+		$binary = $this->obj->toBinary(false);
+		$day = $this->stampedDay($began, $this->obj[IPTCTags::DateSent]);
+		$date = "\x1c\x01\x46\x00\x08" . $day;
+		$val = IPTC::DefaultServiceIdentifier . $day;
+		$envNum = "\x1c\x01\x28\x00\x08" . str_pad(crc32($val) % 100000000, 8, '0', STR_PAD_LEFT);
+		self::assertEquals($iptcData = $envVer . $ff . $fv . $svid . $envNum . $date . $char . $appRec . $bl . $blt, $binary);
 
 		self::assertEquals("Photoshop 3.0\08BIM\x04\x04\0\0" . pack('N', strlen($iptcData)) . $iptcData, $this->obj->toBinary(true));
 	}
@@ -703,13 +725,13 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 	public function testTListAddTypes()
 	{
 		$now = $this->obj[IPTCTags::TimeSent] = time();
-		self::assertEquals(date('HisO'), $this->obj[IPTCTags::TimeSent]);
+		self::assertEquals(date('HisO', $now), $this->obj[IPTCTags::TimeSent]);
 
 		$this->obj[IPTCTags::TimeSent] = '15:45:11';
 		self::assertEquals('154511+0000', $this->obj[IPTCTags::TimeSent]);
 
 		$this->obj[IPTCTags::DateSent] = $now;
-		self::assertEquals(date('Ymd'), $this->obj[IPTCTags::DateSent]);
+		self::assertEquals(date('Ymd', $now), $this->obj[IPTCTags::DateSent]);
 
 		$this->obj[IPTCTags::DateSent] = '12/01/2022';
 		self::assertEquals('20221201', $this->obj[IPTCTags::DateSent]);
@@ -1318,8 +1340,9 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 	{
 		// Neither an IPTC date nor anything strtotime() understands: the dataset falls
 		// back to today rather than storing the text.
+		$began = date('Ymd');
 		$this->obj['DateCreated'] = 'not a date at all';
-		self::assertSame(date('Ymd'), $this->obj['DateCreated']);
+		self::assertSame($this->stampedDay($began, $this->obj['DateCreated']), $this->obj['DateCreated']);
 
 		// A date it does understand is converted, not replaced.
 		$this->obj['ReleaseDate'] = '17 July 2026';
