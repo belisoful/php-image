@@ -5,6 +5,8 @@
 ### Running Tests
 - **All Unit Tests**: `vendor/bin/phpunit --testsuite unit` - runs all unit tests
 - **Test Filter**: `vendor/bin/phpunit --testsuite unit --filter <test function, class, or directory>`
+- **Test Diagnostics**: either command may be given the options that change only what is shown or where the run stops, to read why a test fails: `--display-notices`, `--display-warnings`, `--display-deprecations`, `--display-errors`, `--display-incomplete`, `--display-skipped`, `--stop-on-failure`, `--stop-on-error`, `--testdox`
+- **Without iconv and zlib**: `php -d disable_functions=<their functions> vendor/bin/phpunit --testsuite unit` runs the suite as an installation without the two suggested extensions sees it; the list of functions is in CLAUDE.md and in the CI workflow, which runs this in one job
 
 ### Linting and Code Analysis
 - **PHPStan Analysis**: `vendor/bin/phpstan analyse src/ --memory-limit=512M`
@@ -90,6 +92,7 @@
 - Tests should be isolated from each other (no shared state)
 - Test images are generated in memory with `ext-gd` (imagejpeg/imagepng/imagewebp); do not commit binary image fixtures.
 - Imagick-path tests must `markTestSkipped` when `ext-imagick` is not loaded; never hard-fail on a missing optional extension.
+- A test of what iconv or zlib itself does — text converted from another character set, a chunk inflated or deflated — begins with `TestExtensions::requireIconv()` or `TestExtensions::requireZlib()` (`tests/test_tools/TestExtensions.php`), so it is skipped where the extension is missing; a test of how the library degrades without one overrides the `hasIconv()`/`hasZlib()` seam instead.
 - When unit testing one or cluster of classes, only run the unit tests for that class or cluster/directory.
 - Coverage drivers disagree about which line an `else` belongs to. Xdebug on PHP 8.1 has
   been observed marking an `else` body executed when only the `if` branch ran (measured in
@@ -97,8 +100,8 @@
   100% can hide a branch no test drives. The gate in CI is the authority; when a line is
   reported uncovered there but covered locally, believe CI and write the test that actually
   exercises the branch. Do not chase it by weakening the gate.
-- Coverage is gated at two depths and both are expected to hold. **Lines: 99.91%** —
-  `tests/test_tools/coverage-gate.php`, run on every CI run. **Branches: 99.70%** —
+- Coverage is gated at two depths and both are expected to hold. **Lines: 99.93%** —
+  `tests/test_tools/coverage-gate.php`, run on every CI run. **Branches: 99.79%** —
   `tests/test_tools/branch-gate.php`, run by the `branches` job of
   `.github/workflows/php-image.yml` beside it, a job of its own because a `--path-coverage` run
   takes far longer than the suite itself. Branch coverage is the stronger measure: it catches a
@@ -140,7 +143,7 @@
   a closure with, so each overwrites the last and the record is no one closure's branches.
   The gate leaves that record out and says how many files it did so for; the body of a
   closure is held to the line gate, and a decision worth a branch test belongs in a method.
-- Line coverage of `src` is **99.91%** and is expected to stay there: a change that adds
+- Line coverage of `src` is **99.93%** and is expected to stay there: a change that adds
   an uncovered line is a change that needs a test.  Exactly seven lines are knowingly
   unreachable from a test, and each is unreachable for a stated reason — do not "cover"
   them with contrived tests, and do not silence them with `@codeCoverageIgnore`:
@@ -162,7 +165,7 @@
   - Static analysis, not tests, is the tool for the other kind of gap: a branch that
     runs but whose condition never flips.  PHPStan level 4 found one such dead guard
     (`KonicaMinoltaMakernote`) that 100% line coverage would never have revealed.
-- NEVER add/change phpunit command options when unit testing; only run project unit tests as specified
+- NEVER add/change phpunit command options when unit testing beyond the documented ones (the filter, the diagnostics options listed under Test Diagnostics, and the coverage options of the two gates); only run project unit tests as specified, and never with an option that changes what a test does or how the suite is configured
 
 ## Mirror repository — keep in sync
 
