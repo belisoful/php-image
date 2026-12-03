@@ -357,13 +357,21 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 
 		$image = $this->obj->getRasterizedCaptionImage();
 		self::assertInstanceOf(\GdImage::class, $image);
-		for ($y = 0; $y < 128; $y++) {
+		// Every pixel is compared, and the first that differs is the one asserted: an
+		// assertion for each of the 58,880 is what made this test the longest of the
+		// branch-coverage run, where the cost of a call grows with every call before it.
+		$differs = null;
+		for ($y = 0; $y < 128 && $differs === null; $y++) {
 			for ($x = 0; $x < 460; $x++) {
 				$ref = imagecolorsforindex($refImage, imagecolorat($refImage, $x, $y));
 				$expected = ($ref['red'] << 16) | ($ref['green'] << 8) | $ref['blue'];
-				self::assertSame($expected, imagecolorat($image, $x, $y));
+				if ($expected !== imagecolorat($image, $x, $y)) {
+					$differs = [$x, $y, $expected, imagecolorat($image, $x, $y)];
+					break;
+				}
 			}
 		}
+		self::assertNull($differs, 'the first pixel that differs, as x, y, expected and read');
 	}
 
 	public function testConformCompletesTheEnvelopeAndTheRecordVersions()
@@ -1085,6 +1093,261 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
 	}
 
+	private function parsed(string $block): IPTC
+	{
+		return IPTC::parse($block);
+	}
+
+	public function testADatasetKeptForThePictureIsWhatItsNumberSaysItIs()
+	{
+		// A record version is a number of two bytes, a character set a designation, a
+		// colour profile a profile.  Kept by their numbers, each came through a scrub of
+		// everything holding whatever was put under it.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$profile = pack('N', 132) . str_repeat("\0", 32) . 'acsp' . str_repeat("\0", 92);
+		$sound = $dataset(1, 0, "\0\4") . $dataset(1, 90, "\x1B%G") . $dataset(2, 0, "\0\4") . $dataset(3, 55, "\1") . $dataset(3, 66, $profile) . $dataset(3, 110, pack('N', 7));
+		$iptc = $this->parsed($sound);
+		self::assertSame([], $iptc->getUnreadData());
+		self::assertSame(0, $iptc->clearPrivateData());
+		self::assertSame($sound, $iptc->toBinary(null, false));
+
+		$block = $dataset(1, 0, 'SECRET in a version')
+			. $dataset(1, 90, "\x1B%G")
+			. $dataset(2, 0, "\0\4")
+			. $dataset(3, 55, 'SECRET in a byte')
+			. $dataset(3, 66, 'SECRET in a profile')
+			. $dataset(3, 110, 'SECRET in four bytes');
+		$iptc = $this->parsed($block);
+		$named = [IPTCTags::EnvelopeRecordVersion, IPTCTags::SupplementalType, IPTCTags::ICC_Profile, IPTCTags::DataCompressionMethod];
+		self::assertSame(
+			['datasets holding more than they are defined to' => '4 of them (' . implode(', ', $named) . '): kept for the picture, and holding text past their length or their characters, or bytes that are not what the dataset is'],
+			$iptc->getUnreadData(),
+		);
+		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::All & ~PrivacyCategory::UnknownBlock));
+		self::assertSame($block, $iptc->toBinary(null, false));
+		self::assertSame(4, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertSame($dataset(1, 90, "\x1B%G") . $dataset(2, 0, "\0\4"), $iptc->toBinary(null, false));
+		self::assertSame(0, $iptc->clearPrivateData());
+
+		// A number a caller sets, or takes away, is no longer the one that was read.
+		$iptc = $this->parsed($block);
+		$iptc[IPTCTags::EnvelopeRecordVersion] = 4;
+		$iptc->remove(IPTCTags::SupplementalType);
+		$iptc[IPTCTags::ICC_Profile] = $profile;
+		self::assertStringContainsString('1 of them (' . IPTCTags::DataCompressionMethod . ')', current($iptc->getUnreadData()));
+		// A profile is the length it states, and one that is cut short is none.
+		$iptc[IPTCTags::ICC_Profile] = substr($profile, 0, 131);
+		self::assertStringContainsString('2 of them', current($iptc->getUnreadData()));
+		$iptc[IPTCTags::ICC_Profile] = $profile . "\0";
+		self::assertStringContainsString('2 of them', current($iptc->getUnreadData()));
+		$iptc[IPTCTags::ICC_Profile] = str_repeat("\0", 132);
+		self::assertStringContainsString('2 of them', current($iptc->getUnreadData()), 'the length of a profile, and no profile');
+
+		// A character set is declared in escape sequences.  One that reads as a name and
+		// holds more than its sequences is kept as that name, and written as it alone.
+		$iptc = $this->parsed($dataset(1, 90, "\x1B%G\x1BSECRET") . $dataset(2, 120, "caf\xC3\xA9"));
+		self::assertSame('UTF-8', $iptc[IPTCTags::CodedCharacterSet]);
+		self::assertStringContainsString('1 of them (' . IPTCTags::CodedCharacterSet . ')', current($iptc->getUnreadData()));
+		self::assertSame(1, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertSame($dataset(1, 90, "\x1B%G") . $dataset(2, 120, "caf\xC3\xA9"), $iptc->toBinary(null, false));
+		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
+		// One that reads as no name and is not sequences at all is nothing to keep.
+		$iptc = $this->parsed($dataset(1, 90, 'SECRET') . $dataset(2, 120, 'plain'));
+		self::assertStringContainsString('1 of them (' . IPTCTags::CodedCharacterSet . ')', current($iptc->getUnreadData()));
+		self::assertSame(1, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertSame($dataset(2, 120, 'plain'), $iptc->toBinary(null, false));
+		// Sequences this library knows and cannot give one name are what they are, and
+		// so is a name a caller set.
+		$two = $dataset(1, 90, "\x1B-A\x1B-B") . $dataset(2, 10, '5');
+		$iptc = $this->parsed($two);
+		self::assertSame("\x1B-A\x1B-B", $iptc[IPTCTags::CodedCharacterSet]);
+		self::assertSame([], $iptc->getUnreadData());
+		self::assertSame(0, $iptc->clearPrivateData());
+		self::assertSame($two, $iptc->toBinary(null, false));
+		$iptc = new IPTC('ISO-8859-1');
+		self::assertSame([], $iptc->getUnreadData());
+		// A set read under one name and since given another is written under the other.
+		$iptc = $this->parsed($dataset(1, 90, "\x1B%G\x1BSECRET") . $dataset(2, 10, '5'));
+		$iptc[IPTCTags::CodedCharacterSet] = 'ISO-8859-1';
+		self::assertSame([], $iptc->getUnreadData());
+		self::assertSame($dataset(1, 90, "\x1B-A") . $dataset(2, 10, '5'), $iptc->toBinary(null, false));
+
+		// The tables of a news photo are bytes of any length, with nothing to tell a
+		// table from anything else put under its number: of unknown purpose.
+		$iptc = $this->parsed($dataset(3, 0, "\0\4") . $dataset(3, 85, 'SECRET in a palette') . $dataset(3, 70, 'a matrix') . $dataset(3, 80, 'a table') . $dataset(3, 125, 'end points'));
+		self::assertSame(['datasets of unknown purpose'], array_keys($iptc->getUnreadData()));
+		self::assertSame(4, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertSame($dataset(3, 0, "\0\4"), $iptc->toBinary(null, false));
+	}
+
+	public function testBytesOfABlockThatNoDatasetReadHoldsAreReportedAndDropped()
+	{
+		// A dataset with one value is read where it first stands, and the reading stops at
+		// the first byte that begins no dataset.  A set that was only read is written as
+		// the bytes it was read from, so what was stated a second time and what followed
+		// the last dataset went back into the file, and no scrub could see either.
+		$dataset = static fn (int $tag, string $value): string => "\x1C\x02" . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(0, "\0\4") . $dataset(120, 'the caption') . $dataset(120, 'SECRET the second') . $dataset(25, 'one') . $dataset(25, 'two') . "\0\0SECRET after\0";
+		$iptc = $this->parsed($block);
+		self::assertSame('the caption', $iptc[IPTCTags::CaptionAbstract]);
+		self::assertSame(['one', 'two'], $iptc[IPTCTags::Keywords]);
+		self::assertSame(['bytes outside the datasets read' => '34 bytes: a dataset stated a second time where it has one value, or what follows the last dataset'], $iptc->getUnreadData());
+		self::assertSame([], $iptc->getUnreadData(PrivacyCategory::UnreadCarrier));
+		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame($block, $iptc->toBinary(null, false), 'written as read until something is removed');
+
+		self::assertSame(1, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertSame($dataset(0, "\0\4") . $dataset(120, 'the caption') . $dataset(25, 'one') . $dataset(25, 'two'), $iptc->toBinary(null, false));
+		self::assertSame([], $iptc->getUnreadData());
+		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::UnknownBlock));
+
+		// An edit lays the set out afresh, and they are not in it.
+		$iptc = $this->parsed($block);
+		$iptc[IPTCTags::City] = 'Oslo';
+		self::assertSame([], $iptc->getUnreadData());
+		self::assertStringNotContainsString('SECRET', $iptc->toBinary(null, false));
+		// Padding after the last dataset is padding.
+		$padded = $dataset(120, 'the caption') . "\0\0\0";
+		self::assertSame([], $this->parsed($padded)->getUnreadData());
+		self::assertSame($padded, $this->parsed($padded)->toBinary(null, false));
+	}
+
+	public function testAScrubWritesNoEnvelopeDatasetTheSetDidNotHold()
+	{
+		// Asked to replace an envelope number in a set with no service identifier, a scrub
+		// wrote one to derive the number from: the name of this library, in a file it had
+		// only cleaned, which the next scrub then replaced in its turn.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$sentinel = IPTC::computeEnvelopeNumber(IPTC::ScrubbedServiceIdentifier, IPTC::ScrubbedDate);
+		$cases = [
+			'a number alone' => [$dataset(1, 40, '12345678'), $dataset(1, 40, $sentinel), 1],
+			'a sender alone' => [$dataset(1, 30, 'ACME'), $dataset(1, 30, IPTC::ScrubbedServiceIdentifier), 1],
+			'a date alone' => [$dataset(1, 70, '20260717'), $dataset(1, 70, IPTC::ScrubbedDate), 1],
+			'a sender and a date' => [
+				$dataset(1, 30, 'ACME') . $dataset(1, 70, '20260717'),
+				$dataset(1, 30, IPTC::ScrubbedServiceIdentifier) . $dataset(1, 70, IPTC::ScrubbedDate),
+				2,
+			],
+			'a date and a number' => [
+				$dataset(1, 40, '12345678') . $dataset(1, 70, '20260717'),
+				$dataset(1, 40, $sentinel) . $dataset(1, 70, IPTC::ScrubbedDate),
+				2,
+			],
+			'no envelope' => ['', '', 0],
+		];
+		foreach ($cases as $what => [$envelope, $scrubbed, $count]) {
+			$iptc = $this->parsed($envelope . $dataset(2, 90, 'Oslo') . $dataset(2, 10, '5'));
+			self::assertSame($count + 1, $iptc->clearPrivateData(), $what);
+			$written = $iptc->toBinary(null, false);
+			self::assertSame($scrubbed . $dataset(2, 10, '5'), $written, $what);
+			self::assertStringNotContainsString(IPTC::DefaultServiceIdentifier, $written, $what);
+			self::assertSame(0, $iptc->clearPrivateData(), "$what: a second scrub");
+			self::assertSame($written, $iptc->toBinary(null, false), $what);
+			self::assertSame(0, $this->parsed($written)->clearPrivateData(), "$what: a scrub of what was written");
+		}
+
+		// A scrub of the dates alone derives the number again from the sender the set
+		// names, and one of the sender alone from the date it states.
+		$iptc = $this->parsed($dataset(1, 30, 'ACME') . $dataset(1, 40, '12345678'));
+		self::assertSame(1, $iptc->clearPrivateData(PrivacyCategory::Timestamp));
+		self::assertSame($dataset(1, 30, 'ACME') . $dataset(1, 40, IPTC::computeEnvelopeNumber('ACME', IPTC::ScrubbedDate)), $iptc->toBinary(null, false));
+		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::Timestamp));
+		self::assertSame(2, $iptc->clearPrivateData(PrivacyCategory::Author));
+		self::assertSame($dataset(1, 30, IPTC::ScrubbedServiceIdentifier) . $dataset(1, 40, $sentinel), $iptc->toBinary(null, false));
+		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::Location));
+	}
+
+	public function testTextIsWrittenInTheCharacterSetTheSetDeclares()
+	{
+		// Latin-1 is declared by two sequences, one for each half of the code table.  Read
+		// by its first, the set was taken for ASCII and its text for undeclared; written,
+		// its text went out as UTF-8 under the declaration it was read with.
+		TestExtensions::requireIconv();
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		foreach (["\x1B(B\x1B-A", "\x1B-A", "\x1B,A", "\x1B.A\x1B(B"] as $designation) {
+			$block = $dataset(1, 90, $designation) . $dataset(2, 120, "caf\xE9") . $dataset(2, 202, "\xC3\xA9");
+			$iptc = $this->parsed($block);
+			self::assertSame('ISO-8859-1', $iptc[IPTCTags::CodedCharacterSet], bin2hex($designation));
+			self::assertSame('café', $iptc[IPTCTags::CaptionAbstract]);
+			$iptc[IPTCTags::City] = 'Ålesund';
+			// The declaration is the one that was read, the text is in the set it names,
+			// and a preview is bytes and not text.
+			self::assertSame($block . $dataset(2, 90, "\xC5lesund"), $iptc->toBinary(null, false), bin2hex($designation));
+			// Named a set of its own by the caller, a set that declares one is still
+			// written in the one it declares.
+			self::assertSame($block . $dataset(2, 90, "\xC5lesund"), $iptc->toBinary('ASCII', false));
+		}
+
+		// A set a caller builds is declared as ISO 2022 writes it.
+		$iptc = new IPTC('ISO-8859-1');
+		$iptc[IPTCTags::CaptionAbstract] = 'café';
+		self::assertStringContainsString($dataset(1, 90, "\x1B-A"), $iptc->toBinary(null, false));
+		self::assertStringContainsString($dataset(2, 120, "caf\xE9"), $iptc->toBinary(null, false));
+	}
+
+	public function testTextTheDeclaredCharacterSetCannotHoldIsWrittenAsUtf8AndSaysSo()
+	{
+		// A by-line the declared set has no characters for was written as UTF-8 under the
+		// Latin-1 declaration, and read back as Latin-1 by everything else.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(1, 90, "\x1B-A") . $dataset(2, 0, "\0\4") . $dataset(2, 120, "caf\xE9") . $dataset(2, 25, 'one') . $dataset(2, 25, "tw\xF6");
+		$unicode = $dataset(1, 90, "\x1B%G") . $dataset(2, 0, "\0\4") . $dataset(2, 120, "caf\xC3\xA9") . $dataset(2, 25, 'one') . $dataset(2, 25, "tw\xC3\xB6");
+		$iptc = $this->parsed($block);
+		self::assertSame('café', $iptc[IPTCTags::CaptionAbstract]);
+		$iptc[IPTCTags::ByLine] = ['中村'];
+		self::assertSame($unicode . $dataset(2, 80, '中村'), $iptc->toBinary(null, false));
+		self::assertSame($unicode . $dataset(2, 80, '中村'), $iptc->toBinary('ISO-8859-1', false), 'the set declares one, whatever the caller names');
+		$again = $this->parsed($iptc->toBinary(null, false));
+		self::assertSame(['中村'], $again[IPTCTags::ByLine]);
+		self::assertSame(['one', 'twö'], $again[IPTCTags::Keywords]);
+
+		// With no extension to convert with, nothing beyond ASCII can be written in any
+		// set but the one the text is held in.
+		$iptc = TUnconvertingIPTC::parse($block);
+		$iptc[IPTCTags::City] = 'Oslo';
+		self::assertSame($unicode . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false));
+		// Plain text is the same bytes in every set here, and is written under the
+		// declaration it was read with.
+		$plain = $dataset(1, 90, "\x1B-A") . $dataset(2, 120, 'plain');
+		$iptc = TUnconvertingIPTC::parse($plain);
+		$iptc[IPTCTags::City] = 'Oslo';
+		self::assertSame($plain . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false));
+
+		// An iconv that writes a character of its own choosing where the set has none
+		// has not written the text.
+		$iptc = TSubstitutingIPTC::parse($block);
+		$iptc[IPTCTags::City] = 'Oslo';
+		self::assertSame($unicode . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false));
+
+		// A caller that names the set for one that declares none has chosen, and is told
+		// when the text cannot be written in it: before, it was written as UTF-8 and said
+		// to be in the set named.
+		$iptc = $this->parsed($dataset(2, 120, 'plain'));
+		$iptc[IPTCTags::ByLine] = ['中村'];
+		try {
+			$iptc->toBinary('ISO-8859-1', false);
+			self::fail('text was written in a character set that does not hold it');
+		} catch (\RuntimeException $e) {
+			self::assertSame('IPTC text cannot be written in the character set \'ISO-8859-1\': it holds a character the set does not, or there is no iconv extension to convert it with.', $e->getMessage());
+		}
+		self::assertSame($dataset(1, 90, "\x1B%G") . $dataset(2, 120, 'plain') . $dataset(2, 80, '中村'), $iptc->toBinary(null, false), 'the set is as it was');
+		self::assertSame($dataset(2, 120, 'plain') . $dataset(2, 80, '中村'), $iptc->toBinary('UTF-8', false));
+
+		// Where the fallback set can hold the text, an edited set that declares nothing
+		// still says what it is written in.
+		IPTC::$fallbackCharset = 'UTF-8';
+		try {
+			$iptc = $this->parsed($dataset(2, 120, 'plain'));
+			$iptc[IPTCTags::City] = 'Ålesund';
+			self::assertSame($dataset(1, 90, "\x1B%G") . $dataset(2, 120, 'plain') . $dataset(2, 90, "\xC3\x85lesund"), $iptc->toBinary(null, false));
+		} finally {
+			IPTC::$fallbackCharset = 'ASCII';
+		}
+
+		// A dataset of bytes is not text, and is not converted as if it were.
+		self::assertSame("\x1C\x02\xCA\x00\x02\xC3\xA9", IPTC::tagBinary(IPTCTags::ObjectPreviewData, "\xC3\xA9", 'ISO-8859-1'));
+	}
+
 	public function testARecordOfAVendorsOwnIsKeptAmongTheOthers()
 	{
 		// FotoStation writes a record 240 beside the application record.  Read as no
@@ -1424,18 +1687,19 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 	{
 		// Adding each keyword as it was met used to filter and copy every earlier one again:
 		// twenty thousand of them were two hundred million steps, from a block of two
-		// hundred kilobytes.
+		// hundred kilobytes.  Five thousand show the same here, and are what a run that
+		// measures every branch can afford: its cost grows with every call a process makes.
 		$block = '';
-		for ($i = 0; $i < 20000; $i++) {
+		for ($i = 0; $i < 5000; $i++) {
 			$block .= "\x1C\x02\x19\x00\x05" . sprintf('k%04x', $i);
 		}
 		$block .= "\x1C\x02\x78\x00\x07caption";
 
 		$iptc = IPTC::parse($block);
 
-		self::assertCount(20000, $iptc[IPTCTags::Keywords]);
+		self::assertCount(5000, $iptc[IPTCTags::Keywords]);
 		self::assertSame('k0000', $iptc[IPTCTags::Keywords][0]);
-		self::assertSame('k4e1f', $iptc[IPTCTags::Keywords][19999], 'in the order they were stored');
+		self::assertSame('k1387', $iptc[IPTCTags::Keywords][4999], 'in the order they were stored');
 		self::assertSame('caption', $iptc[IPTCTags::CaptionAbstract]);
 	}
 
@@ -1709,6 +1973,24 @@ class TIPTCNonSeekableStream implements Psr\Http\Message\StreamInterface
 	public function getMetadata(?string $key = null)
 	{
 		return $key === null ? [] : null;
+	}
+}
+
+/** A record set where nothing converts text: an installation without ext-iconv. */
+class TUnconvertingIPTC extends IPTC
+{
+	protected static function convertText(string $text, string $charset, bool $toUtf8): string
+	{
+		return $text;
+	}
+}
+
+/** A record set whose iconv writes a question mark for a character the set does not hold. */
+class TSubstitutingIPTC extends IPTC
+{
+	protected static function convertText(string $text, string $charset, bool $toUtf8): string
+	{
+		return $toUtf8 ? $text : (string) preg_replace('/[^\x00-\x7F]/u', '?', $text);
 	}
 }
 

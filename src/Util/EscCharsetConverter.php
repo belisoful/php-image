@@ -77,35 +77,67 @@ class EscCharsetConverter
 
 	/**
 	 * Convert an Escape Character Code Encoding to the iconv character
-	 * encoding.
+	 * encoding.  A sequence may designate more than one set: one for each half of the
+	 * code table, as `ESC ( B`, `ESC - A` does for Latin-1.  It names a character set
+	 * here when the sets it designates are one, or are one beside the plain seven bits
+	 * that one begins with; the first designation alone said the Latin-1 pair was ASCII.
 	 * @param string $charset The ESC character code for conversion.
-	 * @return ?string The decoded Character Encoding or null if not found.
+	 * @return ?string The decoded Character Encoding, or null if none is found or the
+	 *   designations are of more than one.
 	 */
 	public static function decodeEscapeCharset(string $charset): ?string
 	{
 		$esc = "\x1B";
-		$codes = explode($esc, trim($charset, $esc));
-		foreach ($codes as $code) {
-			$code = $esc . $code;
-			if (array_key_exists($code, self::ESC_CHAR_ENCODINGS_MAP)) {
-				return self::ESC_CHAR_ENCODINGS_MAP[$code];
+		$names = [];
+		foreach (explode($esc, trim($charset, $esc)) as $code) {
+			$name = self::ESC_CHAR_ENCODINGS_MAP[$esc . $code] ?? null;
+			if ($name !== null) {
+				$names[$name] = true;
 			}
+		}
+		$wider = array_diff_key($names, ['ASCII' => true, 'ASCII.en_US' => true]);
+		if (count($wider) === 1 || ($wider === [] && $names !== [])) {
+			return (string) array_key_first($wider + $names);
 		}
 		return null;
 	}
 
 	/**
-	 * Convert an Escape Character Code Encoding to the iconv character
-	 * encoding.
+	 * Tells whether bytes are designations this class knows and nothing else.
+	 * @param string $charset The bytes of a character set designation.
+	 * @return bool Whether every escape sequence in them is one of {@see ESC_CHAR_ENCODINGS_MAP}
+	 *   and no byte stands outside one.
+	 */
+	public static function isEscapeCharset(string $charset): bool
+	{
+		if (($charset[0] ?? '') !== "\x1B") {
+			return false;
+		}
+		foreach (explode("\x1B", substr($charset, 1)) as $code) {
+			if (!isset(self::ESC_CHAR_ENCODINGS_MAP["\x1B" . $code])) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Convert an iconv character encoding to its Escape Character Code Encoding.  Where
+	 * the table has several for one name, the one that designates the set into the
+	 * upper half of the code table is taken (`ESC - A` for Latin-1, which is how ISO 2022
+	 * writes it), and otherwise the first.
 	 * @param string $charset The iconv charset encoding to be encoded
 	 * @return ?string The ESC character code representing the encoding
 	 *   or null if not found.
 	 */
 	public static function encodeEscapeCharset(string $charset): ?string
 	{
-		if (($escEncoding = array_search($charset, self::ESC_CHAR_ENCODINGS_MAP)) !== false) {
-			return $escEncoding;
+		$found = array_keys(self::ESC_CHAR_ENCODINGS_MAP, $charset, true);
+		foreach ($found as $sequence) {
+			if ($sequence[1] === "\x2D") {
+				return $sequence;
+			}
 		}
-		return null;
+		return $found[0] ?? null;
 	}
 }

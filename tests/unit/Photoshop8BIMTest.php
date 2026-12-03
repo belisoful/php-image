@@ -31,10 +31,53 @@ class Photoshop8BIMTest extends PHPUnit\Framework\TestCase
 		fclose($mem);
 	}
 
+	public function testAStreamThatDoesNotSeekIsNotAskedTo()
+	{
+		// The bytes looked at cannot be given back to a socket or a pipe, and asking was
+		// a warning from PHP: the look is refused before a byte is taken, and a reading
+		// that finds no payload leaves such a stream where it stopped.
+		if (!defined('STREAM_PF_UNIX')) {
+			self::markTestSkipped('No socket pair to stand in for a stream that does not seek.');
+		}
+		$pair = static function (string $bytes): mixed {
+			[$near, $far] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+			fwrite($far, $bytes);
+			fclose($far);
+			return $near;
+		};
+		set_error_handler(static function (int $severity, string $message): never {
+			throw new \ErrorException($message, 0, $severity);
+		});
+		try {
+			$stream = $pair("Photoshop 3.0\0");
+			try {
+				Photoshop8BIM::isPhotoshop($stream);
+				self::fail('a stream that does not seek was looked at');
+			} catch (\InvalidArgumentException $e) {
+				self::assertSame('Photoshop8BIM cannot look at the start of a stream that does not seek.', $e->getMessage());
+			}
+			self::assertSame("Photoshop 3.0\0", stream_get_contents($stream), 'nothing was taken from it');
+			fclose($stream);
+
+			$stream = $pair("Photoshop 3.0\08BIM\x04\x04\0\0\0\0\0\3XYZ");
+			self::assertSame(3, Photoshop8BIM::iptcDecode($stream));
+			self::assertSame('XYZ', stream_get_contents($stream));
+			fclose($stream);
+
+			$stream = $pair("Photoshop 3.0\08BIM\x04\x05\0\0\0\0\0\3XYZ");
+			self::assertFalse(Photoshop8BIM::iptcDecode($stream));
+			self::assertSame("\0\0\0\0\0\3XYZ", stream_get_contents($stream), 'left where the reading stopped');
+			fclose($stream);
+		} finally {
+			restore_error_handler();
+		}
+	}
+
 	public function testIsPhotoshop_NotAStringOrStream()
 	{
 		$data = 42;
 		self::expectException(\InvalidArgumentException::class);
+		self::expectExceptionMessage('Photoshop8BIM expects a string or a stream resource.');
 		Photoshop8BIM::isPhotoshop($data);
 	}
 

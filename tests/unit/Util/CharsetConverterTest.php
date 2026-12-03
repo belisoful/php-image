@@ -17,10 +17,45 @@ class CharsetConverterTest extends PHPUnit\Framework\TestCase
 		self::assertNull(EscCharsetConverter::decodeEscapeCharset("\x1B\x7F\x7F"));
 	}
 
+	public function testASequenceOfSeveralDesignationsNamesTheOneSetTheyMake()
+	{
+		// Latin-1 is ASCII in the lower half of the code table and its own upper half,
+		// one designation each: read by the first alone, it was ASCII.
+		self::assertSame('ISO-8859-1', EscCharsetConverter::decodeEscapeCharset("\x1B(B\x1B-A"));
+		self::assertSame('ISO-8859-1', EscCharsetConverter::decodeEscapeCharset("\x1B-A\x1B(@"));
+		self::assertSame('ISO-8859-2', EscCharsetConverter::decodeEscapeCharset("\x1B(B\x1B-B\x1B.B"));
+		self::assertSame('ASCII.en_US', EscCharsetConverter::decodeEscapeCharset("\x1B(B"));
+		self::assertSame('ASCII', EscCharsetConverter::decodeEscapeCharset("\x1B(@\x1B(B"), 'the plain seven bits, twice over');
+		// Two sets beyond the plain seven bits are no one set, and a sequence that
+		// designates none says nothing.
+		self::assertNull(EscCharsetConverter::decodeEscapeCharset("\x1B-A\x1B-B"));
+		self::assertNull(EscCharsetConverter::decodeEscapeCharset("\x1B(B\x1B(K\x1B-A"));
+		self::assertNull(EscCharsetConverter::decodeEscapeCharset(''));
+		// A sequence it does not know beside one it does is passed over, as before.
+		self::assertSame('UTF-8', EscCharsetConverter::decodeEscapeCharset("\x1B%G\x1Bnothing"));
+	}
+
+	public function testBytesAreDesignationsOnlyWhenEveryOneOfThemIs()
+	{
+		self::assertTrue(EscCharsetConverter::isEscapeCharset("\x1B%G"));
+		self::assertTrue(EscCharsetConverter::isEscapeCharset("\x1B(B\x1B-A"));
+		self::assertTrue(EscCharsetConverter::isEscapeCharset("\x1B-A\x1B-B"), 'known, though they name no one set');
+		self::assertFalse(EscCharsetConverter::isEscapeCharset("\x1B%G\x1Bnothing"));
+		self::assertFalse(EscCharsetConverter::isEscapeCharset("\x1B%Gand more"));
+		self::assertFalse(EscCharsetConverter::isEscapeCharset("text\x1B%G"));
+		self::assertFalse(EscCharsetConverter::isEscapeCharset("\x1B"));
+		self::assertFalse(EscCharsetConverter::isEscapeCharset(''));
+		self::assertFalse(EscCharsetConverter::isEscapeCharset('UTF-8'));
+	}
+
 	public function testEncodeEscapeCharset()
 	{
 		self::assertSame("\x1B\x25\x47", EscCharsetConverter::encodeEscapeCharset('UTF-8'));
 		self::assertNull(EscCharsetConverter::encodeEscapeCharset('NO-SUCH-CHARSET'));
+		// A set of the upper half of the code table is designated there, as ISO 2022 does
+		// and other readers expect; one with no such sequence takes the first it has.
+		self::assertSame("\x1B\x2D\x41", EscCharsetConverter::encodeEscapeCharset('ISO-8859-1'));
+		self::assertSame("\x1B\x28\x42", EscCharsetConverter::encodeEscapeCharset('ASCII.en_US'));
 	}
 
 	public function testToUTF8PassThroughAndConversion()

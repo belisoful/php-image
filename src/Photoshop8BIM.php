@@ -32,9 +32,13 @@ class Photoshop8BIM
 	public const EXIFInfo = 0x0422;
 
 	/**
-	 * Indicates whether the data begins with a Photoshop resource header.
+	 * Indicates whether the data begins with a Photoshop resource header.  A stream is
+	 * left where it was, which takes one that seeks: the bytes looked at cannot be given
+	 * back to a pipe or a socket, so such a stream is refused before anything is read
+	 * from it.
 	 * @param resource|string &$data The data to inspect (string or stream resource).
-	 * @throws \InvalidArgumentException When the data is neither a string nor a stream.
+	 * @throws \InvalidArgumentException When the data is neither a string nor a stream,
+	 *   or is a stream that does not seek.
 	 * @return bool Whether the data is a Photoshop resource block.
 	 */
 	public static function isPhotoshop(mixed &$data): bool
@@ -46,12 +50,41 @@ class Photoshop8BIM
 			return strncmp($data, self::PHOTOSHOP_HEADER, strlen(self::PHOTOSHOP_HEADER)) === 0;
 		}
 		if (is_resource($data) && get_resource_type($data) === 'stream') {
+			if (!self::isSeekable($data)) {
+				throw new \InvalidArgumentException('Photoshop8BIM cannot look at the start of a stream that does not seek.');
+			}
 			$place = ftell($data);
 			$id = fread($data, strlen(self::PHOTOSHOP_HEADER));
 			fseek($data, $place);
 			return $id === self::PHOTOSHOP_HEADER;
 		}
-		throw new \InvalidArgumentException('TPhotoshop8BIM expects a string or a stream resource.');
+		throw new \InvalidArgumentException('Photoshop8BIM expects a string or a stream resource.');
+	}
+
+	/**
+	 * Tells whether a stream can be put back where it was.
+	 * @param resource $stream The stream.
+	 * @return bool Whether the stream seeks.
+	 */
+	private static function isSeekable(mixed $stream): bool
+	{
+		return stream_get_meta_data($stream)['seekable'];
+	}
+
+	/**
+	 * Puts a stream back where the reading of it began, where it can be: a stream that
+	 * does not seek stays where the reading stopped, and is not asked to, since asking
+	 * is a warning from PHP.
+	 * @param resource $stream The stream.
+	 * @param int $place The place the reading began at.
+	 * @return false The answer of a reading that found no payload.
+	 */
+	private static function giveBack(mixed $stream, int $place): false
+	{
+		if (self::isSeekable($stream)) {
+			fseek($stream, $place);
+		}
+		return false;
 	}
 
 	/**
@@ -83,7 +116,9 @@ class Photoshop8BIM
 	/**
 	 * Locates the IPTC resource within a Photoshop block.  For a string, it narrows the
 	 * argument to the IPTC payload and returns the length; for a stream, it positions the
-	 * cursor at the IPTC payload and returns the length.
+	 * cursor at the IPTC payload and returns the length.  A stream that holds no such
+	 * payload is put back where it was, where it seeks; one that does not is left where
+	 * the reading stopped.
 	 * @param resource|string &$stream The Photoshop resource data (string or stream).
 	 * @throws \InvalidArgumentException When the data is neither a string nor a stream.
 	 * @return null|false|int The IPTC payload length, null when not a Photoshop block, or false on a malformed block.
@@ -96,7 +131,7 @@ class Photoshop8BIM
 		if (is_resource($stream) && get_resource_type($stream) === 'stream') {
 			return self::iptcDecodeStream($stream);
 		}
-		throw new \InvalidArgumentException('TPhotoshop8BIM expects a string or a stream resource.');
+		throw new \InvalidArgumentException('Photoshop8BIM expects a string or a stream resource.');
 	}
 
 	/**
@@ -136,40 +171,34 @@ class Photoshop8BIM
 	 */
 	private static function iptcDecodeStream(mixed $stream): false|int
 	{
-		$startPosition = ftell($stream);
+		$startPosition = (int) ftell($stream);
 		$i = 0;
 		while (!feof($stream) && (fgetc($stream) !== "\0") && $i++ < 20) {
 		}
 		if ($i >= 20) {
-			fseek($stream, $startPosition);
-			return false;
+			return self::giveBack($stream, $startPosition);
 		}
 		if (fread($stream, 4) !== self::PHOTOSHOP_8BIM_TYPE) {
-			fseek($stream, $startPosition);
-			return false;
+			return self::giveBack($stream, $startPosition);
 		}
 		$tag = fread($stream, 2);
 		if (strlen($tag) !== 2 || unpack('n', $tag)[1] !== self::IPTCData) {
-			fseek($stream, $startPosition);
-			return false;
+			return self::giveBack($stream, $startPosition);
 		}
 		$i = 0;
 		while (!feof($stream) && (fgetc($stream) !== "\0") && $i++ <= 256) {
 		}
 		if ($i > 256) {
-			fseek($stream, $startPosition);
-			return false;
+			return self::giveBack($stream, $startPosition);
 		}
-		if ((ftell($stream) - $startPosition) & 1) {
+		if (((int) ftell($stream) - $startPosition) & 1) {
 			if (strlen((string) fread($stream, 1)) !== 1) {
-				fseek($stream, $startPosition);
-				return false;
+				return self::giveBack($stream, $startPosition);
 			}
 		}
 		$length = fread($stream, 4);
 		if (strlen($length) !== 4) {
-			fseek($stream, $startPosition);
-			return false;
+			return self::giveBack($stream, $startPosition);
 		}
 		return unpack('N', $length)[1];
 	}

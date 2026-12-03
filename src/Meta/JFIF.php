@@ -249,7 +249,9 @@ class JFIF
 	}
 
 	/**
-	 * Indicates whether the JFIF carries a thumbnail image.
+	 * Indicates whether the JFIF carries a thumbnail image: any of its pixels at all.  A
+	 * thumbnail the file cut short is still a copy of part of the picture, and is one for
+	 * a scrub to remove.
 	 * @return bool Whether a thumbnail is present.
 	 */
 	public function hasImage(): bool
@@ -270,11 +272,12 @@ class JFIF
 	/**
 	 * Builds an image from the thumbnail, in the requested graphics library.
 	 * @param ?string $mode The {@see ImageGraphicsMode} to build in; null for the default.
-	 * @return false|\GdImage|\Imagick The thumbnail image, or false when there is none.
+	 * @return false|\GdImage|\Imagick The thumbnail image, or false when there is none or
+	 *   the file holds fewer of its pixels than it states.
 	 */
 	public function getImage(?string $mode = null): false|\GdImage|\Imagick
 	{
-		if (!$this->hasImage()) {
+		if (!$this->hasImage() || strlen($this->getThumbnail()) !== 3 * $this->getXThumbnail() * $this->getYThumbnail()) {
 			return false;
 		}
 		return static::GraphicsClass::fromRgbPixels($this->getThumbnail(), $this->getXThumbnail(), $this->getYThumbnail(), $mode);
@@ -301,8 +304,11 @@ class JFIF
 	}
 
 	/**
-	 * Writes the JFIF as a binary APP0 payload.
-	 * @throws \InvalidArgumentException When the thumbnail is oversized or malformed.
+	 * Writes the JFIF as a binary APP0 payload.  The thumbnail is written as it is held:
+	 * one a file states and does not hold in full is what {@see parse()} read, and a
+	 * refusal to write it made every write of that file fail, the scrub that would have
+	 * removed it included.
+	 * @throws \InvalidArgumentException When the thumbnail is oversized.
 	 * @return string The JFIF binary data.
 	 */
 	public function toBinary(): string
@@ -312,9 +318,6 @@ class JFIF
 		$thumbnail = $this->getThumbnail();
 		if ($width > 255 || $height > 255) {
 			throw new \InvalidArgumentException(sprintf('JFIF thumbnail of %sx%s pixels exceeds the 255x255 limit.', $width, $height));
-		}
-		if (strlen($thumbnail) !== 3 * $width * $height) {
-			throw new \InvalidArgumentException('JFIF thumbnail data length does not match its 3-bytes-per-pixel RGB dimensions.');
 		}
 		return pack(
 			'a5CCCnnCC',

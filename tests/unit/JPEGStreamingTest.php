@@ -2,6 +2,7 @@
 
 use Belisoful\Image\JPEGImage;
 use Belisoful\Image\Meta\XMP;
+use Belisoful\Image\PrivacyCategory;
 
 /**
  * Unit tests for the streaming (lazy) JPEG path: {@see JPEGImage::fromStreamLazy()} reads
@@ -179,9 +180,9 @@ class JPEGStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(bin2hex($filled), bin2hex((string) stream_get_contents($target)));
 		fclose($target);
 
-		// A run of them is one part of the file, and counts as one: three bytes of fill and
-		// of a marker with no length are otherwise a record each that nothing counts.
-		$runs = "\xFF\xD8" . str_repeat("\xFF\xFF\x01", 40) . $scan;
+		// A run of them is one part of the file, and counts as one: fill before each of
+		// forty segments is otherwise a record each that nothing counts.
+		$runs = "\xFF\xD8" . str_repeat("\xFF\xFF\xFE\x00\x02", 40) . $scan;
 		JPEGImage::setMaxParts(20);
 		try {
 			foreach (['read whole' => static fn () => JPEGImage::fromString($runs), 'read lazily' => static fn () => JPEGImage::fromStreamLazy(TestIOHelper::dataResource($runs))] as $how => $read) {
@@ -202,15 +203,196 @@ class JPEGStreamingTest extends PHPUnit\Framework\TestCase
 		self::assertSame('hello', JPEGImage::fromString("\xFF\xD8" . $comment . "\xFF\xFF")->getComment());
 	}
 
-	public function testALazyReadOfAJpegThatEndsInsideASegmentFails()
+	public function testAJpegThatEndsInsideASegmentIsReadAsFarAsItGoesByEitherReader()
 	{
-		foreach (['its length' => "\xFF\xD8\xFF\xFE\x00", 'its payload' => "\xFF\xD8\xFF\xFE\x00\x07he"] as $what => $jpeg) {
-			try {
-				JPEGImage::fromStreamLazy(TestIOHelper::dataResource($jpeg));
-				self::fail('a segment cut short in ' . $what . ' was read');
-			} catch (\RuntimeException $e) {
-				self::assertStringContainsString('end', $e->getMessage(), $what);
-			}
+		// The reader of a whole file took what there was of the segment; the lazy one threw
+		// an exception of its own, so half of all damaged files opened one way and not the
+		// other.  Both now read it, and write it back as it was.
+		foreach (['its length' => ["\xFF\xD8\xFF\xFE\x00", null], 'its payload' => ["\xFF\xD8\xFF\xFE\x00\x07he", 'he']] as $what => [$bytes, $comment]) {
+			$whole = JPEGImage::fromString($bytes);
+			$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($bytes));
+			self::assertSame($comment, $whole->getComment(), $what);
+			self::assertSame($whole->getSegments(), $lazy->getSegments(), $what);
+			self::assertSame($whole->getUnreadData(), $lazy->getUnreadData(), $what);
+			self::assertSame(bin2hex($bytes), bin2hex($whole->toBinary()), $what);
+			self::assertSame(bin2hex($bytes), bin2hex($lazy->toBinary()), $what);
 		}
+
+		// Changed, the segment is written with the length it has.
+		$whole = JPEGImage::fromString("\xFF\xD8\xFF\xFE\x00\x07he");
+		$whole->setComment('hello');
+		self::assertSame(bin2hex("\xFF\xD8\xFF\xFE\x00\x07hello"), bin2hex($whole->toBinary()));
+	}
+
+	/** Builds one marker segment (marker, length, payload). */
+	private function segment(int $marker, string $payload): string
+	{
+		return "\xFF" . chr($marker) . pack('n', strlen($payload) + 2) . $payload;
+	}
+
+	/** Writes a JPEG to memory the way a lazily opened one is saved. */
+	private function written(JPEGImage $jpeg): string
+	{
+		$target = TestIOHelper::memoryResource();
+		$jpeg->streamTo($target);
+		rewind($target);
+		$out = (string) stream_get_contents($target);
+		fclose($target);
+		return $out;
+	}
+
+	public function testTheLazyReaderLooksForAMarkerAsTheReaderOfAWholeFileDoes()
+	{
+		// The lazy walk took the two bytes after a segment for a marker whatever they
+		// were.  Four bytes that are no marker, the second of them the DNL marker and the
+		// last two a length, made the Exif segment that followed the payload of a segment
+		// of the picture: no Exif to read, none to scrub, and none in the report.
+		$tiff = "II*\0" . pack('V', 8) . pack('v', 1) . pack('vvVV', 0x010F, 2, 12, 26) . pack('V', 0) . "SECRET-make\0";
+		$exif = $this->segment(0xE1, "Exif\0\0" . $tiff);
+		$junk = "\x41\xDC" . pack('n', strlen($exif) + 2);
+		$file = $this->minimalJpeg($junk . $exif . "\xFF\x01" . "\xFF\x00" . 'zz');
+		$whole = JPEGImage::fromString($file);
+		$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($file));
+		foreach (['read whole' => $whole, 'read lazily' => $lazy] as $how => $jpeg) {
+			self::assertSame('SECRET-make', $jpeg->getEXIF()?->getValueByName('Make'), $how);
+			self::assertSame([24, 16], [$jpeg->getWidth(), $jpeg->getHeight()], $how);
+			self::assertSame(['bytes between the segments'], array_keys($jpeg->getUnreadData()), $how);
+			self::assertSame(bin2hex($file), bin2hex($this->written($jpeg)), $how);
+		}
+		self::assertSame($whole->getSegments(), $lazy->getSegments());
+		self::assertSame($whole->getUnreadData(), $lazy->getUnreadData());
+		foreach (['read whole' => $whole, 'read lazily' => $lazy] as $how => $jpeg) {
+			self::assertSame(2, $jpeg->clearPrivateData(), $how);
+			$out = $this->written($jpeg);
+			self::assertStringNotContainsString('SECRET-make', $out, $how);
+			self::assertStringNotContainsString($junk, $out, $how);
+			self::assertSame([], JPEGImage::fromString($out)->getUnreadData(), $how);
+		}
+	}
+
+	public function testALazyReadCountsWhatItHoldsAgainstTheFileCeiling()
+	{
+		// The segments before the scan were read whole however long they were, and a
+		// report or a scrub read the scan into one string to look through it: a file too
+		// long to read whole could be opened lazily and then not asked anything.
+		$scan = self::SOS . str_repeat('d', 400000) . "\xFF\xD9";
+		$trailing = str_repeat('t', 300000);
+		$long = "\xFF\xD8" . $this->segment(0xFE, 'hello') . self::SOF . $scan . $trailing;
+		$heavy = $this->minimalJpeg(str_repeat($this->segment(0xFE, str_repeat('c', 60000)), 6));
+		JPEGImage::setMaxFileSize(200000);
+		try {
+			foreach ([$long, $heavy] as $file) {
+				try {
+					JPEGImage::fromString($file);
+					self::fail('a file over the ceiling was read whole');
+				} catch (\UnexpectedValueException $e) {
+					self::assertStringContainsString('setMaxFileSize', $e->getMessage());
+				}
+			}
+			try {
+				JPEGImage::fromStreamLazy(TestIOHelper::dataResource($heavy));
+				self::fail('segments longer than may be read whole were read');
+			} catch (\UnexpectedValueException $e) {
+				self::assertStringContainsString('read whole beside its picture data', $e->getMessage());
+			}
+
+			// The scan is the source's and counts for nothing, read or not.
+			$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($long));
+			self::assertSame([24, 16], [$lazy->getWidth(), $lazy->getHeight()]);
+			self::assertSame(300000, $lazy->getTrailingLength());
+			self::assertSame(['data after the end of the image'], array_keys($lazy->getUnreadData()));
+			self::assertSame(0, $lazy->clearPrivateData(PrivacyCategory::Location));
+			self::assertSame(md5($long), md5($this->written($lazy)));
+
+			// What would hold it in one string is refused, with an exception a caller can catch.
+			foreach (['getScan', 'getTrailingData', 'toBinary', 'getImage'] as $method) {
+				try {
+					$lazy->$method();
+					self::fail($method . '() read a scan longer than may be read whole');
+				} catch (\UnexpectedValueException $e) {
+					self::assertStringContainsString('opened lazily', $e->getMessage(), $method);
+					self::assertStringContainsString('setMaxFileSize', $e->getMessage(), $method);
+				}
+			}
+
+			// A scrub of everything walks it where it lies, and the file is saved without it.
+			self::assertSame(2, $lazy->clearPrivateData());
+			self::assertSame(0, $lazy->getTrailingLength());
+			self::assertSame(md5("\xFF\xD8" . self::SOF . $scan), md5($this->written($lazy)));
+		} finally {
+			JPEGImage::setMaxFileSize(null);
+		}
+	}
+
+	public function testAFurtherImageTooLongToReadWholeIsNoImageThisClassReads()
+	{
+		// The further images of a Multi-Picture file are read one at a time, each as the
+		// JPEG it is.  One longer than may be read whole is not read at all, and the file
+		// is then one with data after its end, which a scrub can still remove.
+		$second = $this->minimalJpeg($this->segment(0xFE, str_repeat('c', 3000)));
+		$entries = static fn (int $first, int $offset): string => pack('V3v2', 0x20030000, $first, 0, 0, 0) . pack('V3v2', 0x020002, strlen($second), $offset, 0, 0);
+		$index = static fn (string $table): string => "MPF\0II*\0" . pack('V', 8) . pack('v', 3)
+			. pack('vvV', 0xB000, 7, 4) . '0100' . pack('vvVV', 0xB001, 4, 1, 2) . pack('vvVV', 0xB002, 7, 32, 50) . pack('V', 0) . $table;
+		$first = strlen($this->minimalJpeg($this->segment(0xE2, $index($entries(0, 0)))));
+		$file = $this->minimalJpeg($this->segment(0xE2, $index($entries($first, $first - 10)))) . $second;
+
+		$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($file));
+		self::assertSame([], $lazy->getUnreadData(), 'the index accounts for the image, and it is read');
+		JPEGImage::setMaxFileSize(2000);
+		try {
+			$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($file));
+			$unread = $lazy->getUnreadData();
+			self::assertSame(['data after the end of the image'], array_keys($unread));
+			self::assertStringContainsString(strlen($second) . ' bytes and 1 index segment', $unread['data after the end of the image']);
+			self::assertSame(0, $lazy->clearPrivateData(PrivacyCategory::Description));
+			self::assertSame(1, $lazy->clearPrivateData(PrivacyCategory::TrailingData));
+			self::assertSame(bin2hex($this->minimalJpeg()), bin2hex($this->written($lazy)));
+		} finally {
+			JPEGImage::setMaxFileSize(null);
+		}
+	}
+
+	public function testAScrubThatWouldHoldMoreThanMayBeReadWholeIsRefusedWithTheIndexStillTrue()
+	{
+		// Each further image a scrub cleans is held as bytes until the file is written.
+		// Beside a scan left in its source they count as bytes read whole.
+		$image = fn (string $comment): string => $this->minimalJpeg($this->segment(0xE5, str_repeat('v', 1500)) . $this->segment(0xFE, $comment));
+		$others = [$image('one'), $image('two'), $image('three')];
+		$index = static fn (string $table): string => "MPF\0II*\0" . pack('V', 8) . pack('v', 3)
+			. pack('vvV', 0xB000, 7, 4) . '0100' . pack('vvVV', 0xB001, 4, 1, 4) . pack('vvVV', 0xB002, 7, 64, 50) . pack('V', 0) . $table;
+		$first = strlen($this->minimalJpeg($this->segment(0xE2, $index(str_repeat("\0", 64)))));
+		$table = pack('V3v2', 0x20030000, $first, 0, 0, 0);
+		foreach ($others as $number => $other) {
+			$table .= pack('V3v2', 0x020002, strlen($other), $first - 10 + $number * strlen($others[0]), 0, 0);
+		}
+		$file = $this->minimalJpeg($this->segment(0xE2, $index($table))) . implode('', $others);
+		JPEGImage::setMaxFileSize(4000);
+		try {
+			$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($file));
+			try {
+				$lazy->clearPrivateData(PrivacyCategory::Description);
+				self::fail('three images of 1,500 bytes each were held under a ceiling of 4,000');
+			} catch (\UnexpectedValueException $e) {
+				self::assertStringContainsString('read whole beside its picture data', $e->getMessage());
+			}
+			self::assertSame(bin2hex($file), bin2hex($this->written($lazy)), 'the images and their index are as they were');
+		} finally {
+			JPEGImage::setMaxFileSize(null);
+		}
+		$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($file));
+		self::assertSame(3, $lazy->clearPrivateData(PrivacyCategory::Description));
+		self::assertSame(strlen($file) - 3 * 4 - strlen('onetwothree'), strlen($this->written($lazy)));
+	}
+
+	public function testALazilyOpenedJpegGivesItsPictureWhereItMayBeReadWhole()
+	{
+		// getImage() decoded the bytes the file was read from, which a lazy read does not
+		// hold: it answered false for every file opened that way.
+		$bytes = $this->jpegBytes();
+		$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($bytes));
+		TestGraphics::requireLibrary();
+		$image = $lazy->getImage();
+		self::assertNotFalse($image);
+		self::assertSame([24, 16], [imagesx($image), imagesy($image)]);
 	}
 }

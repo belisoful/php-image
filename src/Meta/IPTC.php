@@ -137,6 +137,25 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 */
 	public const DefaultServiceIdentifier = 'php-image';
 
+	/**
+	 * @var ?array{0: string, 1: string} The character set the block that was read declared
+	 *   and the bytes it declared it with.  A designation is written back as those bytes
+	 *   while the set is still in that character set: there are several ways to designate
+	 *   one, and the one this library would choose is not the one the file had.
+	 */
+	private ?array $_declared = null;
+
+	/** @var array<string, true> The numeric datasets read from a value that is not the size of their number, by tag id. */
+	private array $_misfit = [];
+
+	/**
+	 * @var int The bytes of the block that was read which are in no dataset this class
+	 *   holds: a dataset stated a second time where it has one value, and what follows
+	 *   the last dataset that is not padding.  They are in the block as it was read and
+	 *   nowhere else, so they last as long as the set is written back as those bytes.
+	 */
+	private int $_loose = 0;
+
 	/** @var string The fallback charset used when a record set declares no CodedCharacterSet. Default 'ASCII'. */
 	public static string $fallbackCharset = 'ASCII';
 
@@ -574,12 +593,16 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		$repeated = [];
 		$count = 0;
 		$last = null;
+		$loose = 0;
 		while ($position < $end) {
 			if ($read(1) !== self::IPTC_TAG_MARKER) {
 				if ($first) {
 					return false;
 				}
-				break; // trailing even-length padding after the last dataset
+				// Trailing even-length padding after the last dataset; anything else there
+				// is counted, since nothing reads it.
+				$loose += strlen(trim(substr($iptc_block, $position - 1, $end - $position + 1), "\0"));
+				break;
 			}
 			$first = false;
 			// The record, the dataset and the two bytes of its length: four bytes, and a
@@ -617,6 +640,7 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 				continue;
 			}
 			$last = $tag;
+			$stored = strlen((string) $value);
 			$value = $this->decodeValue($tag, $value, $record, $tagid, $charset);
 
 			// Held as it was read, and not as a caller's value is taken: cut to the length
@@ -627,11 +651,17 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 				$this->_d[$tag] = [];   // holds the dataset's place in the order of the file
 			} elseif (!$this->contains($tag)) {
 				$this->_d[$tag] = $value;
+				if (is_int($value) && $stored !== self::TAG_MAP[$tag][self::TYPE_KEY]) {
+					$this->_misfit[$tag] = true;   // the three numeric types are named by their sizes: 1, 2 and 4
+				}
+			} else {
+				$loose += 5 + $stored;   // the first of a dataset that has one value is the one that is read
 			}
 		}
 		foreach ($repeated as $tag => $values) {
 			$this->_d[$tag] = $values;
 		}
+		$this->_loose = $loose;
 		$this->_asRead = true;
 		$this->_raw = substr($iptc_block, $start, $end - $start);
 		return true;
@@ -670,6 +700,7 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 				return $value;
 			}
 			$this->_charsetUndeclared = false;
+			$this->_declared ??= [$name, $value];
 			return $charset = $name;
 		}
 		if ($record > 1 && $metaType === self::TYPE_STRING) {
@@ -807,14 +838,41 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 * is kept for what it says of the picture -- a kind of audio in two characters, an
 	 * orientation in one -- and so is held to that: read as it lies, it holds whatever was
 	 * put there under its number.
-	 * @return array<string, array|string> The text each is fitted to, by tag id.
+	 *
+	 * Text is fitted to the length and the characters of its dataset.  A number read from
+	 * a value that is not the size of a number is no number, whatever its first bytes
+	 * spell; a character set designation is the escape sequences this library knows, and
+	 * a colour profile is a profile: each of those is held or is not, and one that is not
+	 * goes whole.
+	 * @return array<string, null|array|string> What each is fitted to, by tag id: null
+	 *   where the dataset is removed.
 	 */
 	protected function findOverfullDatasets(): array
 	{
 		$found = [];
 		foreach (self::KeptDatasets as $id) {
-			$fitted = array_key_exists($id, $this->_d) ? $this->fitDataset($id) : null;
-			if ($fitted !== null) {
+			if (!array_key_exists($id, $this->_d)) {
+				continue;
+			}
+			$value = $this->_d[$id];
+			if (isset($this->_misfit[$id])) {
+				$found[$id] = null;
+			} elseif ($id === IPTCTags::CodedCharacterSet) {
+				// Read under a name: sound while the bytes read were designations and
+				// nothing else.  Otherwise it is a name, or the designations themselves.
+				if ($this->_declared !== null && $this->_declared[0] === $value) {
+					if (!EscCharsetConverter::isEscapeCharset($this->_declared[1])) {
+						$found[$id] = $value;
+					}
+				} elseif (EscCharsetConverter::encodeEscapeCharset((string) $value) === null && !EscCharsetConverter::isEscapeCharset((string) $value)) {
+					$found[$id] = null;
+				}
+			} elseif ($id === IPTCTags::ICC_Profile) {
+				$profile = (string) $value;
+				if (strlen($profile) < 132 || substr($profile, 36, 4) !== 'acsp' || unpack('N', $profile)[1] !== strlen($profile)) {
+					$found[$id] = null;
+				}
+			} elseif (($fitted = $this->fitDataset($id)) !== null) {
 				$found[$id] = $fitted;
 			}
 		}
@@ -878,6 +936,7 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 * had them, a repeated dataset's values together where the first of them stood.
 	 * @param null|bool|string $charset The fallback charset, or a bool standing in for $photoshopEncode.
 	 * @param bool $photoshopEncode Whether to wrap the result in a Photoshop 8BIM block (true for JPEG).
+	 * @throws \RuntimeException When a character set is named and cannot hold the text.
 	 * @return string The IPTC binary block.
 	 */
 	public function toBinary(null|bool|string $charset = null, bool $photoshopEncode = true): string
@@ -889,18 +948,35 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		if ($this->_raw !== null) {
 			return $photoshopEncode ? Photoshop8BIM::iptcEncode($this->_raw) : $this->_raw;
 		}
-		$declare = $charset === null;
-		$free = $declare;
+		$free = $charset === null;
 		$charset ??= self::defaultCharset();
 		if (!$this->_asRead) {
 			$this->conform(ConformanceCategory::All);
 		}
-		// Text beyond ASCII in a set that declares no character set is written as UTF-8
-		// and said to be: written without saying so, a reader takes it for Latin-1.  A
-		// caller that names a character set has chosen, and nothing is declared for it.
-		$declare = $declare && !isset($this->_d[IPTCTags::CodedCharacterSet]) && $this->holdsTextBeyondAscii();
-		if ($declare) {
-			$charset = 'UTF-8';
+		// The character set the text is written in is the one the set declares, where
+		// that is one this library can name, and otherwise the one asked for.  Text that
+		// cannot be written in it -- a character it does not hold, or no extension to
+		// convert with -- is not written as the UTF-8 it is held as under a declaration
+		// that says otherwise: the whole set is then written as UTF-8 and says so.  So is
+		// text beyond ASCII in a set that declares nothing a reader could go by: written
+		// without saying so, a reader takes it for Latin-1.  A caller that names a
+		// character set for a set that declares none has chosen, and nothing is declared
+		// for it; text that set cannot hold is refused.
+		$declared = $this->_d[IPTCTags::CodedCharacterSet] ?? null;
+		$escape = $declared === null ? null : EscCharsetConverter::encodeEscapeCharset((string) $declared);
+		$target = $escape === null ? $charset : (string) $declared;
+		$text = $this->encodeDatasets($target);
+		if ($text === null && $escape === null && !$free) {
+			throw new \RuntimeException(sprintf('IPTC text cannot be written in the character set \'%s\': it holds a character the set does not, or there is no iconv extension to convert it with.', $charset));
+		}
+		$unicode = $text === null || ($escape === null && $free && $this->holdsTextBeyondAscii());
+		if ($unicode) {
+			$text = [];
+			$escape = (string) EscCharsetConverter::encodeEscapeCharset('UTF-8');
+		} elseif ($escape === null) {
+			$escape = (string) $declared;   // a designation this library cannot name, over text it can write: as it was read
+		} elseif ($this->_declared !== null && $this->_declared[0] === $declared) {
+			$escape = $this->_declared[1];
 		}
 
 		// The datasets read with no definition go back where they stood: after the dataset
@@ -910,24 +986,15 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			$slot = $after === null ? '' : (isset($this->_d[$after]) ? $after : "\0");
 			$unknown[$slot] = ($unknown[$slot] ?? '') . $dataset;
 		}
-		$result = ($declare ? self::datasetBinary(1, 90, (string) EscCharsetConverter::encodeEscapeCharset('UTF-8')) : '') . $unknown[''];
+		$result = ($unicode && $declared === null ? self::datasetBinary(1, 90, $escape) : '') . $unknown[''];
 		foreach ($this->toArray() as $id => $values) {
 			$singleValue = (self::TAG_MAP[$id][self::PROPERTY_KEY] & self::PROP_REPEATABLE) === 0;
-			foreach (is_array($values) ? $values : [$values] as $value) {
+			foreach (is_array($values) ? $values : [$values] as $index => $value) {
 				if ($id === IPTCTags::CodedCharacterSet) {
-					$escape = EscCharsetConverter::encodeEscapeCharset((string) $value);
-					if ($escape !== null) {
-						$charset = $value;
-						$value = $escape;
-					} elseif ($free && $this->holdsTextBeyondAscii()) {
-						// A designation this library cannot name, over text it holds as
-						// UTF-8 and would write as that: left in place, it would say the
-						// text is in a set it is no longer in.
-						$charset = 'UTF-8';
-						$value = (string) EscCharsetConverter::encodeEscapeCharset('UTF-8');
-					}   // else an unrecognized designation over plain text: written back as it was read
+					$result .= self::datasetBinary(1, 90, $escape);
+				} else {
+					$result .= self::tagBinary($id, $text[$id][$index] ?? $value, 'UTF-8');
 				}
-				$result .= self::tagBinary($id, $value, $charset);
 				if ($singleValue) {
 					break;
 				}
@@ -936,6 +1003,71 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		}
 		$result .= $unknown["\0"];
 		return $photoshopEncode ? Photoshop8BIM::iptcEncode($result) : $result;
+	}
+
+	/**
+	 * Answers the text of the application records as the bytes it has in a character set.
+	 * @param string $charset The character set.
+	 * @return ?array<string, array<int, string>> The bytes of each text value, by tag id
+	 *   and by its place among the values of its dataset, or null when any of them cannot
+	 *   be written in that character set.
+	 */
+	protected function encodeDatasets(string $charset): ?array
+	{
+		$encoded = [];
+		foreach ($this->_d as $id => $values) {
+			if (self::TAG_MAP[$id][self::TYPE_KEY] !== self::TYPE_STRING || str_starts_with((string) $id, '1#')) {
+				continue;
+			}
+			foreach (is_array($values) ? $values : [$values] as $index => $value) {
+				$bytes = static::encodeText((string) $value, $charset);
+				if ($bytes === null) {
+					return null;
+				}
+				$encoded[$id][$index] = $bytes;
+			}
+		}
+		return $encoded;
+	}
+
+	/**
+	 * Answers text as the bytes it has in a character set, or null where it has none
+	 * there.  The conversion is believed only when it reads back as the text it was given:
+	 * a failed one hands back the UTF-8 it could not convert, as a missing extension
+	 * does, and some put a character of their own choosing where the set has none.
+	 * @param string $text The text, as UTF-8.
+	 * @param string $charset The character set.
+	 * @return ?string The bytes, or null when the text cannot be written in that set.
+	 */
+	protected static function encodeText(string $text, string $charset): ?string
+	{
+		if (strcasecmp($charset, 'UTF-8') === 0) {
+			return $text;
+		}
+		$bytes = static::convertText($text, $charset, false);
+		if ($bytes === $text) {
+			// Unchanged: right for the seven bits every set here shares, and otherwise
+			// the sign of a conversion that was not made.
+			return preg_match('/[\x80-\xFF]/', $text) === 1 ? null : $text;
+		}
+		return static::convertText($bytes, $charset, true) === $text ? $bytes : null;
+	}
+
+	/**
+	 * Converts text from UTF-8 to a character set, or back.  It is the one step of
+	 * {@see encodeText()} that is the extension's: an iconv differs from the next in
+	 * what it does with a character the set does not hold -- one fails, one writes a
+	 * question mark, one spells a trade mark sign as two letters -- and a test stands in
+	 * for each here.
+	 * @param string $text The text.
+	 * @param string $charset The character set.
+	 * @param bool $toUtf8 Whether the text is in that set and wanted as UTF-8, and not
+	 *   the other way about.
+	 * @return string The converted text, or the text as given where it was not converted.
+	 */
+	protected static function convertText(string $text, string $charset, bool $toUtf8): string
+	{
+		return $toUtf8 ? Utf8Converter::toUTF8($text, $charset) : Utf8Converter::fromUTF8($text, $charset);
 	}
 
 	/**
@@ -958,7 +1090,9 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			$value = pack('n', $value);
 		} elseif ($metaType === self::TYPE_UINT8) {
 			$value = pack('C', $value);
-		} elseif ($record !== '1') {
+		} elseif ($record !== '1' && $metaType === self::TYPE_STRING) {
+			// Text, and only text: a table or a profile converted as if it were text came
+			// back changed wherever its bytes happened to read as UTF-8.
 			$value = Utf8Converter::fromUTF8((string) $value, $charset);
 		}
 		return self::datasetBinary((int) $record, (int) $tagid, (string) $value);
@@ -998,7 +1132,10 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		}
 		$overfull = array_keys($this->findOverfullDatasets());
 		if ($overfull !== []) {
-			$unread['datasets holding more than they are defined to'] = sprintf('%d of them (%s): kept for the picture, and holding text past their length or their characters', count($overfull), implode(', ', $overfull));
+			$unread['datasets holding more than they are defined to'] = sprintf('%d of them (%s): kept for the picture, and holding text past their length or their characters, or bytes that are not what the dataset is', count($overfull), implode(', ', $overfull));
+		}
+		if ($this->_raw !== null && $this->_loose > 0) {
+			$unread['bytes outside the datasets read'] = sprintf('%d bytes: a dataset stated a second time where it has one value, or what follows the last dataset', $this->_loose);
 		}
 		$unlisted = $this->findUnlistedDatasets();
 		if ($unlisted !== []) {
@@ -1082,6 +1219,9 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		$this->_asRead = false;
 		$this->_raw = null;
 		$this->_unknown = [];
+		$this->_declared = null;
+		$this->_misfit = [];
+		$this->_loose = 0;
 	}
 
 	/**
@@ -1242,6 +1382,7 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		$known = array_key_exists($key, $this->_d);
 		if (!$known || $this->_d[$key] !== $value) {
 			$this->_raw = null;
+			unset($this->_misfit[$key]);
 		}
 		$this->updateEnvelopeNumber($key, $value);
 		$this->_d[$key] = $value;
@@ -1381,6 +1522,7 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			}
 			if (array_key_exists($key, $this->_d)) {
 				$this->_raw = null;
+				unset($this->_misfit[$key]);
 			}
 			$value = $this->_d[$key] ?? null;
 			unset($this->_d[$key]);
@@ -1460,9 +1602,9 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		IPTCTags::NewsPhotoVersion, IPTCTags::IPTCImageWidth, IPTCTags::IPTCImageHeight, IPTCTags::IPTCPixelWidth,
 		IPTCTags::IPTCPixelHeight, IPTCTags::SupplementalType, IPTCTags::ColorRepresentation,
 		IPTCTags::InterchangeColorSpace, IPTCTags::ColorSequence, IPTCTags::ICC_Profile,
-		IPTCTags::ColorCalibrationMatrix, IPTCTags::LookupTable, IPTCTags::NumIndexEntries, IPTCTags::ColorPalette,
+		IPTCTags::NumIndexEntries,
 		IPTCTags::IPTCBitsPerSample, IPTCTags::SampleStructure, IPTCTags::ScanningDirection, IPTCTags::IPTCImageRotation,
-		IPTCTags::DataCompressionMethod, IPTCTags::QuantizationMethod, IPTCTags::EndPoints, IPTCTags::ExcursionTolerance,
+		IPTCTags::DataCompressionMethod, IPTCTags::QuantizationMethod, IPTCTags::ExcursionTolerance,
 		IPTCTags::BitsPerComponent, IPTCTags::MaximumDensityRange, IPTCTags::GammaCompensatedValue,
 		IPTCTags::SizeMode, IPTCTags::MaxSubfileSize, IPTCTags::ObjectSizeAnnounced, IPTCTags::MaximumObjectSize,
 		IPTCTags::ConfirmedObjectSize,
@@ -1470,13 +1612,16 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 
 	/**
 	 * @var string[] The datasets this class has a name for and can say nothing more of:
-	 *   what an application keeps for itself, and the object a record set carries.  They
+	 *   what an application keeps for itself, the object a record set carries, and the
+	 *   tables of a news photo, which are bytes of any length with nothing to tell a
+	 *   table from whatever else was put under its number.  They
 	 *   are of unknown purpose like a dataset with no definition, reported as such and
 	 *   removed when that is asked for.  With {@see PrivacyDatasets} and
 	 *   {@see KeptDatasets} they are every dataset {@see IPTCTags} names.
 	 */
 	protected const UnvouchedDatasets = [
 		IPTCTags::Prefs, IPTCTags::ClassifyState, IPTCTags::SimilarityIndex, IPTCTags::SubFile,
+		IPTCTags::ColorCalibrationMatrix, IPTCTags::LookupTable, IPTCTags::ColorPalette, IPTCTags::EndPoints,
 	];
 
 	/**
@@ -1497,9 +1642,14 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 * times, the originating program, and embedded previews.  The record-structure
 	 * datasets (record versions, file format, character set) and the picture-describing
 	 * NewsPhoto fields are left, so the block stays a valid, useful IIM record set.  The
-	 * mandatory envelope date and number cannot be dropped, so an existing `DateSent` is
-	 * replaced by {@see ScrubbedDate} and the `EnvelopeNumber` re-derived from it — a
-	 * scrub never mints a fresh timestamp or identifier.
+	 * mandatory envelope date, sender and number cannot be dropped, so an existing
+	 * `DateSent` is replaced by {@see ScrubbedDate}, an existing `ServiceIdentifier` by
+	 * {@see ScrubbedServiceIdentifier}, and an existing `EnvelopeNumber` re-derived from
+	 * what the envelope then holds — a scrub never mints a fresh timestamp or identifier,
+	 * and never writes a dataset the set did not hold.  Under
+	 * {@see PrivacyCategory::UnknownBlock} it also removes what {@see getUnreadData()}
+	 * reports: datasets with no definition or of unknown purpose, what a kept dataset
+	 * holds beyond its definition, and the bytes of the block no dataset read holds.
 	 * @param int $types The {@see PrivacyCategory} flags to remove. Default {@see PrivacyCategory::All}.
 	 * @return int The number of datasets removed or replaced.
 	 */
@@ -1511,9 +1661,20 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			$this->_raw = null;
 			$removed++;
 		}
+		if (($types & PrivacyCategory::UnknownBlock) && $this->_raw !== null && $this->_loose > 0) {
+			$this->_raw = null;   // they are in the bytes that were read and nowhere else
+			$removed++;
+		}
 		foreach ($types & PrivacyCategory::UnknownBlock ? $this->findOverfullDatasets() : [] as $dataset => $fitted) {
 			$this->_raw = null;
-			$this->_d[$dataset] = $fitted;   // what is past its definition is no part of what it is kept for
+			if ($fitted === null) {
+				unset($this->_d[$dataset], $this->_misfit[$dataset]);
+			} else {
+				$this->_d[$dataset] = $fitted;   // what is past its definition is no part of what it is kept for
+			}
+			if ($dataset === IPTCTags::CodedCharacterSet) {
+				$this->_declared = null;   // written from now on as the designation this library gives the name
+			}
 			$removed++;
 		}
 		foreach ($types & PrivacyCategory::UnknownBlock ? $this->findUnlistedDatasets() : [] as $dataset) {
@@ -1543,19 +1704,25 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		// envelope is written back without one.
 		// The service identifier names who sent the object: it is replaced likewise, by a
 		// word that is plainly no one's.
-		if (($types & PrivacyCategory::Author) && $this->contains(IPTCTags::ServiceIdentifier) && $this[IPTCTags::ServiceIdentifier] !== self::ScrubbedServiceIdentifier) {
-			$this[IPTCTags::ServiceIdentifier] = self::ScrubbedServiceIdentifier;
-			$removed++;
-		}
-		if (($types & PrivacyCategory::Timestamp) && $this->contains(IPTCTags::DateSent) && $this[IPTCTags::DateSent] !== self::ScrubbedDate) {
-			$this[IPTCTags::DateSent] = self::ScrubbedDate;
-			$removed++;
-		}
-		if (($types & (PrivacyCategory::Timestamp | PrivacyCategory::SerialNumber | PrivacyCategory::Author)) && $this->contains(IPTCTags::EnvelopeNumber)) {
-			$this[IPTCTags::ServiceIdentifier] ??= self::DefaultServiceIdentifier;
-			$envelope = self::computeEnvelopeNumber($this[IPTCTags::ServiceIdentifier], $this[IPTCTags::DateSent] ?? self::ScrubbedDate);
-			if ($this[IPTCTags::EnvelopeNumber] !== $envelope) {
-				$this[IPTCTags::EnvelopeNumber] = $envelope;
+		// Each is written where it lies and not through add(), which makes an envelope
+		// number for a set that has the other two and none: a scrub adds no dataset.  A
+		// number is re-derived from what the envelope holds, and from the two sentinels
+		// where it holds neither -- never from an identifier put there to derive it from,
+		// which named this library in a file it had only cleaned, and was itself replaced
+		// by the next scrub.
+		$envelope = [
+			[PrivacyCategory::Author, IPTCTags::ServiceIdentifier, self::ScrubbedServiceIdentifier],
+			[PrivacyCategory::Timestamp, IPTCTags::DateSent, self::ScrubbedDate],
+			[PrivacyCategory::Timestamp | PrivacyCategory::SerialNumber | PrivacyCategory::Author, IPTCTags::EnvelopeNumber, null],
+		];
+		foreach ($envelope as [$flags, $dataset, $sentinel]) {
+			$sentinel ??= self::computeEnvelopeNumber(
+				(string) ($this->_d[IPTCTags::ServiceIdentifier] ?? self::ScrubbedServiceIdentifier),
+				(string) ($this->_d[IPTCTags::DateSent] ?? self::ScrubbedDate)
+			);
+			if (($types & $flags) && isset($this->_d[$dataset]) && $this->_d[$dataset] !== $sentinel) {
+				$this->_d[$dataset] = $sentinel;
+				$this->_raw = null;
 				$removed++;
 			}
 		}
