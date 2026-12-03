@@ -22,9 +22,10 @@ use Belisoful\Image\Stream\SourceRange;
  *
  * A chunk read by a streaming (lazy) parse may hold its bytes as a {@see getDeferredRange()
  * deferred range} into the still-open source instead of loading them, so a large payload
- * (a PNG `IDAT`) is copied straight through on {@see \Belisoful\Image\ImageFile::streamTo()}
- * rather than materialized; {@see getData()} materializes it on demand for the whole-string
- * path, and {@see setData()} loads it.
+ * (a PNG `IDAT`, the media of an AVI) is written from the source on {@see \Belisoful\Image\ImageFile::streamTo()}
+ * rather than materialized, copied as it lies or read a piece at a time where the writer
+ * states a checksum of its own; {@see getData()} materializes it on demand for the
+ * whole-string path, and {@see setData()} loads it.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  * @phpstan-consistent-constructor
@@ -78,7 +79,8 @@ class ImageChunk
 
 	/**
 	 * Returns the deferred whole-chunk range, or null when the payload is loaded.  A
-	 * streaming writer copies this range straight through; a loaded chunk it rebuilds.
+	 * streaming writer writes this range from the source and never holds it whole; a loaded
+	 * chunk it rebuilds.
 	 * @return ?SourceRange The deferred whole-chunk range.
 	 */
 	public function getDeferredRange(): ?SourceRange
@@ -126,12 +128,18 @@ class ImageChunk
 
 	/**
 	 * Returns the payload bytes, materializing a deferred chunk from its source on demand.
+	 * A chunk is deferred because it may be longer than memory, so one left in its source
+	 * is read whole only where a file of that length would be
+	 * ({@see ImageFile::assertFileSize()}).
+	 * @throws \UnexpectedValueException When the chunk was left in its source and is
+	 *   longer than may be read whole.
 	 * @return string The payload.
 	 */
 	public function getData(): string
 	{
 		if ($this->_range !== null) {
-			return substr($this->_range->read(), 8, $this->_size);   // drop the 4-byte length + 4-byte type
+			ImageFile::assertFileSize($this->_size);
+			return $this->_range->slice(8, $this->_size)->read();   // past the 4-byte length + 4-byte type
 		}
 		return $this->_data;
 	}

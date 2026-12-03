@@ -132,6 +132,28 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 		self::assertSame(ImageFile::DefaultMaxParts, ImageFile::getMaxParts());
 	}
 
+	public function testTheMemoryLimitIsReadAsPhpReadsIt()
+	{
+		$gib = 1 << 30;
+		// Every one of these is 16,392 MiB to PHP, the last three with a warning as it is
+		// set.  Read by a pattern of the library's own, each but the first was no limit:
+		// no file ceiling at all, in a process that had a limit to run out of.
+		foreach (['16392M', '+16392M', '0x400800000', '0b10000000000100000000000000000000000', '040010M', '16392.5M', ' 16392M'] as $text) {
+			@ini_set('memory_limit', $text);
+			self::assertSame($text, ini_get('memory_limit'));
+			self::assertSame(8 * $gib, ImageFile::getMemoryBudget(), "'$text'");
+			self::assertSame(2 * $gib, ImageFile::getMaxFileSize(), "'$text'");
+		}
+		// A leading zero is octal to PHP, and so here: 0100000M is 32,768 MiB.
+		ini_set('memory_limit', '0100000M');
+		self::assertSame(16 * $gib - ImageFile::BudgetReserve / 2, ImageFile::getMemoryBudget());
+
+		// No limit is spelled one way.
+		ini_set('memory_limit', '-1');
+		self::assertNull(ImageFile::getMemoryBudget());
+		self::assertNull(ImageFile::getMaxFileSize());
+	}
+
 	public function testABudgetMayBeASizeOrAShareOfTheMemoryLimit()
 	{
 		$sizes = [
@@ -455,7 +477,7 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 			'JPEG segments' => [JPEGImage::class, "\xFF\xD8" . str_repeat("\xFF\xE5\x00\x02", 40) . "\xFF\xD9", true],
 			'PNG chunks' => [PNGImage::class, $this->png(str_repeat($this->pngChunk('tEXt'), 40)), true],
 			'GIF blocks' => [GIFImage::class, $this->gif(str_repeat("\x21\xFE\x00", 40)), true],
-			'GIF data sub-blocks' => [GIFImage::class, $this->gif("\x21\xFE" . str_repeat("\x01x", 40) . "\x00"), true],
+			'GIF data sub-blocks' => [GIFImage::class, $this->gif("\x21\xFE" . str_repeat("\x01x", 40 * GIFImage::SubBlocksPerPart) . "\x00"), true],
 			'WebP chunks' => [WebPImage::class, $this->riff('WEBP', str_repeat($this->chunk('JUNK'), 40)), true],
 			'AVI chunks' => [AVIImage::class, $this->riff('AVI ', str_repeat($this->chunk('JUNK'), 40)), true],
 			'HEIF boxes' => [BMFFFile::class, ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1heic') . str_repeat(ContainerFixtures::box('free'), 40), false],
@@ -476,6 +498,180 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 				$this->assertRefused(fn () => $class::fromStreamLazy(TestIOHelper::dataResource($bytes)), "$what, read lazily");
 			}
 		}
+	}
+
+	public function testUnderABudgetTheBytesHeldAndThePartsArePaidForTogether(): void
+	{
+		ImageFile::setMemoryBudget(1 << 20);
+		self::assertSame(512, ImageFile::getMaxParts());
+		self::assertSame(1 << 18, ImageFile::getMaxFileSize());
+
+		// Four bytes of the budget for a byte held and 2048 for a part, out of the one budget.
+		self::assertSame(512, ImageFile::getPartAllowance());
+		self::assertSame(511, ImageFile::getPartAllowance(512));
+		self::assertSame(256, ImageFile::getPartAllowance(1 << 17), 'half the file ceiling leaves half the parts');
+		self::assertSame(0, ImageFile::getPartAllowance(1 << 18), 'a file as long as its ceiling has nothing left for parts');
+		self::assertSame(0, ImageFile::getPartAllowance(PHP_INT_MAX), 'nor has a length no budget pays for');
+		self::assertTrue(ImageFile::allowsPartCount(256, 1 << 17));
+		self::assertFalse(ImageFile::allowsPartCount(257, 1 << 17));
+		ImageFile::assertPartCount(256, 1 << 17);
+		try {
+			ImageFile::assertPartCount(257, 1 << 17);
+			self::fail('one part more than the bytes held leave room for');
+		} catch (\UnexpectedValueException $e) {
+			self::assertStringContainsString('more than the 256 parts', $e->getMessage());
+			self::assertStringContainsString('the memory budget', $e->getMessage());
+		}
+		// Bytes that take the whole budget are named as what leaves no room, not as a ceiling of no parts.
+		foreach ([1 << 18, (1 << 18) - 1] as $held) {
+			try {
+				ImageFile::assertPartCount(1, $held);
+				self::fail('nothing of the budget is left for a part');
+			} catch (\UnexpectedValueException $e) {
+				self::assertStringContainsString("held in {$held} bytes, which leaves none of the memory budget for its parts", $e->getMessage());
+			}
+		}
+
+		// What a lazy reader leaves in its source costs nothing: only what it holds is paid for.
+		self::assertSame(512, ImageFile::getPartAllowance(0, 1 << 30));
+		self::assertSame(256, ImageFile::getPartAllowance(1 << 17, 1 << 30));
+
+		// A file ceiling set on its own is the caller's answer for the bytes.
+		ImageFile::setMaxFileSize(1 << 19);
+		self::assertSame(512, ImageFile::getPartAllowance(1 << 18));
+		ImageFile::setMaxFileSize(null);
+
+		// A part ceiling set on its own is the caller's too, and a long source earns more.
+		ImageFile::setMaxParts(10);
+		self::assertSame(14, ImageFile::getPartAllowance(1024));
+		self::assertSame(18, ImageFile::getPartAllowance(1024, 2048));
+		self::assertTrue(ImageFile::allowsPartCount(18, 1024, 2048));
+		self::assertFalse(ImageFile::allowsPartCount(19, 1024, 2048));
+		ImageFile::setMaxParts(null);
+
+		// And so is the default of a process with no memory limit, where there is no budget.
+		ImageFile::setMemoryBudget(null);
+		self::assertNull(ImageFile::getMemoryBudget());
+		self::assertSame(ImageFile::DefaultMaxParts + 4, ImageFile::getPartAllowance(1024));
+		self::assertSame(ImageFile::DefaultMaxParts + 8, ImageFile::getPartAllowance(0, 2048));
+	}
+
+	/**
+	 * Each container as two files of the same 150 small parts: one of them alone, and one
+	 * with 200,000 bytes of picture data beside them.
+	 * @return array<string, array{0: class-string<ImageFile>, 1: string, 2: string, 3: bool}> The
+	 *   class, the short file, the long one, and whether the class has a lazy reader.
+	 */
+	private function filesOfPartsAndPicture(): array
+	{
+		$fill = str_repeat("\0", 200000);
+		$jpeg = "\xFF\xD8" . str_repeat("\xFF\xE5\x00\x02", 150);
+		$png = str_repeat($this->pngChunk('tEXt'), 150);
+		$gif = str_repeat("\x21\xFE\x00", 150);
+		$frame = "\x2C" . pack('vvvv', 0, 0, 1, 1) . "\x00\x02" . str_repeat("\xFF" . str_repeat("\0", 255), 782) . "\x00";
+		$junk = str_repeat($this->chunk('JUNK'), 150);
+		$heif = ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1heic') . str_repeat(ContainerFixtures::box('free'), 150);
+		$boxes = array_fill(0, 150, ContainerFixtures::box('free'));
+		// The TIFF's picture is a strip, which a lazy read claims and leaves in the source.
+		$tiff = "MM\x00\x2A\x00\x00\x00\x08" . pack('n', 150) . str_repeat(pack('nnNN', 0x0100, 4, 1, 1), 148);
+		$strip = $tiff . pack('nnNN', 0x0111, 4, 1, 8 + 2 + 150 * 12 + 4) . pack('nnNN', 0x0117, 4, 1, strlen($fill)) . pack('N', 0) . $fill;
+		$tiff .= str_repeat(pack('nnNN', 0x0100, 4, 1, 1), 2) . pack('N', 0);
+		return [
+			'JPEG' => [JPEGImage::class, $jpeg . "\xFF\xD9", $jpeg . "\xFF\xDA\x00\x02" . $fill . "\xFF\xD9", true],
+			'PNG' => [PNGImage::class, $this->png($png), $this->png($png . $this->pngChunk('IDAT', $fill)), true],
+			'GIF' => [GIFImage::class, $this->gif($gif), $this->gif($gif . $frame), true],
+			'WebP' => [WebPImage::class, $this->riff('WEBP', $junk), $this->riff('WEBP', $junk . $this->chunk('VP8 ', $fill)), true],
+			'AVI' => [AVIImage::class, $this->riff('AVI ', $junk), $this->riff('AVI ', $junk . $this->chunk('LIST', 'movi' . $fill)), true],
+			'HEIF' => [BMFFFile::class, $heif, $heif . ContainerFixtures::box('mdat', $fill), false],
+			'JPEG XL' => [JXLImage::class, ContainerFixtures::jxl(...$boxes), ContainerFixtures::jxl(...$boxes, ...[ContainerFixtures::box('free', $fill)]), false],
+			'TIFF' => [TIFFImage::class, $tiff, $strip, true],
+		];
+	}
+
+	public function testUnderABudgetALongFileHasFewerPartsThanAShortOne(): void
+	{
+		// A megabyte pays for 512 parts or for 262,144 bytes held, and not for both.  The
+		// 150 parts open alone; beside 200,000 bytes read whole there is room for 121.
+		ImageFile::setMemoryBudget(1 << 20);
+		foreach ($this->filesOfPartsAndPicture() as $what => [$class, $short, $long, $hasLazy]) {
+			self::assertInstanceOf($class, $class::fromString($short), "$what: the parts alone");
+			self::assertLessThan(ImageFile::getMaxFileSize(), strlen($long), "$what: under the file ceiling");
+			$this->assertRefused(fn () => $class::fromString($long), "$what: the same parts beside 200,000 bytes held");
+			if ($hasLazy) {
+				// The picture stays in its source, and what is not held is not paid for.
+				self::assertInstanceOf($class, $class::fromStreamLazy(TestIOHelper::dataResource($long)), "$what, read lazily");
+			}
+		}
+		// The same files under the budget of a larger limit open whole.
+		ImageFile::setMemoryBudget(2 << 20);
+		foreach ($this->filesOfPartsAndPicture() as $what => [$class, , $long]) {
+			self::assertInstanceOf($class, $class::fromString($long), "$what: under twice the budget");
+		}
+	}
+
+	public function testALazyReadPaysForItsPartsBesideWhatItHolds(): void
+	{
+		ImageFile::setMemoryBudget(1 << 20);
+		$source = static fn (string $bytes) => TestIOHelper::dataResource($bytes);
+		$text = str_repeat('t', 200000);
+		$picture = str_repeat("\0", 300000);
+		$blocks = str_repeat("\xFF" . str_repeat('c', 255), 782) . "\x00";
+		$junk = str_repeat($this->chunk('JUNK'), 150);
+		$segments = str_repeat("\xFF\xE5\xFD\xE8" . str_repeat('s', 64998), 3) . str_repeat("\xFF\xE5\x00\x02", 150);
+		$fields = pack('vvVV', 0x9000, 7, 200000, 8 + 2 + 151 * 12 + 4) . str_repeat(pack('vvVV', 0x0100, 4, 1, 1), 150);
+		$lazy = [
+			// What is read whole comes first, then the small parts: refused as they are counted.
+			'a PNG text chunk, then the chunks' => fn () => PNGImage::fromStreamLazy($source($this->png($this->pngChunk('tEXt', $text) . str_repeat($this->pngChunk('tEXt'), 150) . $this->pngChunk('IDAT', $picture)))),
+			// And last: refused as it is about to be read.
+			'the PNG chunks, then a text chunk' => fn () => PNGImage::fromStreamLazy($source($this->png(str_repeat($this->pngChunk('tEXt'), 150) . $this->pngChunk('IDAT', $picture) . $this->pngChunk('tEXt', $text)))),
+			'a WebP chunk, then the chunks' => fn () => WebPImage::fromStreamLazy($source($this->riff('WEBP', $this->chunk('VNDR', $text) . $junk . $this->chunk('VP8 ', $picture)))),
+			'the WebP chunks, then a chunk' => fn () => WebPImage::fromStreamLazy($source($this->riff('WEBP', $junk . $this->chunk('VP8 ', $picture) . $this->chunk('VNDR', $text)))),
+			'the AVI chunks, then a chunk' => fn () => AVIImage::fromStreamLazy($source($this->riff('AVI ', $junk . $this->chunk('LIST', 'movi' . $picture) . $this->chunk('VNDR', $text)))),
+			'a GIF comment, then the blocks' => fn () => GIFImage::fromStreamLazy($source($this->gif("\x21\xFE" . $blocks . str_repeat("\x21\xFE\x00", 150)))),
+			'the GIF blocks, then what follows the trailer' => fn () => GIFImage::fromStreamLazy($source($this->gif(str_repeat("\x21\xFE\x00", 150)) . $text)),
+			'JPEG segments' => fn () => JPEGImage::fromStreamLazy($source("\xFF\xD8" . $segments . "\xFF\xDA\x00\x02" . $picture . "\xFF\xD9")),
+			'the fields of a TIFF, then a value' => fn () => TIFFDocument::scanStream($source("II*\0" . pack('V', 8) . pack('v', 151) . $fields . pack('V', 0) . $text . $picture)),
+		];
+		foreach ($lazy as $what => $open) {
+			$this->assertRefused($open, $what);
+		}
+		// Each opens where the budget pays for both.
+		ImageFile::setMemoryBudget(2 << 20);
+		foreach ($lazy as $what => $open) {
+			self::assertIsObject($open(), $what);
+		}
+	}
+
+	public function testDataSubBlocksOfAGifAreCountedSixteenToAPart(): void
+	{
+		ImageFile::setMaxParts(8);
+		// One comment of a hundred one-byte sub-blocks is seven parts: the block and six more.
+		$gif = $this->gif("\x21\xFE" . str_repeat("\x01x", 100) . "\x00");
+		self::assertSame([str_repeat('x', 100)], GIFImage::fromString($gif)->getComments());
+		self::assertSame([str_repeat('x', 100)], GIFImage::fromStreamLazy(TestIOHelper::dataResource($gif))->getComments());
+		// Sixteen times as many are not.
+		$gif = $this->gif("\x21\xFE" . str_repeat("\x01x", 1600) . "\x00");
+		$this->assertRefused(fn () => GIFImage::fromString($gif), 'a comment of 1600 sub-blocks');
+		$this->assertRefused(fn () => GIFImage::fromStreamLazy(TestIOHelper::dataResource($gif)), 'a comment of 1600 sub-blocks, read lazily');
+	}
+
+	public function testTheEntriesOfATiffAndItsUnpackedValuesAreCountedTogether(): void
+	{
+		// A megabyte pays for 512 parts.  Three hundred fields are 301 of them, and 2,400
+		// rationals unpack into the memory of 300 more: either opens, and both do not.
+		ImageFile::setMemoryBudget(1 << 20);
+		$count = 2400;
+		self::assertSame(300, intdiv($count * \Belisoful\Image\TIFF\TIFFDataType::getUnpackedSize(5, $count), ImageFile::BudgetBytesPerPart));
+		$tiff = function (int $fields, int $values): string {
+			$entries = str_repeat(pack('vvVV', 0x0100, 4, 1, 1), $fields);
+			$at = 8 + 2 + 12 * ($fields + 1) + 4;
+			$entries .= pack('vvVV', 0x9000, 5, $values, $at);
+			return "II*\0" . pack('V', 8) . pack('v', $fields + 1) . $entries . pack('V', 0) . str_repeat(pack('VV', 1, 2), $values);
+		};
+		self::assertInstanceOf(TIFFDocument::class, TIFFDocument::fromString($tiff(300, 1)));
+		self::assertInstanceOf(TIFFDocument::class, TIFFDocument::fromString($tiff(1, $count)));
+		$this->assertRefused(fn () => TIFFDocument::fromString($tiff(300, $count)), 'the fields and the values together');
+		$this->assertRefused(fn () => TIFFDocument::scanStream(TestIOHelper::dataResource($tiff(300, $count))), 'the same, scanned');
 	}
 
 	public function testALargeFileOfOrdinaryPartsIsNotRefused(): void
@@ -520,6 +716,15 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 
 		$lazy = RIFFContainer::fromStreamLazy(TestIOHelper::dataResource($bytes), [RIFFChunkType::RiffList . ':movi']);
 		$this->assertRefused(fn () => $lazy->getList('hdrl')->getChunks(), 'the same list of a lazily read container');
+
+		// A lazily read container counts a list's chunks by the length of its source, as it
+		// counts its own: the picture left there earns them, as it does for a file read whole.
+		ImageFile::setMaxParts(2);
+		$bytes = $this->riff('AVI ', $list('hdrl', 6) . $this->chunk('LIST', 'movi' . str_repeat("\0", 2000)));
+		self::assertCount(6, RIFFContainer::fromString($bytes)->getList('hdrl')->getChunks());
+		$lazy = RIFFContainer::fromStreamLazy(TestIOHelper::dataResource($bytes), [RIFFChunkType::RiffList . ':movi']);
+		self::assertCount(6, $lazy->getList('hdrl')->getChunks());
+		ImageFile::setMaxParts(8);
 
 		// A list built on its own is a walk of its own.
 		$payload = fn (int $children) => 'INFO' . str_repeat($this->chunk('JUNK'), $children);

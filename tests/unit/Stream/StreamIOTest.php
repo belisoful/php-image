@@ -58,6 +58,116 @@ class StreamIOTest extends PHPUnit\Framework\TestCase
 		StreamIO::readAll([1, 2, 3]);
 	}
 
+	/**
+	 * Runs a test with an error handler that throws, as an application that turns every
+	 * warning and notice into an exception has.
+	 * @param callable(): void $test The test.
+	 */
+	private function strictly(callable $test): void
+	{
+		set_error_handler(static function (int $level, string $message): bool {
+			if ((error_reporting() & $level) === 0) {
+				return false;   // silenced with @, which such a handler is documented to respect
+			}
+			throw new \ErrorException($message, 0, $level);
+		});
+		try {
+			$test();
+		} finally {
+			restore_error_handler();
+		}
+	}
+
+	public function testAResourceThatIsNoStreamIsNotAByteSource()
+	{
+		$context = stream_context_create();
+		$closed = TestIOHelper::dataResource('abc');
+		fclose($closed);
+		self::assertTrue(StreamIO::isResource(TestIOHelper::dataResource('abc')));
+		self::assertFalse(StreamIO::isResource($context), 'a resource, and not one the stream functions take');
+		self::assertFalse(StreamIO::isResource($closed));
+		self::assertFalse(StreamIO::isResource('abc'));
+
+		// Each of these was a TypeError out of PHP's own stream functions.
+		$calls = [
+			static fn () => StreamIO::readAll($context),
+			static fn () => StreamIO::readAll($context, 4),
+			static fn () => StreamIO::writeAll($context, 'abc'),
+			static fn () => StreamIO::copyRange($context, 0, 1, TestIOHelper::memoryResource()),
+			static fn () => StreamIO::copyRange(TestIOHelper::dataResource('abc'), 0, 1, $context),
+			static fn () => new \Belisoful\Image\Stream\BinaryReader($context),
+		];
+		foreach ($calls as $index => $call) {
+			try {
+				$call();
+				self::fail("call $index accepted a stream context");
+			} catch (\InvalidArgumentException $e) {
+				self::assertStringContainsString('stream-context', $e->getMessage());
+			}
+		}
+		StreamIO::rewind($context);   // and this one is left alone, as a string is
+	}
+
+	public function testAHandleOpenedTheOtherWayIsRefusedBeforeAByteMoves()
+	{
+		$path = TestIOHelper::tempFile('abcdef');
+		$this->strictly(function () use ($path): void {
+			// Read, a handle opened for writing gives nothing and a notice: an empty file.
+			foreach ([null, 4] as $limit) {
+				$writeOnly = fopen($path, 'ab');
+				try {
+					StreamIO::readAll($writeOnly, $limit);
+					self::fail('a handle opened for writing was read');
+				} catch (\RuntimeException $e) {
+					self::assertSame('The source stream is not open for reading.', $e->getMessage());
+				} finally {
+					fclose($writeOnly);
+				}
+			}
+			$readOnly = fopen($path, 'rb');
+			try {
+				StreamIO::writeAll($readOnly, 'xyz');
+				self::fail('a handle opened for reading was written to');
+			} catch (\RuntimeException $e) {
+				self::assertSame('The target stream is not open for writing.', $e->getMessage());
+			} finally {
+				fclose($readOnly);
+			}
+			// Every mode that reads and every one that writes is taken.
+			foreach (['rb', 'r+b', 'w+b', 'a+b', 'c+b'] as $mode) {
+				$handle = fopen($path, $mode);
+				self::assertSame('', StreamIO::readAll($handle, 0), $mode);
+				fclose($handle);
+			}
+			foreach (['r+b', 'wb', 'ab', 'cb', 'w+b'] as $mode) {
+				$handle = fopen($path, $mode);
+				self::assertSame(1, StreamIO::writeAll($handle, 'x'), $mode);
+				fclose($handle);
+			}
+		});
+		self::assertFileExists($path);
+	}
+
+	public function testAWriteThatFailsIsTheDocumentedExceptionUnderAStrictHandler()
+	{
+		if (!defined('STREAM_PF_UNIX')) {
+			self::markTestSkipped('no socket pair to break on this system');
+		}
+		// A socket whose other end is gone refuses the write with a notice as well as
+		// with false, and it is the false the library answers for.
+		[$near, $far] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+		fclose($far);
+		$this->strictly(function () use ($near): void {
+			try {
+				StreamIO::writeAll($near, 'abc');
+				self::fail('a write to a broken socket was reported as made');
+			} catch (\RuntimeException $e) {
+				self::assertSame('The target stream stopped accepting bytes after 0 of 3.', $e->getMessage());
+			}
+		});
+		fclose($near);
+	}
+
 	public function testWriteAllToBothKinds()
 	{
 		$psr7 = new TestPsr7Stream();

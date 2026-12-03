@@ -519,6 +519,254 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 			self::assertSame(strlen($jpeg->toBinary()), $jpeg->save('php://memory'));
 		});
 	}
+
+	public function testAPathThatOnlyHoldsASchemeIsAFileAndIsReplacedLikeOne()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			// A directory named "x:" makes a path with "://" in it that no wrapper opens.
+			mkdir($dir . '/x:');
+			$odd = $dir . '/x://picture.jpg';
+			$original = (string) file_get_contents($path);
+			file_put_contents($odd, $original);
+			try {
+				$before = fileinode($odd);
+				$jpeg = $this->editedJpeg($path);
+				$jpeg->save($odd);
+				clearstatcache();
+				self::assertNotSame($before, fileinode($odd), 'written beside and renamed over, not in place');
+				self::assertSame(bin2hex($jpeg->toBinary()), bin2hex((string) file_get_contents($odd)));
+
+				// So a write that stops short leaves it whole, where it used to leave half.
+				$kept = (string) file_get_contents($odd);
+				$failing = TFullDiskJpeg::fromString($original);
+				$failing->setEXIF($this->sampleExif());
+				try {
+					$failing->save($odd);
+					self::fail('a short write was reported as a save');
+				} catch (\RuntimeException $e) {
+					self::assertSame(bin2hex($kept), bin2hex((string) file_get_contents($odd)));
+				}
+				self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir . '/x:'), ['.', '..'])));
+
+				// A scheme PHP has no wrapper for, at the start of a path, is a file's name too.
+				$work = getcwd();
+				chdir($dir);
+				try {
+					$jpeg->save('x://fresh.jpg');
+				} finally {
+					chdir((string) $work);
+				}
+				self::assertSame(bin2hex($jpeg->toBinary()), bin2hex((string) file_get_contents($dir . '/x:/fresh.jpg')));
+			} finally {
+				@unlink($dir . '/x:/fresh.jpg');
+				@unlink($odd);
+				@rmdir($dir . '/x:');
+			}
+		});
+	}
+
+	public function testAFileUrlThatNamesAnotherHostIsRefused()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$jpeg = $this->editedJpeg($path);
+			$work = getcwd();
+			chdir($dir);
+			try {
+				foreach (['file://other.example/picture.jpg', 'file://picture.jpg', 'FILE://localhost'] as $url) {
+					try {
+						$jpeg->save($url);
+						self::fail("$url was written");
+					} catch (\RuntimeException $e) {
+						self::assertStringContainsString('another host', $e->getMessage());
+					}
+				}
+			} finally {
+				chdir((string) $work);
+			}
+			// Nothing was written under the working directory, which is where it went.
+			self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
+		});
+	}
+
+	public function testALinkPointedElsewhereSinceItWasLastFollowedIsFollowedAnew()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			$other = $dir . '/other.jpg';
+			$link = $dir . '/link.jpg';
+			file_put_contents($other, $original);
+			symlink($path, $link);
+			try {
+				self::assertSame(realpath($path), realpath($link));   // PHP now remembers where it led
+				// Another process points the link elsewhere: PHP's memory of it is not told.
+				exec('ln -sfn ' . escapeshellarg($other) . ' ' . escapeshellarg($link), $output, $status);
+				if ($status !== 0) {
+					self::markTestSkipped('no ln to move the link with');
+				}
+				$jpeg = $this->editedJpeg($path);
+				$jpeg->save($link);
+				clearstatcache();
+				self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)), 'the file the link used to name is left alone');
+				self::assertSame(bin2hex($jpeg->toBinary()), bin2hex((string) file_get_contents($other)));
+			} finally {
+				@unlink($link);
+				@unlink($other);
+			}
+		});
+	}
+
+	public function testTheGroupIsKeptOrTheFileComesBackNarrower()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			chmod($path, 0o664);
+			$group = filegroup($path);
+			$jpeg = $this->editedJpeg($path);
+			$jpeg->save($path);
+			clearstatcache();
+			self::assertSame($group, filegroup($path));
+			self::assertSame(0o664, fileperms($path) & 0o777);
+
+			// Where the new file cannot be given the old one's group, the group it has is
+			// allowed what everyone is and no more: never what the old group alone was.
+			foreach ([0o664 => 0o644, 0o640 => 0o600, 0o660 => 0o600, 0o644 => 0o644, 0o675 => 0o655] as $from => $to) {
+				chmod($path, $from);
+				$other = TOtherGroupJpeg::fromFile($path);
+				$other->setEXIF($this->sampleExif());
+				$other->save($path);
+				clearstatcache();
+				self::assertSame(decoct($to), decoct(fileperms($path) & 0o777), decoct($from));
+			}
+		});
+	}
+
+	public function testAFileOpenedLazilyIsSavedWithoutBeingHeld()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$expected = $this->editedJpeg($path)->toBinary();
+			$source = fopen($path, 'rb');
+			try {
+				$jpeg = TStreamWatchingJpeg::fromStreamLazy($source);
+				$jpeg->setEXIF($this->sampleExif());
+				$before = fileinode($path);
+				// Over the very file it is being read from: the new one is made beside it.
+				self::assertSame(strlen($expected), $jpeg->save($path));
+				clearstatcache();
+				self::assertSame(1, TStreamWatchingJpeg::$streamed, 'written as streamTo() writes it');
+				self::assertSame(0, TStreamWatchingJpeg::$composed, 'and never composed whole');
+				self::assertNotSame($before, fileinode($path));
+				self::assertSame(bin2hex($expected), bin2hex((string) file_get_contents($path)));
+				self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
+
+				// To a wrapper there is nothing to rename over, and it is streamed there.
+				self::assertSame(strlen($expected), $jpeg->save('php://memory'));
+				self::assertSame(2, TStreamWatchingJpeg::$streamed);
+			} finally {
+				fclose($source);
+			}
+		});
+	}
+
+	public function testALazySaveThatFailsLeavesTheOriginalAsItWas()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			$source = fopen($path, 'rb');
+			try {
+				$jpeg = TBrokenStreamJpeg::fromStreamLazy($source);
+				$jpeg->setEXIF($this->sampleExif());
+				try {
+					$jpeg->save($path);
+					self::fail('a write that stopped was reported as a save');
+				} catch (\RuntimeException $e) {
+					self::assertSame('The target stream stopped accepting bytes after 2 of 9.', $e->getMessage());
+				}
+				self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)));
+				self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
+			} finally {
+				fclose($source);
+			}
+		});
+	}
+
+	public function testAFailureToOpenOrWriteIsTheDocumentedExceptionUnderAStrictHandler()
+	{
+		set_error_handler(static function (int $level, string $message): bool {
+			if ((error_reporting() & $level) === 0) {
+				return false;
+			}
+			throw new \ErrorException($message, 0, $level);
+		});
+		try {
+			// Asked of a scheme PHP does not know, even is_dir() warns.
+			try {
+				JPEGImage::fromFile('unknown://picture.jpg');
+				self::fail('a file of no known scheme was read');
+			} catch (\RuntimeException $e) {
+				self::assertStringContainsString('cannot be read', $e->getMessage());
+			}
+			// A write PHP reports as failed with a notice is still the library's to report.
+			if (defined('STREAM_PF_UNIX')) {
+				[$near, $far] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+				fclose($far);
+				try {
+					JPEGImage::fromString($this->jpegBytes())->writeTo($near);
+					self::fail('a write to a broken socket was reported as made');
+				} catch (\RuntimeException $e) {
+					self::assertStringContainsString('stopped accepting bytes', $e->getMessage());
+				}
+				fclose($near);
+			}
+		} finally {
+			restore_error_handler();
+		}
+	}
+}
+
+/**
+ * A JPEG run by a process that may not give a file the group the old one had.
+ */
+class TOtherGroupJpeg extends JPEGImage
+{
+	protected function changeGroup(string $file, int $group): bool
+	{
+		return false;
+	}
+}
+
+/**
+ * A JPEG that counts how it was written.
+ */
+class TStreamWatchingJpeg extends JPEGImage
+{
+	/** @var int The times the file was streamed. */
+	public static int $streamed = 0;
+
+	/** @var int The times the file was composed whole. */
+	public static int $composed = 0;
+
+	public function streamTo(mixed $target): int
+	{
+		self::$streamed++;
+		return parent::streamTo($target);
+	}
+
+	protected function compose(): string
+	{
+		self::$composed++;
+		return parent::compose();
+	}
+}
+
+/**
+ * A JPEG whose stream stops taking bytes, as a disk that fills does.
+ */
+class TBrokenStreamJpeg extends JPEGImage
+{
+	public function streamTo(mixed $target): int
+	{
+		fwrite($target, 'ab');
+		throw new \RuntimeException('The target stream stopped accepting bytes after 2 of 9.');
+	}
 }
 
 /**

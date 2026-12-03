@@ -29,4 +29,74 @@ class SourceRangeTest extends PHPUnit\Framework\TestCase
 		self::assertSame('XYZ', $range->read());
 		fclose($source);
 	}
+
+	public function testASliceIsAPartOfTheRangeAndNeverMore()
+	{
+		$source = TestIOHelper::dataResource('....0123456789....');
+		$range = new SourceRange($source, 4, 10);
+		self::assertSame('234', $range->slice(2, 3)->read());
+		self::assertSame('89', $range->slice(8, 100)->read(), 'cut where the range ends');
+		self::assertSame('', $range->slice(50, 5)->read());
+		self::assertSame('0123456789', $range->slice(-3, 10)->read(), 'and it does not start before it');
+		self::assertSame(0, $range->slice(2, -4)->getLength());
+		self::assertSame('0123', $range->withLength(4)->read());
+		fclose($source);
+	}
+
+	public function testPatchesAreWrittenInPlaceOfTheSourcesBytes()
+	{
+		$source = TestIOHelper::dataResource('....0123456789....');
+		$range = new SourceRange($source, 4, 10);
+		$patched = $range->withPatches([[6, 'XY'], [1, 2]]);
+		self::assertSame(10, $patched->getLength());
+		self::assertSame("0\0\0" . '345XY89', $patched->read(), 'runs in any order, zeros by their count');
+		self::assertSame('0123456789', $range->read(), 'the range they were added to is as it was');
+
+		// A run is cut where the range ends, one that lies outside it is dropped, and
+		// where two overlap the earlier is written whole.
+		$cut = $range->withPatches([[8, 'ABCD'], [20, 'gone'], [-2, 'ab'], [3, 'pqr'], [4, 'STUV'], [4, 'x']]);
+		self::assertSame('012pqrUVAB', $cut->read());
+
+		// A slice carries the runs that lie in it, cut to it, and more may be added.
+		self::assertSame("\0" . '345X', $patched->slice(2, 5)->read());
+		self::assertSame("\0" . 'Z45X', $patched->slice(2, 5)->withPatches([[1, 'Z']])->read());
+		self::assertSame('5XY8', $patched->slice(5, 4)->read());
+		fclose($source);
+	}
+
+	public function testASourceThatWasClosedIsRefusedAsOneThatCannotBeRead()
+	{
+		// A closed handle is no stream to PHP, and was answered as an argument of the wrong
+		// kind: the exception a caller of a lazily opened file is not told to expect.
+		$resource = TestIOHelper::dataResource('0123456789');
+		$stream = new TestPsr7Stream('0123456789');
+		$ranges = ['resource' => new SourceRange($resource, 2, 4), 'stream' => new SourceRange(new TestNonSeekableStream('0123456789'), 2, 4)];
+		self::assertSame(['2345', '2345'], [$ranges['resource']->read(), (new SourceRange($stream, 2, 4))->read()]);
+		fclose($resource);
+		$refused = [];
+		foreach ($ranges as $kind => $range) {
+			foreach (['read' => static fn () => $range->read(), 'write' => static fn () => $range->writeTo(TestIOHelper::memoryResource()), 'slice' => static fn () => $range->slice(1, 2)->read()] as $how => $take) {
+				try {
+					$take();
+					$refused["$kind $how"] = 'bytes';
+				} catch (\RuntimeException $e) {
+					$refused["$kind $how"] = $e->getMessage();
+				}
+			}
+		}
+		self::assertSame(array_fill_keys(array_keys($refused), 'The source stream of a range left in it was closed, or no longer seeks.'), $refused);
+	}
+
+	public function testALongRunOfZerosIsWrittenAPieceAtATime()
+	{
+		$length = 2 * 1048576 + 10;
+		$source = TestIOHelper::dataResource(str_repeat('a', $length));
+		$range = (new SourceRange($source, 0, $length))->withPatches([[5, $length - 10]]);
+		$target = TestIOHelper::memoryResource();
+		self::assertSame($length, $range->writeTo($target));
+		rewind($target);
+		self::assertSame('aaaaa' . str_repeat("\0", $length - 10) . 'aaaaa', stream_get_contents($target));
+		fclose($source);
+		fclose($target);
+	}
 }

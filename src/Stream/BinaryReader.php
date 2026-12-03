@@ -52,7 +52,7 @@ class BinaryReader
 	 */
 	public function __construct(mixed $source)
 	{
-		if (!is_resource($source) && !$source instanceof StreamInterface) {
+		if (!StreamIO::isResource($source) && !$source instanceof StreamInterface) {
 			throw new \InvalidArgumentException(sprintf('A byte source must be a PSR-7 StreamInterface or a PHP stream resource; \'%s\' given.', get_debug_type($source)));
 		}
 		$this->_source = $source;
@@ -133,7 +133,7 @@ class BinaryReader
 			$want = min($length - strlen($data), StreamIO::ReadSize);
 			$chunk = $this->_source instanceof StreamInterface
 				? $this->_source->read($want)
-				: (string) fread($this->_source, $want);
+				: (string) @fread($this->_source, $want);
 			if ($chunk === '') {
 				throw new \RuntimeException(sprintf('Unexpected end of stream: %s bytes were needed but only %s were read.', $length, strlen($data)));
 			}

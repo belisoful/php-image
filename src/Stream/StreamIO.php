@@ -36,6 +36,31 @@ class StreamIO
 	public const WriteSize = 0x10000;
 
 	/**
+	 * Tells whether a value is an open PHP stream: a resource, and of the kind the stream
+	 * functions take.  A resource of another kind -- a stream context, a handle of some
+	 * other extension -- is a `TypeError` to every one of them.
+	 * @param mixed $value The value.
+	 * @return bool Whether it is a stream resource.
+	 */
+	public static function isResource(mixed $value): bool
+	{
+		return is_resource($value) && get_resource_type($value) === 'stream';
+	}
+
+	/**
+	 * Tells whether a stream resource was opened in a mode that reads, or one that writes.
+	 * Asked before the first byte, because PHP answers a read of a handle opened for
+	 * writing with nothing and a notice, which is how an empty file reads.
+	 * @param resource $resource The stream resource.
+	 * @param bool $write Whether writing is meant, and not reading.
+	 * @return bool Whether the mode allows it.
+	 */
+	private static function allows($resource, bool $write): bool
+	{
+		return strpbrk(stream_get_meta_data($resource)['mode'], $write ? 'waxc+' : 'r+') !== false;
+	}
+
+	/**
 	 * Reads a byte source in full, from its current position.  A string passes through
 	 * unchanged, so a caller can hand any of the three accepted forms straight in.
 	 * @param mixed $source A string, {@see StreamInterface}, or PHP stream resource.
@@ -43,6 +68,7 @@ class StreamIO
 	 *   A caller that must not hold more than a ceiling asks for one byte over it, and
 	 *   getting that many is how it knows the source is longer.
 	 * @throws \InvalidArgumentException When the source is none of those.
+	 * @throws \RuntimeException When the source is a stream resource not opened for reading.
 	 * @return string The bytes.
 	 */
 	public static function readAll(mixed $source, ?int $limit = null): string
@@ -54,17 +80,21 @@ class StreamIO
 		if ($isStream && $limit === null) {
 			return $source->getContents();
 		}
-		if (is_resource($source) && $limit === null) {
-			$data = stream_get_contents($source);
+		$isResource = self::isResource($source);
+		if ($isResource && !self::allows($source, false)) {
+			throw new \RuntimeException('The source stream is not open for reading.');
+		}
+		if ($isResource && $limit === null) {
+			$data = @stream_get_contents($source);   // a failed read warns; nothing read is the answer
 			return $data === false ? '' : $data;
 		}
-		if ($isStream || is_resource($source)) {
+		if ($isStream || $isResource) {
 			// Gathered a piece at a time: asked for a length, PHP's own whole-stream read
 			// allocates all of it before it reads any, however short the stream is.
 			$data = '';
 			while (strlen($data) < $limit) {
 				$want = min($limit - strlen($data), self::ReadSize);
-				$piece = (string) ($isStream ? $source->read($want) : fread($source, $want));
+				$piece = (string) ($isStream ? $source->read($want) : @fread($source, $want));
 				if ($piece === '') {
 					break;   // the end, or a stream that yields nothing: it is not waited on
 				}
@@ -86,8 +116,11 @@ class StreamIO
 	public static function writeAll(mixed $target, string $bytes): int
 	{
 		$isStream = $target instanceof StreamInterface;
-		if (!$isStream && !is_resource($target)) {
+		if (!$isStream && !self::isResource($target)) {
 			throw new \InvalidArgumentException(sprintf('A stream write target must be a PSR-7 StreamInterface or a PHP stream resource; \'%s\' given.', get_debug_type($target)));
+		}
+		if (!$isStream && !self::allows($target, true)) {
+			throw new \RuntimeException('The target stream is not open for writing.');
 		}
 		$length = strlen($bytes);
 		$total = 0;
@@ -96,7 +129,8 @@ class StreamIO
 			// rest was copied once for each write a slow target accepted in part: the
 			// square of their count.
 			$slice = $total === 0 ? $bytes : substr($bytes, $total, self::WriteSize);
-			$written = $isStream ? $target->write($slice) : fwrite($target, $slice);
+			// A write that fails says so with a notice as well as with what it returns.
+			$written = $isStream ? $target->write($slice) : @fwrite($target, $slice);
 			if ($written === false || $written < 1) {
 				throw new \RuntimeException(sprintf('The target stream stopped accepting bytes after %s of %s.', $total, $length));
 			}
@@ -118,7 +152,7 @@ class StreamIO
 			}
 			return;
 		}
-		if (is_resource($source) && stream_get_meta_data($source)['seekable']) {
+		if (self::isResource($source) && stream_get_meta_data($source)['seekable']) {
 			rewind($source);
 		}
 	}
@@ -127,7 +161,8 @@ class StreamIO
 	 * Creates a rewound in-memory stream resource holding the given bytes, for the
 	 * accessors that hand a caller a readable stream of composed output.
 	 * @param string $bytes The contents.
-	 * @throws \RuntimeException When the temp stream cannot be opened.
+	 * @throws \RuntimeException When the temp stream cannot be opened, or does not take
+	 *   every byte.
 	 * @return resource The stream resource, positioned at the start.
 	 */
 	public static function temp(string $bytes = '')
@@ -137,7 +172,9 @@ class StreamIO
 			throw new \RuntimeException('Unable to open a temporary stream');
 		}
 		if ($bytes !== '') {
-			fwrite($handle, $bytes);
+			// Past two megabytes the stream is a file in the temporary directory, and a
+			// full one takes part of the bytes: a stream that ends early, unless it is asked.
+			self::writeAll($handle, $bytes);
 			rewind($handle);
 		}
 		return $handle;
@@ -171,7 +208,7 @@ class StreamIO
 				throw new \InvalidArgumentException('Copying a byte range requires a seekable source stream.');
 			}
 			$source->seek($offset);
-		} elseif (is_resource($source)) {
+		} elseif (self::isResource($source)) {
 			if (@fseek($source, $offset) !== 0) {   // a non-seekable resource (a pipe) also warns; the return value is enough
 				throw new \RuntimeException(sprintf('The source stream cannot seek to offset %s.', $offset));
 			}
@@ -181,7 +218,7 @@ class StreamIO
 		$copied = 0;
 		while ($copied < $length) {
 			$take = min($chunkSize, $length - $copied);
-			$chunk = $source instanceof StreamInterface ? $source->read($take) : fread($source, $take);
+			$chunk = $source instanceof StreamInterface ? $source->read($take) : @fread($source, $take);
 			if ($chunk === false || $chunk === '') {
 				throw new \RuntimeException(sprintf('The source stream ended after %s of %s bytes.', $copied, $length));
 			}
