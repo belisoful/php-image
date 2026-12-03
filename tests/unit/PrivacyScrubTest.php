@@ -137,7 +137,9 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 		foreach (['Author' => PrivacyCategory::Author, 'Identity' => PrivacyCategory::Identity, 'All' => PrivacyCategory::All] as $name => $types) {
 			$xmp = $this->faceRegionXmp();
 			self::assertStringContainsString('FaceSecretName', $xmp->toPacketText());
-			self::assertSame(2, $xmp->clearPrivateData($types), "$name removes both region sets");
+			// A scrub of everything also counts the three namespaces only the regions used,
+			// which are declared for nothing once the regions have gone.
+			self::assertSame($name === 'All' ? 5 : 2, $xmp->clearPrivateData($types), "$name removes both region sets");
 			$packet = $xmp->toPacketText();
 			self::assertStringNotContainsString('FaceSecretName', $packet, "$name removes the MWG face name");
 			self::assertStringNotContainsString('FaceSecretPerson', $packet, "$name removes the Microsoft person name");
@@ -276,7 +278,7 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 		$bytes = $iptc->toBinary();   // conform() derives the envelope number, as any written record set has
 		$iptc = IPTC::parse($bytes);
 		self::assertTrue($iptc->contains(IPTCTags::EnvelopeNumber));
-		self::assertSame(1, $iptc->clearPrivateData(PrivacyCategory::Timestamp), 'the date is replaced (its envelope number follows)');
+		self::assertSame(2, $iptc->clearPrivateData(PrivacyCategory::Timestamp), 'the date is replaced, and the envelope number made of it is derived again');
 		self::assertSame(IPTC::ScrubbedDate, $iptc[IPTCTags::DateSent]);
 		self::assertSame(IPTC::computeEnvelopeNumber('SVC', IPTC::ScrubbedDate), $iptc[IPTCTags::EnvelopeNumber]);
 		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::Timestamp), 'idempotent');
@@ -301,7 +303,7 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 		$irb->setResource(new PhotoshopResource(PhotoshopResource::CaptionString, 'a caption'));
 		$irb->setResource(new PhotoshopResource(PhotoshopResource::VersionInfo, 'version bytes'));
 		$irb->setResource(new PhotoshopResource(PhotoshopResource::Thumbnail5, 'thumb bytes'));
-		$irb->setResource(new PhotoshopResource(0x03ED, 'resolution info'));   // non-identifying
+		$irb->setResource(new PhotoshopResource(0x03ED, pack('NnnNnn', 72 << 16, 1, 2, 72 << 16, 1, 2)));   // non-identifying
 		$iptc = new IPTC();
 		$iptc[IPTCTags::ByLine] = ['Jane'];
 		$iptc[IPTCTags::ImageOrientation] = 'L';

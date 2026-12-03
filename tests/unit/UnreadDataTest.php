@@ -217,17 +217,21 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			. $this->segment(0xE3, EXIF::MetaSignature . 'SECRET-badmeta')
 			. $this->segment(0xE6, "GoPro\0SECRET-vendor")
 			. $this->segment(0xED, 'Adobe_CM SECRET-app13')
-			. $this->segment(0xEE, "Adobe\0\x64\0\0\0\0\0KEEP-adobe"),
+			. $this->segment(0xEE, "Adobe\0\x64\0\0\0\0\0SECRET-adobetail"),
 			'SECRET-trailing',
 		);
+		// Adobe's APP14 is twelve bytes that say how the colors are stored, and stays;
+		// what the segment holds after them is nobody's.
 		$round = $this->assertUnread($jpeg, [
 			'data after the end of the image' => PrivacyCategory::TrailingData,
 			'Exif segments not read' => PrivacyCategory::UnreadCarrier,
 			'XMP segments not read' => PrivacyCategory::UnreadCarrier,
 			'Meta segments not read' => PrivacyCategory::UnreadCarrier,
 			'application segments of unknown purpose' => PrivacyCategory::UnknownBlock,
-		], ['KEEP-adobe']);
+			'bytes past the end of a segment' => PrivacyCategory::UnknownBlock,
+		]);
 		self::assertInstanceOf(JPEGImage::class, $round);
+		self::assertStringContainsString($this->segment(0xEE, "Adobe\0\x64\0\0\0\0\0"), $round->toBinary());
 		self::assertSame([1, 1], [$round->getWidth(), $round->getHeight()]);
 
 		$report = JPEGImage::fromString($jpeg)->getUnreadData();
@@ -258,6 +262,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			'application segments of unknown purpose' => PrivacyCategory::UnknownBlock,
 			'picture information segments not read' => PrivacyCategory::UnreadCarrier,
 			'IPTC segments not read' => PrivacyCategory::UnreadCarrier,
+			'picture information' => PrivacyCategory::UnreadCarrier,
 		]);
 
 		$report = JPEGImage::fromString($jpeg)->getUnreadData();
@@ -308,12 +313,14 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			. $this->segment(0xDF, "\x11")
 			. $this->segment(0xDD, "\x00\x00")
 			. $this->segment(0xEE, 'Vendor SECRET-app14')
-			. $this->segment(0xEE, "Adobe\0\x64\0\0\0\0\0KEEP-adobe"),
+			. $this->segment(0xEE, "Adobe\0\x64\0\0\0\0\0SECRET-adobetail"),
 		);
 		$round = $this->assertUnread($jpeg, [
 			'segments under a reserved marker' => PrivacyCategory::UnknownBlock,
 			'application segments of unknown purpose' => PrivacyCategory::UnknownBlock,
-		], ['KEEP-adobe']);
+			'bytes past the end of a segment' => PrivacyCategory::UnknownBlock,
+		]);
+		self::assertStringContainsString($this->segment(0xEE, "Adobe\0\x64\0\0\0\0\0"), $round->toBinary(), 'the twelve bytes that are Adobe\'s stay');
 		self::assertStringStartsWith('4 segments, ', JPEGImage::fromString($jpeg)->getUnreadData()['segments under a reserved marker']);
 		self::assertStringContainsString("\xFF\xDF\x00\x03\x11\xFF\xDD\x00\x04\x00\x00", $round->toBinary(), 'the segments of the picture stay');
 
@@ -340,8 +347,12 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$round = $this->assertUnread($webp, ['chunks of unknown purpose in animation frames' => PrivacyCategory::UnknownBlock], ['KEEP-pictures']);
 		self::assertStringStartsWith('3 chunks, ', WebPImage::fromString($webp)->getUnreadData()['chunks of unknown purpose in animation frames']);
 		self::assertSame($frame('') . $frame("\0\0"), substr($round->toBinary(), -strlen($frame('') . $frame("\0\0"))), 'the frames stay, and padding with them');
-		// A frame opened lazily is not held, and is not gone through.
+		// A frame opened lazily is left in its source and gone through there: the two
+		// readers say the same of a file, and clean it to the same bytes.
 		$lazy = WebPImage::fromStreamLazy(TestIOHelper::dataResource($webp));
+		self::assertSame(WebPImage::fromString($webp)->getUnreadData(), $lazy->getUnreadData());
+		self::assertSame(1, $lazy->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertSame($round->toBinary(), $lazy->toBinary());
 		self::assertSame([], $lazy->getUnreadData());
 	}
 
@@ -874,6 +885,38 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		self::assertStringStartsWith('2 extensions, ', GIFImage::fromString($gif)->getUnreadData()['metadata extensions not read']);
 	}
 
+	public function testAGifBlockThatIsKeptIsHeldToItsDefinition()
+	{
+		// What a GIF keeps for the picture has room for more than the picture: an
+		// application extension that names no application, text after the eleven bytes of
+		// a name, sub-blocks a loop extension does not define, a control block longer than
+		// its four bytes, one that no image follows, and bytes after the end code in the
+		// image data's own sub-blocks.
+		$application = static fn (string ...$blocks): string => "!\xFF" . implode('', array_map(static fn (string $block): string => chr(strlen($block)) . $block, $blocks)) . "\0";
+		$gif = 'GIF89a' . pack('vvCCC', 1, 1, 0x80, 0, 0) . "\0\0\0\xFF\xFF\xFF"
+			. $application('SECRET-ab', 'SECRET-short')
+			. $application('NETSCAPE2.0SECRET-name', "\x01\x00\x00", 'SECRET-loop')
+			. "!\xF9\x0E\0\0\0\0SECRET-gce\0"
+			. ',' . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02\x0C\x44\x01SECRET-lzw\0"
+			. "!\xF9\x0E\0\0\0\0SECRET-end\0"
+			. ';';
+		$round = $this->assertUnread($gif, [
+			'application extensions of unknown purpose' => PrivacyCategory::UnknownBlock,
+			'graphic control extensions with no image' => PrivacyCategory::UnknownBlock,
+			'bytes after an application identity' => PrivacyCategory::UnknownBlock,
+			'loop extensions holding more than the loop' => PrivacyCategory::UnknownBlock,
+			'graphic control extensions longer than the format defines' => PrivacyCategory::UnknownBlock,
+			'bytes after the image data' => PrivacyCategory::UnknownBlock,
+		]);
+		self::assertInstanceOf(GIFImage::class, $round);
+		self::assertSame(0, $round->getLoopCount(), 'the loop count is the animation\'s, and stays');
+		self::assertSame(
+			'GIF89a' . pack('vvCCC', 1, 1, 0x80, 0, 0) . "\0\0\0\xFF\xFF\xFF"
+			. $application('NETSCAPE2.0', "\x01\x00\x00") . "!\xF9\x04\0\0\0\0\0" . ',' . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02\x02\x44\x01\0" . ';',
+			$round->toBinary()
+		);
+	}
+
 	public function testPngChunksThatAreNotRead()
 	{
 		TestExtensions::requireZlib();
@@ -885,7 +928,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			. $xmp($this->packet())
 			. $xmp('<x:xmpmeta xmlns:x="adobe:ns:meta/">SECRET-xmp2</x:xmpmeta>')
 			. $text('Raw profile type exif', "\nexif\n      14\n" . bin2hex('SECRET-rawexif') . "\n")
-			. $text('Raw profile type icc', "\nicc\n       8\n" . bin2hex('KEEP-icc') . "\n")
+			. $text('Raw profile type icc', "\nicc\n      14\n" . bin2hex('SECRET-rawicc!') . "\n")
 			. $text('Title', 'an ordinary text chunk')
 			. $this->pngChunk('prVt', 'SECRET-private')
 			. $this->pngChunk('gAMA', pack('N', 45455)),
@@ -895,15 +938,20 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			'chunks of unknown purpose' => PrivacyCategory::UnknownBlock,
 		]);
 		self::assertInstanceOf(PNGImage::class, $round);
-		self::assertStringStartsWith('2 chunks, ', PNGImage::fromString($png)->getUnreadData()['metadata chunks not read']);
+		// The packet that is no packet, the Exif profile that holds no Exif block, and the
+		// color profile's text chunk that holds no color profile: kept for its keyword
+		// alone, that last one was a place for anything.
+		self::assertStringStartsWith('3 chunks, ', PNGImage::fromString($png)->getUnreadData()['metadata chunks not read']);
 
 		// An Exif chunk that does not parse is one too, though it is the only one.
 		$png = $this->png($this->pngChunk('eXIf', 'SECRET-notexif'));
 		$this->assertUnread($png, ['metadata chunks not read' => PrivacyCategory::UnreadCarrier]);
 
-		// A chunk a decoder must understand is the picture's, whatever it is; an empty Exif chunk holds nothing.
-		$png = $this->png($this->pngChunk('PRVT', 'KEEP-critical') . $this->pngChunk('eXIf', ''));
-		self::assertSame([], PNGImage::fromString($png)->getUnreadData());
+		// A chunk of a type nobody defines is of unknown purpose whether the file says a
+		// decoder must understand it or may ignore it; an empty Exif chunk holds nothing.
+		$png = $this->png($this->pngChunk('PRVT', 'SECRET-critical') . $this->pngChunk('eXIf', ''));
+		$this->assertUnread($png, ['chunks of unknown purpose' => PrivacyCategory::UnknownBlock]);
+		self::assertSame([], PNGImage::fromString($this->png($this->pngChunk('eXIf', '')))->getUnreadData());
 	}
 
 	public function testWebpChunksThatAreNotRead()
@@ -1050,7 +1098,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			. $list('exif', $chunk('ever', '0230'), $chunk('ecor', "SECRET-maker\0"), $chunk('emnt', 'SECRET-makernote'), $chunk('eucm', 'SECRET-usercomment!'), $chunk('ezzz', 'SECRET-unknownfield!'))
 			. $list('Tdat', $chunk('tc_O', "SECRET-timecode\0"))
 			. $list('movi', $chunk('00dc', str_repeat("\x11", 64)))
-			. $chunk('idx1', str_repeat("\x22", 16));
+			. $chunk('idx1', '00dc' . str_repeat("\x22", 12));
 		$avi = 'RIFF' . pack('V', strlen($body)) . $body;
 
 		$unknown = PrivacyCategory::UnknownBlock;
@@ -1095,7 +1143,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$body = 'AVI '
 			. $list('hdrl', $list('strl', $chunk('strh', str_repeat("\0", 56)), $chunk('strf', str_repeat("\0", 40)), $chunk('strd', 'KEEP-codecdata')))
 			. $list('movi', $chunk('00dc', str_repeat("\x11", 64)))
-			. $chunk('idx1', str_repeat("\x22", 16));
+			. $chunk('idx1', '00dc' . str_repeat("\x22", 12));
 		$avi = 'RIFF' . pack('V', strlen($body)) . $body;
 
 		$file = AVIImage::fromString($avi);
@@ -1127,7 +1175,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		// The header list is where a movie says what it holds; one without it is still a
 		// RIFF file of that form, and a scrub of it finds nothing to sort and nothing to remove.
 		$chunk = [ContainerFixtures::class, 'chunk'];
-		$body = 'AVI ' . $chunk('LIST', 'movi' . $chunk('00dc', str_repeat("\x11", 64))) . $chunk('idx1', str_repeat("\x22", 16));
+		$body = 'AVI ' . $chunk('LIST', 'movi' . $chunk('00dc', str_repeat("\x11", 64))) . $chunk('idx1', '00dc' . str_repeat("\x22", 12));
 		$avi = 'RIFF' . pack('V', strlen($body)) . $body;
 		$file = AVIImage::fromString($avi);
 		self::assertSame([], $file->getUnreadData());
@@ -1167,10 +1215,12 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$start = "\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00";
 		$table = "\xFF\xC4\x00\x04\x00\x00";
 		$between = $this->segment(0xFE, 'SECRET-midcomment') . $this->segment(0xE1, $this->creditedExif('SECRET-midartist', EXIF::ExifSignature));
-		// A restart marker and a fill byte between the scans are the picture's, and stay.
+		// A restart marker in the coded data and a fill byte before a marker are the
+		// picture's, and stay.  A restart marker between two segments is no part of either:
+		// it goes with what is of no known purpose.
 		$jpeg = "\xFF\xD8" . $frame . $start . "scan\xFF\x00one\xFF\xD0" . $between . $table . "\xFF\xD1\xFF\xFF" . $start . 'scantwo' . "\xFF\xD9";
-		$round = $this->assertUnread($jpeg, ['segments between the scans' => PrivacyCategory::UnreadCarrier]);
-		self::assertSame("\xFF\xD8" . $frame . $start . "scan\xFF\x00one\xFF\xD0" . $table . "\xFF\xD1\xFF\xFF" . $start . 'scantwo' . "\xFF\xD9", $round->toBinary());
+		$round = $this->assertUnread($jpeg, ['segments between the scans' => PrivacyCategory::UnreadCarrier, 'bytes between the segments' => PrivacyCategory::UnknownBlock]);
+		self::assertSame("\xFF\xD8" . $frame . $start . "scan\xFF\x00one\xFF\xD0" . $table . "\xFF\xFF" . $start . 'scantwo' . "\xFF\xD9", $round->toBinary());
 		self::assertStringStartsWith('2 segments, ', JPEGImage::fromString($jpeg)->getUnreadData()['segments between the scans']);
 
 		// The images a Multi-Picture index lists lie that much nearer once they are gone,
@@ -1929,7 +1979,8 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			$file->getKeyedMetadata(),
 		);
 		self::assertSame(['keyed metadata of unknown purpose', 'user data of unknown purpose'], array_keys($file->getUnreadData()));
-		self::assertStringStartsWith('1 key, 17 bytes:', $file->getUnreadData()['keyed metadata of unknown purpose']);
+		// The key nobody knows, and the value whose number names no key.
+		self::assertStringStartsWith('2 keys, 17 bytes:', $file->getUnreadData()['keyed metadata of unknown purpose']);
 		self::assertStringStartsWith('1 atom, ', $file->getUnreadData()['user data of unknown purpose']);
 
 		// Where it was taken: the movie's key and the track's atom, and nothing else.
@@ -1976,10 +2027,10 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$handler = static fn (string $type): string => $box('hdlr', str_repeat("\0", 8) . $type . str_repeat("\0", 13));
 		$movie = $box('ftyp', 'qt  ' . pack('N', 0) . 'qt  ')
 			. $box('moov', $box('mvhd', str_repeat("\0", 100))
-				. $box('meta', $handler('mdta') . $box('ilst', 'SECRET-nokeys'))
+				. $box('meta', $handler('mdir') . $box('keys', pack('NN', 0, 1) . $box('mdta', 'SECRET-nothandled')))
 				. $box('trak', $box('tkhd', str_repeat("\0", 84))
-					. $box('udta', $box('meta', $handler('mdir') . $box('ilst', 'SECRET-tracklist')))
-					. $box('meta', 'SECRET-trackmeta'))
+					. $box('udta', $box('meta', $handler('abcd') . $box('keys', pack('NN', 0, 1) . $box('mdta', 'SECRET-tracklist'))))
+					. $box('meta', pack('N', 0) . $handler('mdta') . $box('dinf', $box('dref', 'SECRET-trackmeta'))))
 				. $box('udta', $box('XMP_', '<x:xmpmeta>SECRET-xmp</x:xmpmeta>')))
 			. $box('mdat', str_repeat("\x11", 32));
 		$round = $this->assertUnread($movie, ['movie metadata not read' => PrivacyCategory::UnreadCarrier]);
@@ -2026,6 +2077,127 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		$file = BMFFFile::fromString($movie);
 		$this->expectException(\RuntimeException::class);
 		$file->setUserDataValue("\xA9xyz", '+48.1234+009.56/');
+	}
+
+	public function testEveryPlaceOfAStillIsThePicturesAnItemsOrNobodys()
+	{
+		// A still keeps bytes in more places than its items: in the entry that describes an
+		// item and in one that repeats its id, in a property no item needs, ahead of the
+		// Exif block, in the item data box, in boxes its tables do not have, in a second
+		// table, after the last box of the tables and after the last box of the file.
+		$box = [ContainerFixtures::class, 'box'];
+		$full = [ContainerFixtures::class, 'fullBox'];
+		$entry = static fn (int $id, string $type, string $text): string => $full('infe', pack('nn', $id, 0) . $type . $text, 2);
+		$row = static fn (int $id, int $method, int $at, int $length): string => pack('nnnNnNN', $id, $method, 0, $at, 1, 0, $length);
+		$handler = $box('hdlr', str_repeat("\0", 8) . 'pict' . str_repeat("\0", 12));
+		$exif = pack('N', 14) . 'SECRET-prefix1' . $this->exif('first');
+		$media = ['picture bytes', $exif, 'SECRET-strangeitem'];
+		$ftyp = $box('ftyp', 'heic' . pack('N', 0) . 'mif1heic');
+		$tables = static fn (int $at): string => $full('meta', $handler
+			. $full('pitm', pack('n', 1))
+			. $full('iinf', pack('n', 5) . $entry(1, 'hvc1', "image\0SECRET-entrytail") . $entry(2, 'Exif', "Exif\0") . $entry(3, 'abcd', "SECRET-strangename\0")
+				. $entry(4, 'grid', "\0") . $entry(1, 'hvc1', "SECRET-repeated\0"))
+			. $full('iloc', chr(0x44) . chr(0x40) . pack('n', 4) . $row(1, 0, $at, strlen($media[0])) . $row(2, 0, $at + strlen($media[0]), strlen($media[1]))
+				. $row(3, 0, $at + strlen($media[0] . $media[1]), strlen($media[2])) . $row(4, 1, 14, 8), 1)
+			. $box('idat', 'SECRET-idatgap' . 'the grid')
+			. $box('iprp', $box('ipco', $full('ispe', pack('NN', 6, 4)) . $box('abcd', 'SECRET-property') . $box('efgh', 'KEEP-essential'))
+				. $box('ipma', "\0\0\0\0" . pack('N', 1) . pack('n', 1) . chr(3) . chr(1) . chr(2) . chr(0x83)))
+			. $box('vndr', 'SECRET-metabox')
+			. $box('free', 'SECRET-metafree')
+			. $box('uuid', str_repeat("\xAB", 16) . 'SECRET-metauuid')
+			. 'SECRET-metatail');
+		$heif = $ftyp . $tables(strlen($ftyp) + strlen($tables(0)) + 8) . $box('mdat', implode('', $media))
+			. $full('meta', $handler . $box('vndr', 'SECRET-secondmeta'))
+			. 'SECRET-trailing';
+
+		$unknown = PrivacyCategory::UnknownBlock;
+		$round = $this->assertUnread($heif, [
+			'boxes after the first of their kind' => PrivacyCategory::UnreadCarrier,
+			'items of unknown purpose' => $unknown,
+			'item properties of unknown purpose' => $unknown,
+			'item entries that hold more than they describe' => $unknown,
+			'bytes before the Exif block' => $unknown,
+			'free space that holds data' => $unknown,
+			'media data no item names' => $unknown,
+			'boxes of unknown purpose' => $unknown,
+			'uuid boxes of unknown purpose' => $unknown,
+			'bytes in a box that are no box' => $unknown,
+			'data after the last box' => PrivacyCategory::TrailingData,
+		], ['KEEP-essential']);
+		self::assertSame(strlen($heif) - strlen('SECRET-trailing'), strlen($round->toBinary()), 'nothing ahead of what followed the last box has moved');
+		self::assertSame('picture bytes', $round->getItemData($round->getItem('hvc1')));
+		self::assertSame('the grid', $round->getItemData($round->getItem('grid')));
+		self::assertNotNull($round->getEXIF(), 'the block is read where it was, behind the offset it had');
+
+		$report = BMFFFile::fromString($heif)->getUnreadData();
+		self::assertSame('1 item, 18 bytes: not an item this library knows', $report['items of unknown purpose']);
+		// The property an item cannot be read without is kept, whatever it is.
+		self::assertStringStartsWith('1 property, ', $report['item properties of unknown purpose']);
+		// What follows an entry's strings, and the text of the entry that repeats an id.
+		self::assertStringStartsWith('2 runs, ', $report['item entries that hold more than they describe']);
+		self::assertSame('1 run, 14 bytes: what an Exif item holds between its offset and the block', $report['bytes before the Exif block']);
+		self::assertStringStartsWith('1 run, 14 bytes: ', $report['media data no item names']);
+		self::assertSame('15 bytes that are no box', $report['data after the last box']);
+	}
+
+	public function testEveryBoxOfAMovieIsOneItsPlaceHas()
+	{
+		// A box is known by where it lies: a movie has one movie box and each holder one
+		// user data box, a track has no box of a vendor's, padding holds nothing, and a
+		// box of boxes ends with its last box.
+		$box = [ContainerFixtures::class, 'box'];
+		$full = [ContainerFixtures::class, 'fullBox'];
+		$atom = [ContainerFixtures::class, 'userDataAtom'];
+		$handler = static fn (string $type): string => $box('hdlr', str_repeat("\0", 8) . $type . str_repeat("\0", 13));
+		$tag = static fn (string $key, string $text): string => $box($key, $box('data', pack('NN', 1, 0) . $text));
+		$movie = $box('ftyp', 'isom' . pack('N', 0) . 'isommp41')
+			. $box('pdin', "\0\0\0\0" . 'SECRET-notrates')
+			. $box('wide', 'SECRET-wide')
+			. $box('moov', $box('mvhd', str_repeat("\0", 100))
+				. $box('vndr', 'SECRET-moovbox')
+				. $box('trak', $box('tkhd', str_repeat("\0", 84)) . $box('vndr', 'SECRET-trakbox')
+					. $box('mdia', $box('uuid', str_repeat("\x77", 16) . 'SECRET-mdiauuid')))
+				. $box('udta', $atom("\xA9nam", 'a title')
+					. $full('meta', $handler('mdir') . $box('ilst', $tag("\xA9cmt", 'a comment')) . $box('xml ', 'SECRET-udtametaxml')))
+				. $box('udta', $atom("\xA9xyz", 'SECRET-secondudta'))
+				. 'SECRET-moovtail')
+			. $box('mdat', str_repeat("\x11", 32))
+			. $box('moov', $box('mvhd', str_repeat("\0", 100)) . $box('udta', $atom("\xA9nam", 'SECRET-secondmoov')))
+			. 'SECRET-toptail';
+
+		$unknown = PrivacyCategory::UnknownBlock;
+		$round = $this->assertUnread($movie, [
+			'boxes after the first of their kind' => PrivacyCategory::UnreadCarrier,
+			'free space that holds data' => $unknown,
+			'boxes of unknown purpose' => $unknown,
+			'uuid boxes of unknown purpose' => $unknown,
+			'bytes in a box that are no box' => $unknown,
+			'data after the last box' => PrivacyCategory::TrailingData,
+		]);
+		self::assertSame(strlen($movie) - strlen('SECRET-toptail'), strlen($round->toBinary()), 'the media has not moved');
+		self::assertSame(strpos($movie, str_repeat("\x11", 32)), strpos($round->toBinary(), str_repeat("\x11", 32)));
+		$report = BMFFFile::fromString($movie)->getUnreadData();
+		// The second user data box of the movie, and the second movie box.
+		self::assertStringStartsWith('2 boxes, ', $report['boxes after the first of their kind']);
+		// A vendor's box in the movie and in the track, one in the metadata of the user data, and rates that are none.
+		self::assertStringStartsWith('4 boxes, ', $report['boxes of unknown purpose']);
+		self::assertStringStartsWith('1 box, 15 bytes: ', $report['bytes in a box that are no box']);
+
+		// A list of tags outside the movie's own user data is scrubbed by the same keys.
+		$tagged = $box('ftyp', 'isom' . pack('N', 0) . 'isommp41')
+			. $box('moov', $box('mvhd', str_repeat("\0", 100))
+				. $box('trak', $box('tkhd', str_repeat("\0", 84)) . $full('meta', $handler('mdir') . $box('ilst', $tag("\xA9xyz", 'SECRET-tracktag') . $tag('zzzz', 'SECRET-unknowntag')))))
+			. $full('meta', $handler('mdir') . $box('ilst', $tag("\xA9xyz", 'SECRET-toptag') . $tag("\xA9nam", 'a title')))
+			. $box('mdat', str_repeat("\x11", 32));
+		$file = BMFFFile::fromString($tagged);
+		self::assertSame(['user data of unknown purpose'], array_keys($file->getUnreadData()));
+		self::assertSame(2, $file->clearPrivateData(PrivacyCategory::Location));
+		$out = $file->toBinary();
+		self::assertSame(strlen($tagged), strlen($out));
+		self::assertStringNotContainsString('SECRET-toptag', $out);
+		self::assertStringNotContainsString('SECRET-tracktag', $out);
+		self::assertStringContainsString('a title', $out);
+		$this->assertUnread($tagged, ['user data of unknown purpose' => $unknown]);
 	}
 
 	public function testAJpegThumbnailInAJfxxSegmentHasNoSizeLimit()

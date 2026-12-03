@@ -327,19 +327,20 @@ class ContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 	public function testJpegSetImageKeepsUnmodelledSegments()
 	{
-		// An APP14 Adobe segment is preserved but not modelled; replacing the pixels must
-		// not drop it.
+		// An application segment this class does not model is preserved; replacing the
+		// pixels must not drop it.  (Adobe's own APP14 is the one that goes: it says how
+		// the colors of the old scan were stored.)
 		$jpeg = JPEGImage::fromString($this->jpeg());
-		$adobe = "Adobe\x00d\x80\x00\x00\x00\x00\x00";
+		$vendor = "Vendor\x00d\x80\x00\x00\x00\x00\x00";
 		$segments = $jpeg->getSegments();
 		$reflection = new ReflectionMethod(JPEGImage::class, 'addSegment');
-		$reflection->invoke($jpeg, 0xEE, 'raw', $adobe);
+		$reflection->invoke($jpeg, 0xEE, 'raw', $vendor);
 		self::assertCount(count($segments) + 1, $jpeg->getSegments());
 
 		$jpeg->setImage($jpeg->getImage(), 85);
 		$markers = array_column($jpeg->getSegments(), 'marker');
 		self::assertContains(0xEE, $markers);
-		self::assertSame($adobe, $jpeg->getSegments()[array_search(0xEE, $markers, true)]['payload']);
+		self::assertSame($vendor, $jpeg->getSegments()[array_search(0xEE, $markers, true)]['payload']);
 	}
 
 	public function testJpegFromImage()
