@@ -73,7 +73,7 @@ class PNGImage extends ImageFile
 	 * profile is as often named for the screen it was measured on as for what it is.
 	 * @var array<string, string>
 	 */
-	protected const NamedChunks = [PNGChunkType::ICCProfile => self::ICCProfileName, PNGChunkType::SuggestedPalette => 'palette', 'pCAL' => 'calibration'];
+	protected const NamedChunks = [PNGChunkType::ICCProfile => self::ICCProfileName, PNGChunkType::SuggestedPalette => 'palette', PNGChunkType::PixelCalibration => 'calibration'];
 
 	/**
 	 * @var string The text-chunk keyword under which the Photoshop image-resource block
@@ -96,11 +96,34 @@ class PNGImage extends ImageFile
 	public const RawProfileKeywords = [self::IrbKeyword, self::IptcKeyword, 'Raw profile type icc', 'Raw profile type icm'];
 
 	/**
+	 * @var string[] The raw profile keywords another tool keeps the color profile under.
+	 *   The first chunk of each is the picture's, and is kept, where it holds a profile;
+	 *   what holds anything else is a carrier that is not read.
+	 */
+	public const ColorProfileKeywords = ['Raw profile type icc', 'Raw profile type icm'];
+
+	/**
 	 * @var array<string, string> The raw profile keywords another tool keeps an Exif block
 	 *   or an XMP packet under, each with the profile name written inside the chunk.  An
 	 *   `APP1` profile is a JPEG segment's payload, and holds either.
 	 */
 	public const CarrierProfiles = ['Raw profile type exif' => 'exif', 'Raw profile type APP1' => 'APP1', 'Raw profile type xmp' => 'xmp'];
+
+	/**
+	 * @var array<string, string> Every raw profile keyword whose first chunk is read or
+	 *   kept, with the name this class writes inside the chunk.
+	 */
+	protected const ProfileNames = [
+		self::IrbKeyword => '8bim', self::IptcKeyword => 'iptc', 'Raw profile type icc' => 'icc', 'Raw profile type icm' => 'icm',
+		'Raw profile type exif' => 'exif', 'Raw profile type APP1' => 'APP1', 'Raw profile type xmp' => 'xmp',
+	];
+
+	/**
+	 * @var string The names a raw profile is known to be given on the line that opens it,
+	 *   whatever its case: the name of its kind, or ImageMagick's older `generic profile`,
+	 *   alone or followed by the word.  Any other line is text of nobody's.
+	 */
+	protected const ProfileNamePattern = '/^(?:generic|exif|iptc|icc|icm|xmp|app1|8bim)(?: profile)?$/i';
 
 	/**
 	 * @var string[] The chunk types this class knows: the standard's, the animation's,
@@ -114,7 +137,123 @@ class PNGImage extends ImageFile
 		PNGChunkType::Transparency, PNGChunkType::PhysicalDimensions, PNGChunkType::SuggestedPalette,
 		PNGChunkType::ModificationTime, PNGChunkType::Text, PNGChunkType::CompressedText,
 		PNGChunkType::InternationalText, PNGChunkType::Exif, PNGChunkType::AnimationControl,
-		PNGChunkType::FrameControl, PNGChunkType::FrameData, 'oFFs', 'pCAL', 'sCAL', 'sTER',
+		PNGChunkType::FrameControl, PNGChunkType::FrameData, PNGChunkType::Offset, PNGChunkType::PixelCalibration,
+		PNGChunkType::PhysicalScale, PNGChunkType::Stereo, PNGChunkType::AppleOptimized,
+	];
+
+	/**
+	 * @var array<string, int> The most bytes each chunk that is kept as the picture's is
+	 *   defined to have.  What it holds up to there is numbers, and any number is one the
+	 *   picture may have; what it holds past there is defined by nobody, and a chunk is not
+	 *   kept whole for the sake of its type.  The palette and the three chunks that go by
+	 *   it have the lengths of the largest palette.
+	 */
+	protected const ChunkLengths = [
+		PNGChunkType::Header => 13, PNGChunkType::End => 0, PNGChunkType::Palette => 768,
+		PNGChunkType::Transparency => 256, PNGChunkType::Histogram => 512, PNGChunkType::BackgroundColor => 6,
+		PNGChunkType::SignificantBits => 4, PNGChunkType::Gamma => 4, PNGChunkType::Chromaticities => 32,
+		PNGChunkType::StandardRgb => 1, PNGChunkType::CodingIndependentCodePoints => 4,
+		PNGChunkType::MasteringDisplayColorVolume => 24, PNGChunkType::ContentLightLevel => 8,
+		PNGChunkType::PhysicalDimensions => 9, PNGChunkType::ModificationTime => 7,
+		PNGChunkType::AnimationControl => 8, PNGChunkType::FrameControl => 26, PNGChunkType::Offset => 9,
+		PNGChunkType::Stereo => 1, PNGChunkType::AppleOptimized => 4,
+	];
+
+	/**
+	 * @var string[] The known chunk types a file may hold more than one of.  One more of
+	 *   any other is a chunk no decoder goes by, and so a place for anything.
+	 */
+	protected const RepeatableChunks = [
+		PNGChunkType::ImageData, PNGChunkType::FrameControl, PNGChunkType::FrameData, PNGChunkType::SuggestedPalette,
+		PNGChunkType::Text, PNGChunkType::CompressedText, PNGChunkType::InternationalText, PNGChunkType::Exif,
+	];
+
+	/** @var string[] The chunk types that go by the palette, and so must follow it. */
+	protected const PaletteDependents = [PNGChunkType::BackgroundColor, PNGChunkType::Histogram, PNGChunkType::Transparency];
+
+	/**
+	 * @var array{0: string, 1: int, 2: string} What a text chunk under a keyword of no
+	 *   known purpose is to a report: the name of its kind, the flag, and what it is.
+	 */
+	protected const UnknownText = ['text chunks of unknown purpose', PrivacyCategory::UnknownBlock, 'text under a keyword this library does not know'];
+
+	/** @var string A number as a `pCAL` or an `sCAL` chunk writes one: ASCII floating point. */
+	protected const NumberPattern = '[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?';
+
+	/**
+	 * The keywords of text chunks, in lower case, and the {@see PrivacyCategory} flags each
+	 * falls under: the ones the PNG specification names, and the ones ImageMagick, ExifTool
+	 * and the tools that write a picture's making into its text are known to use for the
+	 * same facts.  A keyword is matched whatever its case, and one in another tool's
+	 * namespace (`exif:Make`, `Thumb::MTime`) also by the name after its last colon.  A
+	 * keyword that is not here and opens with none of {@see TextKeywordPrefixes} is text of
+	 * no known purpose: a scrub of one category cannot say it is not of that category, so
+	 * {@see getUnreadData()} reports it.
+	 * @var array<string, int>
+	 */
+	protected const TextKeywords = [
+		// The PNG specification's own.
+		'title' => PrivacyCategory::Description, 'description' => PrivacyCategory::Description,
+		'comment' => PrivacyCategory::Description, 'disclaimer' => PrivacyCategory::Description,
+		'warning' => PrivacyCategory::Description,
+		'author' => PrivacyCategory::Author, 'copyright' => PrivacyCategory::Author,
+		'software' => PrivacyCategory::Software,
+		'creation time' => PrivacyCategory::Timestamp,
+		'source' => PrivacyCategory::CameraModel | PrivacyCategory::Software,
+		// Who made it.
+		'artist' => PrivacyCategory::Author, 'creator' => PrivacyCategory::Author, 'rights' => PrivacyCategory::Author,
+		'credit' => PrivacyCategory::Author, 'byline' => PrivacyCategory::Author, 'by-line' => PrivacyCategory::Author,
+		'owner' => PrivacyCategory::Author, 'ownername' => PrivacyCategory::Author,
+		'cameraownername' => PrivacyCategory::Author, 'photographer' => PrivacyCategory::Author,
+		'copyrightnotice' => PrivacyCategory::Author, 'xpauthor' => PrivacyCategory::Author,
+		// With what.
+		'make' => PrivacyCategory::CameraModel, 'model' => PrivacyCategory::CameraModel,
+		'manufacturer' => PrivacyCategory::CameraModel, 'lens' => PrivacyCategory::CameraModel,
+		'lensmake' => PrivacyCategory::CameraModel, 'lensmodel' => PrivacyCategory::CameraModel,
+		'lensinfo' => PrivacyCategory::CameraModel, 'lensspecification' => PrivacyCategory::CameraModel,
+		'uniquecameramodel' => PrivacyCategory::CameraModel,
+		'serialnumber' => PrivacyCategory::SerialNumber, 'bodyserialnumber' => PrivacyCategory::SerialNumber,
+		'lensserialnumber' => PrivacyCategory::SerialNumber, 'cameraserialnumber' => PrivacyCategory::SerialNumber,
+		'imageuniqueid' => PrivacyCategory::SerialNumber, 'documentid' => PrivacyCategory::SerialNumber,
+		'instanceid' => PrivacyCategory::SerialNumber, 'originaldocumentid' => PrivacyCategory::SerialNumber,
+		'creatortool' => PrivacyCategory::Software, 'processingsoftware' => PrivacyCategory::Software,
+		'hostcomputer' => PrivacyCategory::Software, 'producer' => PrivacyCategory::Software,
+		'generator' => PrivacyCategory::Software,
+		// What a picture generator was asked for, and by what it was made.
+		'parameters' => PrivacyCategory::Software | PrivacyCategory::Description,
+		'prompt' => PrivacyCategory::Software | PrivacyCategory::Description,
+		'workflow' => PrivacyCategory::Software | PrivacyCategory::Description,
+		// When.
+		'create-date' => PrivacyCategory::Timestamp, 'modify-date' => PrivacyCategory::Timestamp,
+		'createdate' => PrivacyCategory::Timestamp, 'modifydate' => PrivacyCategory::Timestamp,
+		'metadatadate' => PrivacyCategory::Timestamp, 'creationdate' => PrivacyCategory::Timestamp,
+		'creationtime' => PrivacyCategory::Timestamp, 'moddate' => PrivacyCategory::Timestamp,
+		'date' => PrivacyCategory::Timestamp, 'timestamp' => PrivacyCategory::Timestamp,
+		'time stamp' => PrivacyCategory::Timestamp, 'mtime' => PrivacyCategory::Timestamp,
+		// Where.
+		'location' => PrivacyCategory::Location, 'sublocation' => PrivacyCategory::Location,
+		'city' => PrivacyCategory::Location, 'state' => PrivacyCategory::Location, 'country' => PrivacyCategory::Location,
+		// What it is of.
+		'label' => PrivacyCategory::Description, 'caption' => PrivacyCategory::Description,
+		'subject' => PrivacyCategory::Description, 'keywords' => PrivacyCategory::Description,
+		'headline' => PrivacyCategory::Description, 'collection' => PrivacyCategory::Description,
+		'document' => PrivacyCategory::Description, 'documentname' => PrivacyCategory::Description,
+		'pagename' => PrivacyCategory::Description, 'imagedescription' => PrivacyCategory::Description,
+		'usercomment' => PrivacyCategory::Description, 'url' => PrivacyCategory::Description,
+		'uri' => PrivacyCategory::Description, 'xptitle' => PrivacyCategory::Description,
+		'xpcomment' => PrivacyCategory::Description, 'xpkeywords' => PrivacyCategory::Description,
+		'xpsubject' => PrivacyCategory::Description,
+	];
+
+	/**
+	 * @var array<string, int> The openings of text-chunk keywords, in lower case, that say
+	 *   what the text is by themselves: ImageMagick's `date:create` and its kin, the Exif
+	 *   names of a time, and every name of a position.
+	 */
+	protected const TextKeywordPrefixes = [
+		'date:' => PrivacyCategory::Timestamp, 'datetime' => PrivacyCategory::Timestamp,
+		'subsectime' => PrivacyCategory::Timestamp, 'offsettime' => PrivacyCategory::Timestamp,
+		'gps' => PrivacyCategory::Location,
 	];
 
 	/**
@@ -131,6 +270,24 @@ class PNGImage extends ImageFile
 	 *   (`static::`), so a subclass that states its own is held to that instead.
 	 */
 	public const MaxInflatedSize = 0x1000000;
+
+	/**
+	 * @var int The bytes of a compressed stream handed to zlib at a time.  Deflate gives
+	 *   back at most 1032 bytes for one, so this is also what bounds how far past a
+	 *   ceiling a stream is inflated before it is refused: two mebibytes, whatever the
+	 *   ceiling.
+	 */
+	protected const InflateStep = 2048;
+
+	/**
+	 * @var int The most bytes of picture the image data is inflated to, discarding them,
+	 *   to find where it ends: 1 GiB across the image data and every frame of an
+	 *   animation.  Deflate inflates a thousandfold, so the work a file can ask for is
+	 *   bounded by this and not by its length.  The data of a picture with more in it is
+	 *   not measured, and {@see getUnreadData()} says so.  A subclass names a higher number
+	 *   here to have more measured.
+	 */
+	public const MaxMeasuredImageData = 0x40000000;
 
 	/** @var ?int The inflation ceiling set at run time, or null for the budget's. */
 	private static ?int $_maxInflatedSize = null;
@@ -179,6 +336,30 @@ class PNGImage extends ImageFile
 	private array $_damaged = [];
 
 	/**
+	 * @var array<int, array<string, mixed>> What has been worked out of a chunk, by the id
+	 *   of its object: whether it decodes, what lies in it beside what it is for, what it
+	 *   reads as, and the bytes it decodes to where they are read again and again.  Each
+	 *   record names the chunk's type, its data and the inflation ceiling it was made
+	 *   under, and is discarded when any of the three is no longer so.
+	 */
+	private array $_facts = [];
+
+	/**
+	 * @var ?array{0: array<int, mixed>, 1: array{0: array<int, int>, 1: ?string}} Where the
+	 *   image data ends, as it was last measured, with the chunks it was measured from.
+	 */
+	private ?array $_measured = null;
+
+	/** @var int The bytes of the stream last inflated that were the stream. */
+	private int $_inflateRead = 0;
+
+	/** @var ?int The flags of the scrub or the report in hand, or null outside one. */
+	private ?int $_asked = null;
+
+	/** @var bool Whether a scrub is in hand, whose carriers are written back where they lay. */
+	private bool $_cleaning = false;
+
+	/**
 	 * Returns the format name.
 	 * @return string Always 'PNG'.
 	 */
@@ -198,29 +379,49 @@ class PNGImage extends ImageFile
 	}
 
 	/**
-	 * Returns the XMP packet text of the `iTXt` chunk keyed {@see XmpKeyword}.
+	 * Returns the XMP packet text: that of the first text chunk keyed {@see XmpKeyword}
+	 * that decodes or, in a file with none, of the first raw profile that holds a packet.
 	 * @return ?string The packet text, or null when absent.
 	 */
 	public function getXmpText(): ?string
 	{
-		$index = $this->getReadProfile('XMP');
-		return $index === null ? $this->getTextChunk(self::XmpKeyword) : $this->findCarrierProfiles()[$index][1];
+		$place = $this->findPlaces()['XMP'];
+		return $place === null ? null : $this->carrierBytes($this->_chunks[$place]);
 	}
 
 	/**
-	 * Sets (or removes, when null) the XMP packet, written as the uncompressed `iTXt`
-	 * chunk the XMP specification requires, placed before the image data.
+	 * Sets (or removes, when null) the XMP packet, written as the `iTXt` chunk the XMP
+	 * specification asks for, in the place of the chunk the packet was read from or, in a
+	 * file that had none, before the image data.  The chunk is uncompressed, as the
+	 * specification has it, unless the packet was read from a compressed one: a packet is
+	 * mostly padding, and written plain a file of a few kilobytes otherwise became one of
+	 * megabytes for having been scrubbed.  Every other chunk that holds a packet goes, so
+	 * that the file is left with no copy to disagree with this one.
 	 * @param ?string $xmp The packet text, or null to drop the chunk.
 	 */
 	public function setXmpText(?string $xmp): void
 	{
+		$places = $this->findPlaces();
+		$compressed = $places['XMP'] !== null && $this->carrierFacts($this->_chunks[$places['XMP']])[1];
+		// Built before anything goes, so a refusal leaves the file as it was.
+		$chunk = $xmp === null ? null : $this->packetChunk($xmp, $compressed);
 		$this->removeCarrierProfiles('XMP');
-		$this->removeTextChunk(self::XmpKeyword);
-		if ($xmp === null) {
-			return;
-		}
-		$payload = self::XmpKeyword . "\0" . "\x00\x00" . "\0" . "\0" . $xmp;
-		$this->addChunk(new (static::ChunkClass)(PNGChunkType::InternationalText, strlen($payload), 0, $payload));
+		$this->replaceChunks(static fn (ImageChunk $c): bool => self::keywordOf($c) === self::XmpKeyword, $chunk);
+	}
+
+	/**
+	 * Builds the `iTXt` chunk of an XMP packet.
+	 * @param string $xmp The packet text.
+	 * @param bool $compressed Whether the text is deflated.
+	 * @throws \RuntimeException When the text is to be deflated and ext-zlib is not loaded.
+	 * @return ImageChunk The chunk.
+	 */
+	protected function packetChunk(string $xmp, bool $compressed): ImageChunk
+	{
+		// The keyword, the compression flag and method, an empty language tag and an empty
+		// translated keyword.
+		$payload = self::XmpKeyword . "\0" . ($compressed ? "\x01" : "\x00") . "\x00" . "\0" . "\0" . ($compressed ? $this->deflate($xmp) : $xmp);
+		return new (static::ChunkClass)(PNGChunkType::InternationalText, strlen($payload), 0, $payload);
 	}
 
 	/**
@@ -281,10 +482,11 @@ class PNGImage extends ImageFile
 	{
 		foreach ($chunks as $chunk) {
 			if (!$chunk instanceof ImageChunk) {
-				throw new \InvalidArgumentException(sprintf('A PNG chunk list holds a %s; every entry must be a TImageChunk.', get_debug_type($chunk)));
+				throw new \InvalidArgumentException(sprintf('A PNG chunk list holds a %s; every entry must be an ImageChunk.', get_debug_type($chunk)));
 			}
 		}
 		$this->_chunks = array_values($chunks);
+		$this->forgetFacts();
 	}
 
 	/**
@@ -299,6 +501,7 @@ class PNGImage extends ImageFile
 		foreach ($this->_chunks as $i => $existing) {
 			if ($existing->getType() === $chunk->getType()) {
 				$this->_chunks[$i] = $chunk;
+				$this->forgetFacts();
 				return;
 			}
 		}
@@ -307,23 +510,41 @@ class PNGImage extends ImageFile
 
 	/**
 	 * Inserts a chunk at its {@see ChunkOrder} position even when one of the same type is
-	 * present, for the types PNG allows more than once (IDAT and the text chunks).
+	 * present, for the types PNG allows more than once (IDAT and the text chunks): before
+	 * the first chunk that ranks with it or after it.  A chunk that goes by the palette
+	 * ({@see PaletteDependents}) is looked a place for after the palette only: a text
+	 * chunk ranks after all three and may stand before the palette, and placed before
+	 * that text the chunk came before the palette it must follow.
 	 * @param ImageChunk $chunk The chunk.
 	 */
 	public function addChunk(ImageChunk $chunk): void
 	{
-		$rank = array_search($chunk->getType(), self::ChunkOrder, true);
-		if ($rank === false) {
-			$rank = (int) array_search(PNGChunkType::End, self::ChunkOrder, true);
+		$rank = self::rankOf($chunk->getType()) ?? self::rankOf(PNGChunkType::End);
+		$floor = 0;
+		foreach (in_array($chunk->getType(), self::PaletteDependents, true) ? $this->_chunks : [] as $i => $existing) {
+			if ($existing->getType() === PNGChunkType::Palette) {
+				$floor = $i + 1;
+			}
 		}
 		foreach ($this->_chunks as $i => $existing) {
-			$existingRank = array_search($existing->getType(), self::ChunkOrder, true);
-			if ($existingRank !== false && $existingRank >= $rank) {
+			$existingRank = self::rankOf($existing->getType());
+			if ($i >= $floor && $existingRank !== null && $existingRank >= $rank) {
 				array_splice($this->_chunks, $i, 0, [$chunk]);
 				return;
 			}
 		}
 		$this->_chunks[] = $chunk;
+	}
+
+	/**
+	 * Returns where a chunk type stands in {@see ChunkOrder}.
+	 * @param string $type The four-character chunk type.
+	 * @return ?int The rank, or null for a type the ordering does not name.
+	 */
+	private static function rankOf(string $type): ?int
+	{
+		$rank = array_search($type, self::ChunkOrder, true);
+		return $rank === false ? null : $rank;
 	}
 
 	/**
@@ -335,7 +556,61 @@ class PNGImage extends ImageFile
 	{
 		$before = count($this->_chunks);
 		$this->_chunks = array_values(array_filter($this->_chunks, fn (ImageChunk $c): bool => $c->getType() !== $type));
+		$this->forgetFacts();
 		return count($this->_chunks) !== $before;
+	}
+
+	/**
+	 * Puts a chunk where the first of the chunks a test picks stands, and removes the
+	 * others it picks: how a carrier is written so that the file holds it once, in the
+	 * place it was read from.  Where the test picks none the chunk is placed by
+	 * {@see ChunkOrder}.
+	 * @param \Closure $picks Says of a chunk whether it is one of those replaced.
+	 * @param ?ImageChunk $chunk The chunk, or null to remove every chunk picked.
+	 */
+	private function replaceChunks(\Closure $picks, ?ImageChunk $chunk): void
+	{
+		$kept = [];
+		$placed = $chunk === null;
+		foreach ($this->_chunks as $existing) {
+			if (!$picks($existing)) {
+				$kept[] = $existing;
+			} elseif (!$placed) {
+				$kept[] = $chunk;
+				$placed = true;
+			}
+		}
+		$this->_chunks = $kept;
+		if (!$placed) {
+			$this->addChunk($chunk);
+		}
+		$this->forgetFacts();
+	}
+
+	/**
+	 * Removes chunks by their places and, where animation chunks went with them, numbers
+	 * the ones that stay again: a decoder checks that the sequence numbers of the frame
+	 * controls and the frame data run on without a gap.
+	 * @param int[] $places The places of the chunks to remove.
+	 */
+	private function dropChunks(array $places): void
+	{
+		$renumber = false;
+		foreach ($places as $place) {
+			$renumber = $renumber || in_array($this->_chunks[$place]->getType(), [PNGChunkType::FrameControl, PNGChunkType::FrameData], true);
+			unset($this->_chunks[$place]);
+		}
+		$this->_chunks = array_values($this->_chunks);
+		$sequence = 0;
+		foreach ($renumber ? $this->_chunks : [] as $chunk) {
+			if (in_array($chunk->getType(), [PNGChunkType::FrameControl, PNGChunkType::FrameData], true)) {
+				$number = pack('N', $sequence++);
+				if (!str_starts_with($chunk->getData(), $number)) {
+					$chunk->setData($number . substr($chunk->getData(), 4));
+				}
+			}
+		}
+		$this->forgetFacts();
 	}
 
 	/**
@@ -344,34 +619,51 @@ class PNGImage extends ImageFile
 	 */
 	public function getICCProfile(): ?string
 	{
-		$payload = $this->getChunk(PNGChunkType::ICCProfile)?->getData();
-		if ($payload === null) {
-			return null;
-		}
-		$nul = strpos($payload, "\x00");
-		if ($nul === false || $nul + 2 > strlen($payload)) {
-			return null;
-		}
-		$profile = $this->inflate(substr($payload, $nul + 2));   // skip the name, NUL, and method byte
+		$chunk = $this->getChunk(PNGChunkType::ICCProfile);
+		$profile = $chunk === null ? false : $this->inflateProfile($chunk);
 		return $profile === false ? null : $profile;
 	}
 
 	/**
+	 * Inflates the profile of an `iCCP` chunk: a name, a NUL, the compression method, then
+	 * the zlib stream.
+	 * @param ImageChunk $chunk The chunk.
+	 * @return false|string The profile, or false when the chunk does not hold one that inflates.
+	 */
+	private function inflateProfile(ImageChunk $chunk): false|string
+	{
+		$payload = $chunk->getData();
+		$nul = strpos($payload, "\x00");
+		if ($nul === false || $nul + 2 > strlen($payload)) {
+			return false;
+		}
+		return $this->inflate(substr($payload, $nul + 2));   // skip the name, NUL, and method byte
+	}
+
+	/**
 	 * Sets (or removes, when null) the ICC color profile, written as the deflated `iCCP`
-	 * chunk before any palette or image data.
+	 * chunk before any palette or image data, in the place of the one the file had.  A
+	 * second `iCCP` chunk and the raw profiles another tool keeps a color profile in
+	 * ({@see ColorProfileKeywords}) go, so that the file holds no profile to disagree with
+	 * this one.
 	 * @param ?string $profile The ICC profile bytes, or null to drop the chunk.
+	 * @throws \RuntimeException When ext-zlib is not loaded.
 	 */
 	public function setICCProfile(?string $profile): void
 	{
-		if ($profile === null) {
-			$this->removeChunk(PNGChunkType::ICCProfile);
-			return;
+		$chunk = null;
+		if ($profile !== null) {
+			// Deflated before anything goes, so a refusal leaves the file as it was.
+			$payload = self::ICCProfileName . "\x00" . "\x00" . $this->deflate($profile);
+			$chunk = new (static::ChunkClass)(PNGChunkType::ICCProfile, strlen($payload), 0, $payload);
+			// A file holds a profile or the statement that it is sRGB, never both: the profile
+			// is what a decoder goes by, so the statement would at best repeat it.
+			$this->removeChunk(PNGChunkType::StandardRgb);
 		}
-		$payload = self::ICCProfileName . "\x00" . "\x00" . $this->deflate($profile);
-		$this->setChunk(new (static::ChunkClass)(PNGChunkType::ICCProfile, strlen($payload), 0, $payload));
-		// A file holds a profile or the statement that it is sRGB, never both: the profile
-		// is what a decoder goes by, so the statement would at best repeat it.
-		$this->removeChunk(PNGChunkType::StandardRgb);
+		foreach (self::ColorProfileKeywords as $keyword) {
+			$this->removeTextChunk($keyword);
+		}
+		$this->replaceChunks(static fn (ImageChunk $c): bool => $c->getType() === PNGChunkType::ICCProfile, $chunk);
 	}
 
 	/**
@@ -413,21 +705,27 @@ class PNGImage extends ImageFile
 	}
 
 	/**
-	 * Returns the EXIF metadata of the `eXIf` chunk, whose payload is bare TIFF bytes
-	 * (PNG carries no `Exif\0\0` segment signature).
+	 * Returns the EXIF metadata of the first `eXIf` chunk, whose payload is bare TIFF bytes
+	 * (PNG carries no `Exif\0\0` segment signature), or, in a file whose first holds
+	 * nothing or that has none, of the first raw profile that holds an Exif block.
 	 * @return ?\Belisoful\Image\Meta\EXIF The EXIF, or null when absent or unparsable.
 	 */
 	public function getEXIF(): ?\Belisoful\Image\Meta\EXIF
 	{
-		$index = $this->getReadProfile('Exif');
-		$data = $index === null ? (string) $this->getChunk(PNGChunkType::Exif)?->getData() : $this->findCarrierProfiles()[$index][1];
-		if ($data === '') {
+		$place = $this->findPlaces()['Exif'];
+		if ($place === null) {
 			return null;
 		}
+		$chunk = $this->_chunks[$place];
+		$data = (string) $this->carrierBytes($chunk);
+		$exif = null;
 		try {
 			// Some writers put the signature of a JPEG segment before the TIFF structure.
 			$exif = static::ExifClass::fromSegment($data) ?: static::ExifClass::fromTiffString($data);
 		} catch (\RuntimeException $e) {
+		}
+		$this->_facts[$this->touch($chunk)]['reads']['Exif'] = $exif !== null;
+		if ($exif === null) {
 			return null;
 		}
 		$exif->setSignature('');
@@ -436,39 +734,51 @@ class PNGImage extends ImageFile
 	}
 
 	/**
-	 * Sets (or removes, when null) the EXIF metadata as an `eXIf` chunk.
+	 * Sets (or removes, when null) the EXIF metadata as an `eXIf` chunk, in the place of
+	 * the first the file has.  The raw profiles that hold an Exif block go, and so does
+	 * every other `eXIf` chunk: left as it was, a second one still said what this one no
+	 * longer does.  A scrub is the exception, which has cleaned each of those where it
+	 * lay and writes this one back beside them: only the profile this block was read
+	 * from goes, the chunk taking its place.
 	 * @param ?\Belisoful\Image\Meta\EXIF $exif The EXIF, or null to drop the chunk.
 	 */
 	public function setEXIF(?\Belisoful\Image\Meta\EXIF $exif): void
 	{
-		$this->removeCarrierProfiles('Exif');
-		if ($exif === null) {
-			$this->removeChunk(PNGChunkType::Exif);
+		$chunk = null;
+		if ($exif !== null) {
+			$exif->setSignature('');   // the chunk holds no segment signature
+			$data = $exif->toBinary();
+			$chunk = new (static::ChunkClass)(PNGChunkType::Exif, strlen($data), 0, $data);
+		}
+		if ($this->_cleaning && $chunk !== null) {
+			$place = $this->findPlaces()['Exif'];
+			if ($place !== null && $this->_chunks[$place]->getType() !== PNGChunkType::Exif) {
+				$this->swapChunk($this->_chunks[$place], null);
+			}
+			$this->setChunk($chunk);
 			return;
 		}
-		$exif->setSignature('');   // the chunk holds no segment signature
-		$data = $exif->toBinary();
-		$this->setChunk(new (static::ChunkClass)(PNGChunkType::Exif, strlen($data), 0, $data));
+		$this->removeCarrierProfiles('Exif');
+		$this->replaceChunks(static fn (ImageChunk $c): bool => $c->getType() === PNGChunkType::Exif, $chunk);
 	}
 
 	/**
 	 * Returns the Photoshop image-resource block carried in the {@see IrbKeyword} text
-	 * chunk.  Where the file has no such chunk, a block that ImageMagick left under the
-	 * {@see IptcKeyword} — which is where it puts the one it takes from a JPEG — is the
-	 * file's.
+	 * chunk.  Where the file has no such chunk that decodes, a block that ImageMagick left
+	 * under the {@see IptcKeyword} — which is where it puts the one it takes from a JPEG —
+	 * is the file's.
 	 * @return ?PhotoshopIRB The resource block, or null when absent or undecodable.
 	 */
 	public function getPhotoshopIRB(): ?PhotoshopIRB
 	{
-		if ($this->getTextChunkIndex(self::IrbKeyword) === null) {
+		$place = $this->findFirst(self::IrbKeyword)[self::IrbKeyword] ?? null;
+		if ($place === null) {
 			$profile = $this->readIptcProfile();
 			return $profile !== null && $profile[1] instanceof PhotoshopIRB ? $profile[1] : null;
 		}
-		$data = $this->getRawProfile(self::IrbKeyword);
-		if ($data === null) {
-			return null;
-		}
-		$irb = static::IrbClass::parse($data);
+		$chunk = $this->_chunks[$place];
+		$irb = static::IrbClass::parse((string) $this->carrierValue($chunk, true));
+		$this->_facts[$this->touch($chunk)]['reads']['Photoshop'] = $irb !== false;
 		return $irb === false ? null : $irb;
 	}
 
@@ -476,15 +786,35 @@ class PNGImage extends ImageFile
 	 * Sets (or removes, when null) the Photoshop image-resource block, written as the
 	 * hex-encoded {@see IrbKeyword} text chunk ImageMagick and ExifTool interoperate on.
 	 * @param ?PhotoshopIRB $irb The resource block, or null to drop it.
+	 * @throws \RuntimeException When the chunk is to be deflated and ext-zlib is not loaded.
 	 */
 	public function setPhotoshopIRB(?PhotoshopIRB $irb): void
 	{
-		if ($this->getTextChunkIndex(self::IrbKeyword) === null && $this->getPhotoshopIRB() !== null) {
-			// The block was read from the other keyword: written under its own, it is not
-			// left there as well.
-			$this->setRawProfile(self::IptcKeyword, 'iptc', null);
-		}
-		$this->setRawProfile(self::IrbKeyword, '8bim', $irb?->toBinary());
+		$this->writeResourceBlock($irb, false);
+	}
+
+	/**
+	 * Writes (or removes, when null) the {@see IrbKeyword} chunk, in the place and the
+	 * form of the one the file has, or of the {@see IptcKeyword} profile it takes the
+	 * place of: deflated as that was, and deflated where it takes the place of neither.
+	 * The new chunk is built before any other goes, so a write that is refused -- one that
+	 * has to deflate where ext-zlib is not loaded -- leaves the file as it was.
+	 * @param ?PhotoshopIRB $irb The resource block, or null to drop it.
+	 * @param bool $dropProfile Whether the {@see IptcKeyword} profile goes whatever it holds.
+	 * @throws \RuntimeException When the chunk is to be deflated and ext-zlib is not loaded.
+	 */
+	private function writeResourceBlock(?PhotoshopIRB $irb, bool $dropProfile): void
+	{
+		$first = $this->findFirst();
+		$own = $first[self::IrbKeyword] ?? null;
+		$other = $first[self::IptcKeyword] ?? null;
+		// A block read from the other keyword is written under its own, and not left there.
+		$dropProfile = $dropProfile || ($own === null && $this->getPhotoshopIRB() !== null);
+		$form = $own ?? ($dropProfile ? $other : null);
+		$chunk = $irb === null ? null : $this->rawProfileChunk(self::IrbKeyword, '8bim', $irb->toBinary(), $form === null || $this->carrierFacts($this->_chunks[$form])[1]);
+		// Where the first of the chunks it takes the place of stood.
+		$replaced = $dropProfile ? [self::IrbKeyword, self::IptcKeyword] : [self::IrbKeyword];
+		$this->replaceChunks(static fn (ImageChunk $c): bool => in_array(self::keywordOf($c), $replaced, true), $chunk);
 	}
 
 	/**
@@ -497,29 +827,22 @@ class PNGImage extends ImageFile
 	 */
 	protected function readIptcProfile(): ?array
 	{
-		$bytes = $this->getRawProfile(self::IptcKeyword);
-		foreach ($bytes === null ? [] : ['Photoshop', 'IPTC'] as $kind) {
+		$place = $this->findFirst(self::IptcKeyword)[self::IptcKeyword] ?? null;
+		if ($place === null) {
+			return null;
+		}
+		$chunk = $this->_chunks[$place];
+		$bytes = (string) $this->carrierValue($chunk, true);
+		$found = null;
+		foreach (['Photoshop', 'IPTC'] as $kind) {
 			$carrier = $this->readFurtherCarrier($kind, $bytes);
 			if ($carrier instanceof PhotoshopIRB || $carrier instanceof IPTC) {
-				return [$kind, $carrier, $bytes];
+				$found = [$kind, $carrier, $bytes];
+				break;
 			}
 		}
-		return null;
-	}
-
-	/**
-	 * Says whether the {@see IptcKeyword} profile is where an accessor reads from: a
-	 * resource block in a file with no {@see IrbKeyword} chunk, or a record set in a
-	 * file whose resource block holds none.  Otherwise it is one more copy beside the
-	 * one that is read.
-	 * @param string $kind What the profile holds, `IPTC` or `Photoshop`.
-	 * @return bool Whether the profile is the copy that is read.
-	 */
-	protected function getIsIptcProfileRead(string $kind): bool
-	{
-		return $kind === 'Photoshop'
-			? $this->getTextChunkIndex(self::IrbKeyword) === null
-			: $this->getPhotoshopIRB()?->getIPTC() === null;
+		$this->_facts[$this->touch($chunk)]['iptc'] = $found[0] ?? '';
+		return $found;
 	}
 
 	/**
@@ -541,135 +864,92 @@ class PNGImage extends ImageFile
 	 * Sets (or removes, when null) the IPTC record set, stored inside the Photoshop
 	 * resource block of the {@see IrbKeyword} chunk — PNG defines no IPTC chunk of its
 	 * own, and this is the form ImageMagick, Photoshop, and ExifTool exchange.  Any bare
-	 * {@see IptcKeyword} block is dropped so the two cannot disagree.
+	 * {@see IptcKeyword} block is dropped so the two cannot disagree, once the chunk that
+	 * takes its place is made: a write that is refused leaves both as they were.
 	 * @param ?IPTC $iptc The IPTC record set, or null to drop it.
+	 * @throws \RuntimeException When the chunk is to be deflated and ext-zlib is not loaded.
 	 */
 	public function setIPTC(?IPTC $iptc): void
 	{
 		$irb = $this->getPhotoshopIRB();   // before the profile goes: the block may be read from it
-		$this->setRawProfile(self::IptcKeyword, 'iptc', null);
 		if ($iptc === null) {
-			if ($irb === null) {
-				return;
-			}
-			$irb->setIPTC(null);
-			$this->setPhotoshopIRB($irb->getResources() === [] ? null : $irb);
+			$irb?->setIPTC(null);
+			$this->writeResourceBlock($irb === null || $irb->getResources() === [] ? null : $irb, true);
 			return;
 		}
 		$irb ??= new (static::IrbClass)();
 		$irb->setIPTC($iptc);
-		$this->setPhotoshopIRB($irb);
+		$this->writeResourceBlock($irb, true);
 	}
 
 	/**
-	 * Decodes a `Raw profile type <name>` text chunk: a newline, the profile name, a
-	 * newline, the byte count, a newline, then the bytes in hexadecimal.  The hexadecimal
-	 * is read tolerantly — any line breaking or padding a writer chose is ignored.
+	 * Decodes a `Raw profile type <name>` text chunk, the first of its keyword that
+	 * decodes: a newline, the profile name, a newline, the byte count, a newline, then the
+	 * bytes in hexadecimal.  The hexadecimal is read tolerantly — any line breaking or
+	 * padding a writer chose is ignored.
 	 * @param string $keyword The text-chunk keyword.
 	 * @return ?string The profile bytes, or null when the chunk is absent or malformed.
 	 */
 	protected function getRawProfile(string $keyword): ?string
 	{
-		$text = $this->getTextChunk($keyword);
-		if ($text === null) {
-			return null;
-		}
-		$parts = explode("\n", ltrim($text, "\n"), 3);
-		if (count($parts) < 3) {
-			return null;
-		}
-		$hex = preg_replace('/[^0-9A-Fa-f]/', '', $parts[2]) ?? '';
-		if ($hex === '' || strlen($hex) % 2 !== 0) {
-			return null;
-		}
-		$bytes = @hex2bin($hex);
-		return $bytes === false ? null : $bytes;
+		$place = $this->findFirst($keyword)[$keyword] ?? null;
+		return $place === null ? null : $this->carrierValue($this->_chunks[$place], true);
 	}
 
 	/**
-	 * Writes (or removes, when null) a `Raw profile type <name>` text chunk, deflated as
-	 * `zTXt` the way a profile-bearing chunk is normally stored.
-	 * @param string $keyword The text-chunk keyword.
-	 * @param string $name The profile name written in the payload.
-	 * @param ?string $bytes The profile bytes, or null to remove the chunk.
+	 * Decodes the text of a raw profile: the name line, the length line, and the bytes in
+	 * hexadecimal, read a window at a time so that the text is not held twice more while
+	 * it is taken apart.
+	 * @param string $text The text of the chunk.
+	 * @return array{0: ?string, 1: int} The profile bytes, or null when the text is not a
+	 *   profile, and how many bytes of the text are no part of one: a name no tool gives a
+	 *   profile, a length that is not the profile's, and whatever among the hexadecimal
+	 *   is neither a digit nor white space.
 	 */
-	protected function setRawProfile(string $keyword, string $name, ?string $bytes): void
+	private static function readRawProfile(string $text): array
 	{
-		if ($bytes === null) {
-			$this->removeTextChunk($keyword);
-			return;
+		$start = strspn($text, "\n");
+		$name = strpos($text, "\n", $start);
+		$length = $name === false ? false : strpos($text, "\n", $name + 1);
+		if ($length === false) {
+			return [null, 0];
 		}
-		// Deflated before the old chunk goes, so a refusal leaves the file as it was.
-		$chunk = $this->rawProfileChunk($keyword, $name, $bytes);
-		$this->removeTextChunk($keyword);
-		$this->addChunk($chunk);
+		$bytes = '';
+		$odd = '';
+		$slack = 0;
+		for ($at = $length + 1, $end = strlen($text); $at < $end; $at += 0x10000) {
+			$window = substr($text, $at, 0x10000);
+			$slack += strlen((string) preg_replace('/[0-9A-Fa-f\s]+/', '', $window));
+			$hex = $odd . preg_replace('/[^0-9A-Fa-f]+/', '', $window);
+			$odd = strlen($hex) % 2 === 1 ? substr($hex, -1) : '';
+			$bytes .= hex2bin(substr($hex, 0, strlen($hex) - strlen($odd)));
+		}
+		if ($bytes === '' || $odd !== '') {
+			return [null, 0];
+		}
+		$named = substr($text, $start, $name - $start);
+		$stated = substr($text, $name + 1, $length - $name - 1);
+		$slack += preg_match(static::ProfileNamePattern, trim($named)) === 1 ? 0 : strlen($named);
+		$slack += trim($stated) === (string) strlen($bytes) ? 0 : strlen($stated);
+		return [$bytes, $slack];
 	}
 
 	/**
-	 * Builds a `Raw profile type <name>` text chunk, deflated as `zTXt`.
+	 * Builds a `Raw profile type <name>` text chunk: deflated as `zTXt`, the way a
+	 * profile-bearing chunk is normally stored, or plain as `tEXt`.
 	 * @param string $keyword The text-chunk keyword.
 	 * @param string $name The profile name written in the payload.
 	 * @param string $bytes The profile bytes.
+	 * @param bool $compressed Whether the text is deflated. Default true.
+	 * @throws \RuntimeException When the text is to be deflated and ext-zlib is not loaded.
 	 * @return ImageChunk The chunk.
 	 */
-	protected function rawProfileChunk(string $keyword, string $name, string $bytes): ImageChunk
+	protected function rawProfileChunk(string $keyword, string $name, string $bytes, bool $compressed = true): ImageChunk
 	{
 		$text = "\n" . $name . "\n" . sprintf('%8d', strlen($bytes)) . "\n"
 			. rtrim(chunk_split(bin2hex($bytes), 72, "\n"), "\n") . "\n";
-		$payload = $keyword . "\x00" . "\x00" . $this->deflate($text);
-		return new (static::ChunkClass)(PNGChunkType::CompressedText, strlen($payload), 0, $payload);
-	}
-
-	/**
-	 * Finds the raw profiles that hold an Exif block or an XMP packet the way another
-	 * tool keeps them ({@see CarrierProfiles}): the first chunk of each keyword.
-	 * @return array<int, array{0: string, 1: string, 2: string, 3: string}> By the place of
-	 *   each chunk: `Exif` or `XMP`, the bytes of the carrier, the identifier a JPEG
-	 *   segment puts before a packet where the profile has it, and the keyword.
-	 */
-	protected function findCarrierProfiles(): array
-	{
-		$profiles = [];
-		foreach (array_keys(self::CarrierProfiles) as $keyword) {
-			$bytes = $this->getRawProfile($keyword);
-			if ($bytes === null) {
-				continue;
-			}
-			$prefix = $keyword . "\0";
-			foreach ($this->_chunks as $index => $chunk) {
-				if (in_array($chunk->getType(), self::TextChunks, true) && str_starts_with($chunk->getData(), $prefix)) {
-					$identifier = str_starts_with($bytes, JPEGImage::XMP_IDENTIFIER) ? JPEGImage::XMP_IDENTIFIER : '';
-					$kind = $identifier !== '' || $keyword === 'Raw profile type xmp' ? 'XMP' : 'Exif';
-					$profiles[$index] = [$kind, substr($bytes, strlen($identifier)), $identifier, $keyword];
-					break;
-				}
-			}
-		}
-		ksort($profiles);
-		return $profiles;
-	}
-
-	/**
-	 * Returns the place of the raw profile a carrier is read from: the first that holds
-	 * one, in a file with no chunk of the standard's own for it.
-	 * @param string $kind `Exif` or `XMP`.
-	 * @return ?int The place of the chunk, or null when the standard's chunk is read or
-	 *   there is no such profile.
-	 */
-	protected function getReadProfile(string $kind): ?int
-	{
-		$standard = $kind === 'Exif'
-			? (string) $this->getChunk(PNGChunkType::Exif)?->getData() !== ''
-			: $this->getTextChunk(self::XmpKeyword) !== null;
-		if ($standard) {
-			return null;
-		}
-		foreach ($this->findCarrierProfiles() as $index => [$held]) {
-			if ($held === $kind) {
-				return $index;
-			}
-		}
-		return null;
+		$payload = $keyword . "\x00" . ($compressed ? "\x00" . $this->deflate($text) : $text);
+		return new (static::ChunkClass)($compressed ? PNGChunkType::CompressedText : PNGChunkType::Text, strlen($payload), 0, $payload);
 	}
 
 	/**
@@ -679,10 +959,15 @@ class PNGImage extends ImageFile
 	 */
 	protected function removeCarrierProfiles(string $kind): void
 	{
-		foreach ($this->findCarrierProfiles() as [$held, , , $keyword]) {
-			if ($held === $kind) {
-				$this->removeTextChunk($keyword);
+		$first = $this->findFirst();
+		$keywords = [];
+		foreach (array_intersect_key($first, self::CarrierProfiles) as $keyword => $place) {
+			if ($this->profileKind($this->_chunks[$place]) === $kind) {
+				$keywords[] = $keyword;
 			}
+		}
+		foreach ($keywords as $keyword) {
+			$this->removeTextChunk($keyword);
 		}
 	}
 
@@ -721,16 +1006,37 @@ class PNGImage extends ImageFile
 
 	/**
 	 * Inflates the zlib stream of a compressed chunk, to at most the
-	 * {@see getMaxInflatedSize() inflation ceiling}.
+	 * {@see getMaxInflatedSize() inflation ceiling}.  The stream is handed to zlib
+	 * {@see InflateStep} bytes at a time and given up the moment what it has inflated to
+	 * passes the ceiling: asked for the whole of it with the ceiling as a bound, zlib
+	 * inflated up to an eighth past that before it refused.  What follows the end of the
+	 * stream is not read, and is no part of what the chunk inflates to.
 	 * @param string $data The zlib stream.
 	 * @return false|string The inflated bytes, or false when they cannot be had: a corrupt
-	 *   stream, one that inflates past the ceiling, or no ext-zlib to inflate with.
+	 *   stream, one cut short, one that inflates past the ceiling, or no ext-zlib to
+	 *   inflate with.
 	 */
 	protected function inflate(string $data): false|string
 	{
-		// A length of zero would ask zlib for no ceiling at all.
+		$this->_inflateRead = 0;
 		$ceiling = static::getMaxInflatedSize();
-		return $ceiling > 0 && $this->hasZlib() ? @gzuncompress($data, $ceiling) : false;
+		if ($ceiling <= 0 || !$this->hasZlib()) {
+			return false;
+		}
+		$context = inflate_init(ZLIB_ENCODING_DEFLATE);
+		$inflated = '';
+		for ($at = 0, $length = strlen($data); $at < $length; $at += static::InflateStep) {
+			$piece = @inflate_add($context, substr($data, $at, static::InflateStep), ZLIB_SYNC_FLUSH);
+			if ($piece === false || strlen($inflated) + strlen($piece) > $ceiling) {
+				return false;
+			}
+			$inflated .= $piece;
+			if (inflate_get_status($context) === ZLIB_STREAM_END) {
+				$this->_inflateRead = inflate_get_read_len($context);
+				return $inflated;
+			}
+		}
+		return false;   // the stream ends before it says it does
 	}
 
 	/**
@@ -748,50 +1054,58 @@ class PNGImage extends ImageFile
 	}
 
 	/**
-	 * Returns the text of the first `tEXt`, `zTXt`, or `iTXt` chunk with a keyword,
-	 * inflating a compressed one.
-	 * @param string $keyword The chunk keyword.
-	 * @return ?string The text, or null when absent or undecodable.
+	 * Returns the keyword of a text chunk.  The type is looked at before the data, so
+	 * that image data a lazy read left in its source is never read to find it has none.
+	 * @param ImageChunk $chunk The chunk.
+	 * @return ?string The keyword, '' for a text chunk that has none, or null for a chunk
+	 *   that is not text.
 	 */
-	protected function getTextChunk(string $keyword): ?string
+	private static function keywordOf(ImageChunk $chunk): ?string
 	{
-		$prefix = $keyword . "\x00";
-		foreach ($this->_chunks as $chunk) {
-			$type = $chunk->getType();
-			$data = $chunk->getData();
-			if (!in_array($type, self::TextChunks, true) || !str_starts_with($data, $prefix)) {
-				continue;
-			}
-			$rest = substr($data, strlen($prefix));
-			if ($type === PNGChunkType::Text) {
-				return $rest;
-			}
-			if ($type === PNGChunkType::CompressedText) {
-				$inflated = $this->inflate(substr($rest, 1));   // one compression-method byte
-				return $inflated === false ? null : $inflated;
-			}
-			$text = $this->iTxtText($rest);
-			if ($text !== null) {
-				return $text;
-			}
+		if (!in_array($chunk->getType(), self::TextChunks, true)) {
+			return null;
 		}
-		return null;
+		$data = $chunk->getData();
+		$nul = strpos($data, "\0");
+		return $nul === false ? '' : substr($data, 0, $nul);
 	}
 
 	/**
-	 * Returns the place of the first `tEXt`, `zTXt`, or `iTXt` chunk with a keyword.
-	 * @param string $keyword The chunk keyword.
-	 * @return ?int The place of the chunk among the chunks, or null when there is none.
+	 * Reads a text chunk past its keyword: the text of a `tEXt` chunk as it is, of a
+	 * `zTXt` chunk inflated, and of an `iTXt` chunk past its compression flag and method,
+	 * its language tag and its translated keyword, inflated where the flag says so.
+	 * @param ImageChunk $chunk The text chunk.
+	 * @return array{0: ?string, 1: bool, 2: int} The text, or null where it cannot be
+	 *   had; whether it is deflated; and how many bytes the chunk holds beside its keyword
+	 *   and its text -- a language tag, a translated keyword, and what follows the end of
+	 *   the zlib stream.
 	 */
-	protected function getTextChunkIndex(string $keyword): ?int
+	private function readText(ImageChunk $chunk): array
 	{
-		$prefix = $keyword . "\x00";
-		foreach ($this->_chunks as $index => $chunk) {
-			if (in_array($chunk->getType(), self::TextChunks, true) && str_starts_with($chunk->getData(), $prefix)) {
-				return $index;
-			}
+		$data = $chunk->getData();
+		$type = $chunk->getType();
+		$at = (int) strpos($data, "\0") + 1;
+		if ($type === PNGChunkType::Text) {
+			return [substr($data, $at), false, 0];
 		}
-		return null;
+		$slack = 0;
+		if ($type === PNGChunkType::InternationalText) {
+			$language = strlen($data) < $at + 2 ? false : strpos($data, "\0", $at + 2);
+			$translated = $language === false ? false : strpos($data, "\0", $language + 1);
+			if ($translated === false) {
+				return [null, false, 0];   // cut off before its text
+			}
+			$slack = $translated - $at - 3;   // the tag and the translated keyword, without the NUL between
+			if ($data[$at] !== "\x01") {
+				return [substr($data, $translated + 1), false, $slack];
+			}
+			$at = $translated;
+		}
+		// One byte before the stream: the compression method, or the NUL that ends the
+		// translated keyword.
+		$stream = substr($data, $at + 1);
+		$text = $this->inflate($stream);
+		return $text === false ? [null, true, 0] : [$text, true, $slack + strlen($stream) - $this->_inflateRead];
 	}
 
 	/**
@@ -800,83 +1114,480 @@ class PNGImage extends ImageFile
 	 */
 	protected function removeTextChunk(string $keyword): void
 	{
-		$prefix = $keyword . "\x00";
-		$this->_chunks = array_values(array_filter(
-			$this->_chunks,
-			fn (ImageChunk $c): bool => !in_array($c->getType(), self::TextChunks, true)
-				|| !str_starts_with($c->getData(), $prefix),
-		));
+		$this->_chunks = array_values(array_filter($this->_chunks, static fn (ImageChunk $c): bool => self::keywordOf($c) !== $keyword));
+		$this->forgetFacts();
+	}
+
+	//
+	// ─── What a chunk holds, worked out once ─────────────────────────────────
+	//
+
+	/**
+	 * Returns the id under which what is known of a chunk is kept, discarding first what
+	 * was worked out of a chunk that has since been given other data, or under another
+	 * inflation ceiling.
+	 * @param ImageChunk $chunk The chunk.
+	 * @return int The key of the chunk in {@see $_facts}.
+	 */
+	private function touch(ImageChunk $chunk): int
+	{
+		$id = spl_object_id($chunk);
+		$of = [$chunk->getType(), $chunk->getDeferredRange() ?? $chunk->getData(), static::getMaxInflatedSize()];
+		if (($this->_facts[$id]['of'] ?? null) !== $of) {
+			$this->_facts[$id] = ['of' => $of];
+		}
+		return $id;
+	}
+
+	/**
+	 * Discards what was worked out of chunks the file no longer holds.
+	 */
+	private function forgetFacts(): void
+	{
+		if ($this->_facts !== []) {
+			$live = [];
+			foreach ($this->_chunks as $chunk) {
+				$live[spl_object_id($chunk)] = true;
+			}
+			$this->_facts = array_intersect_key($this->_facts, $live);
+		}
+	}
+
+	/**
+	 * Keeps the bytes a chunk decodes to, for the next reader of that chunk.  All such
+	 * bytes together are held to one {@see getMaxInflatedSize() inflation ceiling}: where
+	 * these would pass it, the others are let go and decoded again when next asked for --
+	 * or, for a copy beside the chunk an accessor reads, these are not kept: let go for a
+	 * copy, the carrier itself was inflated again for every copy read after it.
+	 * @param int $id The key of the chunk in {@see $_facts}.
+	 * @param string $value The bytes.
+	 * @param bool $evict Whether the bytes held of other chunks make room for these.
+	 */
+	private function hold(int $id, string $value, bool $evict): void
+	{
+		$held = strlen($value);
+		foreach ($this->_facts as $facts) {
+			$held += strlen($facts['value'] ?? '');
+		}
+		if ($held > static::getMaxInflatedSize()) {
+			if (!$evict) {
+				return;
+			}
+			foreach (array_keys($this->_facts) as $other) {
+				unset($this->_facts[$other]['value']);
+			}
+		}
+		$this->_facts[$id]['value'] = $value;
+	}
+
+	/**
+	 * Decodes what a carrier's text chunk holds: the text of a chunk keyed
+	 * {@see XmpKeyword}, and of any other the bytes of the raw profile its text is.  A
+	 * chunk is inflated and decoded once and what was learned of it is kept; the bytes
+	 * themselves are kept only where the caller says they will be asked for again, and
+	 * only where getting them takes more than cutting them out of the chunk.
+	 * @param ImageChunk $chunk The text chunk.
+	 * @param bool $keep Whether the bytes are kept for the next reader.
+	 * @param bool $evict Whether they are kept at the cost of those held of other chunks
+	 *   ({@see hold()}). Default true.
+	 * @return ?string The bytes, or null when the chunk does not decode.
+	 */
+	private function carrierValue(ImageChunk $chunk, bool $keep, bool $evict = true): ?string
+	{
+		$id = $this->touch($chunk);
+		if (isset($this->_facts[$id]['value']) || !($this->_facts[$id]['carrier'][0] ?? true)) {
+			return $this->_facts[$id]['value'] ?? null;
+		}
+		$keyword = (string) self::keywordOf($chunk);
+		[$value, $compressed, $slack] = $this->readText($chunk);
+		$profile = $keyword !== self::XmpKeyword;
+		if ($value !== null && $profile) {
+			[$value, $more] = self::readRawProfile($value);
+			$slack += $more;
+		}
+		// The identifier a JPEG segment puts before a packet, where a profile has it.
+		$identifier = isset(self::CarrierProfiles[$keyword]) && str_starts_with((string) $value, JPEGImage::XMP_IDENTIFIER) ? JPEGImage::XMP_IDENTIFIER : '';
+		$this->_facts[$id]['carrier'] = [$value !== null, $compressed, $value === null ? 0 : $slack, $identifier];
+		if ($keep && $value !== null && ($compressed || $profile)) {
+			$this->hold($id, $value, $evict);
+		}
+		return $value;
+	}
+
+	/**
+	 * Tells what is known of a carrier's text chunk without its bytes.
+	 * @param ImageChunk $chunk The text chunk.
+	 * @return array{0: bool, 1: bool, 2: int, 3: string} Whether it decodes; whether its
+	 *   text is deflated; how many bytes it holds beside what it is defined to; and the
+	 *   identifier of a JPEG segment before a packet, where a profile has it.
+	 */
+	private function carrierFacts(ImageChunk $chunk): array
+	{
+		$id = $this->touch($chunk);
+		if (!isset($this->_facts[$id]['carrier'])) {
+			$this->carrierValue($chunk, true);
+		}
+		return $this->_facts[$id]['carrier'];
+	}
+
+	/**
+	 * Returns the bytes of the carrier a chunk holds: the payload of an `eXIf` chunk, the
+	 * text of a packet's chunk, or a raw profile without the identifier of a JPEG segment.
+	 * @param ImageChunk $chunk The chunk.
+	 * @param bool $keep Whether the bytes are kept for the next reader. Default true.
+	 * @param bool $evict Whether they are kept at the cost of those held of other chunks.
+	 *   Default true.
+	 * @return ?string The bytes, or null when the chunk does not decode.
+	 */
+	private function carrierBytes(ImageChunk $chunk, bool $keep = true, bool $evict = true): ?string
+	{
+		if ($chunk->getType() === PNGChunkType::Exif) {
+			return $chunk->getData();
+		}
+		$value = $this->carrierValue($chunk, $keep, $evict);
+		$identifier = $this->carrierFacts($chunk)[3];
+		return $value === null || $identifier === '' ? $value : substr($value, strlen($identifier));
+	}
+
+	/**
+	 * Tells which carrier one of the {@see CarrierProfiles} holds: an `xmp` profile, and an
+	 * `APP1` profile that opens as a JPEG's packet segment does, hold a packet.
+	 * @param ImageChunk $chunk The text chunk of the profile.
+	 * @return string `Exif` or `XMP`.
+	 */
+	private function profileKind(ImageChunk $chunk): string
+	{
+		return $this->carrierFacts($chunk)[3] !== '' || self::keywordOf($chunk) === 'Raw profile type xmp' ? 'XMP' : 'Exif';
+	}
+
+	/**
+	 * Reads a chunk beside the one an accessor reads as the carrier it would be, and
+	 * notes whether it read.
+	 * @param ImageChunk $chunk The chunk.
+	 * @param string $kind `Exif`, `XMP`, `IPTC` or `Photoshop`.
+	 * @return null|\Belisoful\Image\Meta\EXIF|\Belisoful\Image\Meta\XMP|IPTC|PhotoshopIRB The
+	 *   carrier, or null when the chunk does not read as one.
+	 */
+	private function readCopy(ImageChunk $chunk, string $kind): null|\Belisoful\Image\Meta\EXIF|\Belisoful\Image\Meta\XMP|IPTC|PhotoshopIRB
+	{
+		// Kept where there is room: a scrub that sorts the copies reads each again to clean it.
+		$bytes = $this->carrierBytes($chunk, true, false);
+		$carrier = $bytes === null ? null : $this->readFurtherCarrier($kind, $bytes);
+		$this->_facts[$this->touch($chunk)]['reads'][$kind] = $carrier !== null;
+		return $carrier;
+	}
+
+	/**
+	 * Tells whether a chunk reads as a carrier, reading it only where that is not known.
+	 * @param ImageChunk $chunk The chunk.
+	 * @param string $kind `Exif`, `XMP`, `IPTC` or `Photoshop`.
+	 * @return bool Whether it reads.
+	 */
+	private function readsAs(ImageChunk $chunk, string $kind): bool
+	{
+		return $this->_facts[$this->touch($chunk)]['reads'][$kind] ?? $this->readCopy($chunk, $kind) !== null;
+	}
+
+	/**
+	 * Tells what the {@see IptcKeyword} profile holds, reading it only where that is not
+	 * known.
+	 * @param ImageChunk $chunk The text chunk of the profile.
+	 * @return string `Photoshop`, `IPTC`, or '' for a profile that reads as neither.
+	 */
+	private function iptcKind(ImageChunk $chunk): string
+	{
+		$id = $this->touch($chunk);
+		if (!isset($this->_facts[$id]['iptc'])) {
+			$this->readIptcProfile();
+		}
+		return $this->_facts[$id]['iptc'];
+	}
+
+	/**
+	 * Tells what is known of a color profile: of the `iCCP` chunk, or of one of the raw
+	 * profiles another tool keeps one in ({@see ColorProfileKeywords}).
+	 * @param ImageChunk $chunk The chunk.
+	 * @return array{0: bool, 1: int, 2: int} Whether it holds a profile that reads; how
+	 *   many bytes an `iCCP` chunk holds after the end of its zlib stream; and how many
+	 *   bytes of the profile lie past the length it states for itself, where it still
+	 *   reads without them.
+	 */
+	private function colorFacts(ImageChunk $chunk): array
+	{
+		$id = $this->touch($chunk);
+		if (!isset($this->_facts[$id]['color'])) {
+			$chunked = $chunk->getType() === PNGChunkType::ICCProfile;
+			$profile = $chunked ? $this->inflateProfile($chunk) : ($this->carrierValue($chunk, false) ?? false);
+			$tail = $chunked && $profile !== false ? strlen($chunk->getData()) - (int) strpos($chunk->getData(), "\0") - 2 - $this->_inflateRead : 0;
+			$reads = $profile !== false && static::IccClass::parse($profile) !== null;
+			$excess = 0;
+			if ($reads) {
+				$stated = (int) unpack('N', str_pad(substr((string) $profile, 0, 4), 4, "\0"))[1];
+				if ($stated < strlen((string) $profile) && static::IccClass::parse(substr((string) $profile, 0, $stated)) !== null) {
+					$excess = strlen((string) $profile) - $stated;
+				}
+			}
+			$this->_facts[$id]['color'] = [$reads, $tail, $excess];
+		}
+		return $this->_facts[$id]['color'];
+	}
+
+	/**
+	 * Finds the chunk each carrier keyword is read from: the first of that keyword that
+	 * decodes.  One that does not decode is passed over, and so is no chunk "that is
+	 * read" to anything that sorts the chunks, lists the copies or removes them: there is
+	 * the one answer to which chunk holds a carrier, and this is it.  After
+	 * {@see MaxFurtherCopies} chunks of a keyword that do not decode, no more are tried.
+	 * @param ?string $only The one keyword to look for, or null for {@see XmpKeyword} and
+	 *   every keyword in {@see ProfileNames}.
+	 * @return array<string, int> The place of the chunk that is read, by keyword.
+	 */
+	private function findFirst(?string $only = null): array
+	{
+		$first = [];
+		$failed = [];
+		foreach ($this->_chunks as $place => $chunk) {
+			$keyword = self::keywordOf($chunk);
+			$wanted = $only === null ? $keyword === self::XmpKeyword || isset(self::ProfileNames[(string) $keyword]) : $keyword === $only;
+			if (!$wanted || isset($first[$keyword]) || ($failed[$keyword] ?? 0) >= static::MaxFurtherCopies) {
+				continue;
+			}
+			if ($this->carrierFacts($chunk)[0]) {
+				$first[$keyword] = $place;
+			} else {
+				$failed[$keyword] = ($failed[$keyword] ?? 0) + 1;
+			}
+		}
+		return $first;
+	}
+
+	/**
+	 * Finds where each carrier is read from.  The packet is that of the first chunk keyed
+	 * {@see XmpKeyword} that decodes, and the Exif block that of the first `eXIf` chunk
+	 * that holds anything; in a file with neither, each is read from the first raw profile
+	 * another tool keeps one in ({@see CarrierProfiles}).
+	 * @return array{first: array<string, int>, XMP: ?int, Exif: ?int} The place of the
+	 *   chunk read for each keyword ({@see findFirst()}), and the places the packet and
+	 *   the Exif block are read from, null where the file has none.
+	 */
+	private function findPlaces(): array
+	{
+		$first = $this->findFirst();
+		$xmp = $first[self::XmpKeyword] ?? null;
+		$exif = null;
+		foreach ($this->_chunks as $place => $chunk) {
+			if ($chunk->getType() === PNGChunkType::Exif) {
+				$exif = $chunk->getData() === '' ? null : $place;
+				break;
+			}
+		}
+		$profiles = array_intersect_key($first, self::CarrierProfiles);
+		asort($profiles);
+		foreach ($profiles as $place) {
+			if ($this->profileKind($this->_chunks[$place]) === 'XMP') {
+				$xmp ??= $place;
+			} else {
+				$exif ??= $place;
+			}
+		}
+		return ['first' => $first, 'XMP' => $xmp, 'Exif' => $exif];
+	}
+
+	//
+	// ─── Privacy ─────────────────────────────────────────────────────────────
+	//
+
+	/**
+	 * Removes identifying information from the whole file ({@see ImageFile::clearPrivateData()}).
+	 * The flags are noted for as long as the scrub lasts, so that it does only the work
+	 * they ask for: the image data is measured to its end only for
+	 * {@see PrivacyCategory::UnknownBlock}, and the copies of a carrier are read to tell
+	 * which do not read only for {@see PrivacyCategory::UnreadCarrier}.
+	 * @param int $types The {@see PrivacyCategory} flags to remove. Default {@see PrivacyCategory::All}.
+	 * @return int The number of fields, records, resources, chunks and directories removed.
+	 */
+	public function clearPrivateData(int $types = PrivacyCategory::All): int
+	{
+		$this->_asked = $types;
+		$this->_cleaning = true;
+		try {
+			return parent::clearPrivateData($types);
+		} finally {
+			$this->_asked = null;
+			$this->_cleaning = false;
+		}
+	}
+
+	/**
+	 * Reports what the file holds that the library does not read
+	 * ({@see ImageFile::getUnreadData()}), and image data it could not measure to its end:
+	 * a stream that does not inflate, or one of more picture than
+	 * {@see MaxMeasuredImageData}.  That is reported and not removed, being the picture
+	 * or what is left of one.  Where ext-zlib is not loaded no image data is measured,
+	 * and nothing is said of it.
+	 * @param int $types The {@see PrivacyCategory::Unread} kinds to report. Default all three.
+	 * @return array<string, string> What is unread, by name, with what it is and its size.
+	 */
+	public function getUnreadData(int $types = PrivacyCategory::Unread): array
+	{
+		$this->_asked = $types;
+		try {
+			$unread = parent::getUnreadData($types);
+		} finally {
+			$this->_asked = null;
+		}
+		$unmeasured = $types & PrivacyCategory::UnknownBlock ? $this->measureImageData()[1] : null;
+		return $unmeasured === null ? $unread : $unread + ['image data not measured' => $unmeasured];
+	}
+
+	/**
+	 * Tells whether a kind of unread data is asked for by the scrub or the report in
+	 * hand, and so is worth working out.
+	 * @param int $category The {@see PrivacyCategory::Unread} flag.
+	 * @return bool Whether it is asked for; always, outside a scrub and a report.
+	 */
+	private function isAsked(int $category): bool
+	{
+		return $this->_asked === null || ($this->_asked & $category) !== 0;
+	}
+
+	/**
+	 * Tells the {@see PrivacyCategory} flags the keyword of a text chunk falls under
+	 * ({@see TextKeywords}, {@see TextKeywordPrefixes}).
+	 * @param string $keyword The keyword.
+	 * @return ?int The flags, or null for a keyword of no known purpose.
+	 */
+	protected static function getTextKeywordFlags(string $keyword): ?int
+	{
+		$name = strtolower($keyword);
+		$colon = strrpos($name, ':');
+		foreach ($colon === false ? [$name] : [$name, substr($name, $colon + 1)] as $candidate) {
+			if (isset(static::TextKeywords[$candidate])) {
+				return static::TextKeywords[$candidate];
+			}
+			foreach (static::TextKeywordPrefixes as $prefix => $flags) {
+				if (str_starts_with($candidate, $prefix)) {
+					return $flags;
+				}
+			}
+		}
+		return null;
 	}
 
 	/**
 	 * Extends {@see clearPrivateData()} to the carriers only a PNG has: the free-text
-	 * `tEXt`/`zTXt`/`iTXt` chunks — Title, Author, Description, Comment, Software,
-	 * Creation Time, Source, and any other keyword ({@see PrivacyCategory::Description},
-	 * with the Author/Software/Creation Time keywords also under their own flags).  The
-	 * XMP packet's `iTXt` is not removed here; it is redacted in place by the XMP scrub so
-	 * its non-identifying properties survive, and the `Raw profile type` chunks are
-	 * reached through the IRB/IPTC scrubs the same way.  The name an `iCCP`, `sPLT` or
-	 * `pCAL` chunk opens with is replaced ({@see NamedChunks}) and the chunk kept.
+	 * `tEXt`/`zTXt`/`iTXt` chunks.  Every one is text about the picture and goes with
+	 * {@see PrivacyCategory::Description}; one whose keyword says what the text is
+	 * ({@see TextKeywords}: an author, a time, a camera, a place, the software, under the
+	 * names the PNG specification and other tools give them, whatever their case) goes
+	 * with that category too.  The XMP packet's `iTXt` is not removed here; it is redacted
+	 * in place by the XMP scrub so its non-identifying properties survive, and the
+	 * `Raw profile type` chunks are reached through the IRB/IPTC scrubs the same way.
+	 * The `tIME` chunk goes with {@see PrivacyCategory::Timestamp}.  The name an `iCCP`,
+	 * `sPLT` or `pCAL` chunk opens with is replaced ({@see NamedChunks}) and the chunk
+	 * kept, and so is the unit of a `pCAL` chunk, which is free text as well.
 	 * @param int $types The {@see PrivacyCategory} flags to remove.
 	 * @return int The number of text chunks removed.
 	 */
 	protected function clearFormatPrivateData(int $types): int
 	{
-		$keywordFlags = [
-			'Author' => PrivacyCategory::Author, 'Copyright' => PrivacyCategory::Author,
-			'Software' => PrivacyCategory::Software,
-			'Creation Time' => PrivacyCategory::Timestamp,
-			'Source' => PrivacyCategory::CameraModel | PrivacyCategory::Software,
-		];
 		$removed = 0;
 		$named = [];
-		foreach ($this->_chunks as $index => $chunk) {
-			if ($chunk->getType() === 'tIME' && ($types & PrivacyCategory::Timestamp)) {
-				unset($this->_chunks[$index]);   // when the picture was last changed
-				$removed++;
+		$drop = [];
+		foreach ($this->_chunks as $place => $chunk) {
+			$type = $chunk->getType();
+			if ($type === PNGChunkType::ModificationTime && ($types & PrivacyCategory::Timestamp)) {
+				$drop[] = $place;   // when the picture was last changed
 			}
-			$nul = strpos($chunk->getData(), "\0");
-			if (isset(self::NamedChunks[$chunk->getType()]) && ($types & PrivacyCategory::Description) && $nul !== false) {
+			if (isset(self::NamedChunks[$type]) && ($types & PrivacyCategory::Description)) {
 				// The chunk stays, being the picture's, under a name that says only what it
 				// is: numbered after the first, since two palettes may not share one.
-				$count = $named[$chunk->getType()] = ($named[$chunk->getType()] ?? 0) + 1;
-				$name = self::NamedChunks[$chunk->getType()] . ($count > 1 ? " $count" : '');
-				if (substr($chunk->getData(), 0, $nul) !== $name) {
-					$chunk->setData($name . substr($chunk->getData(), $nul));
-					$removed++;
-				}
+				$count = $named[$type] = ($named[$type] ?? 0) + 1;
+				$removed += $this->renameChunk($chunk, self::NamedChunks[$type] . ($count > 1 ? " $count" : ''));
 			}
-			if (!in_array($chunk->getType(), self::TextChunks, true)) {
-				continue;
+			$keyword = self::keywordOf($chunk);
+			if ($keyword === null || $keyword === self::XmpKeyword || str_starts_with($keyword, self::RawProfilePrefix)) {
+				continue;   // not text, or redacted by its own carrier's scrub and not dropped
 			}
-			$nul = strpos($chunk->getData(), "\0");
-			$keyword = $nul === false ? '' : substr($chunk->getData(), 0, $nul);
-			if ($keyword === self::XmpKeyword || str_starts_with($keyword, 'Raw profile type')) {
-				continue;   // redacted by their own carrier scrubs, not dropped
-			}
-			$flags = ($keywordFlags[$keyword] ?? 0) | PrivacyCategory::Description;
-			if ($types & $flags) {
-				unset($this->_chunks[$index]);
-				$removed++;
+			if ($types & ((int) static::getTextKeywordFlags($keyword) | PrivacyCategory::Description)) {
+				$drop[] = $place;
 			}
 		}
-		$this->_chunks = array_values($this->_chunks);
-		return $removed;
+		$this->dropChunks($drop);
+		return $removed + count($drop);
 	}
 
 	/**
-	 * Finds what a PNG holds that this class does not read
-	 * ({@see classifyUnreadChunks()}).
+	 * Gives a chunk that opens with a name another, and empties the unit of a `pCAL`
+	 * chunk, which follows the name, two numbers, the equation type and the count of
+	 * parameters.
+	 * @param ImageChunk $chunk One of the {@see NamedChunks}.
+	 * @param string $name The name to give it.
+	 * @return int 1 when the chunk was changed, 0 when it has no name or held this already.
+	 */
+	private function renameChunk(ImageChunk $chunk, string $name): int
+	{
+		$data = $chunk->getData();
+		$nul = strpos($data, "\0");
+		if ($nul === false) {
+			return 0;
+		}
+		$rest = substr($data, $nul);
+		if ($chunk->getType() === PNGChunkType::PixelCalibration && strlen($rest) > 11) {
+			$end = strpos($rest, "\0", 11);
+			$rest = substr($rest, 0, 11) . ($end === false ? '' : substr($rest, $end));
+		}
+		if ($name . $rest === $data) {
+			return 0;
+		}
+		$chunk->setData($name . $rest);
+		return 1;
+	}
+
+	/**
+	 * Finds an `iCCP` chunk that does not hold a profile: one that does not inflate --
+	 * not a zlib stream, one that inflates past the ceiling, any at all where ext-zlib is
+	 * not loaded -- or that inflates to something else.  A profile says how the picture's
+	 * colors are to be shown and stays through a scrub; bytes in its place that are none
+	 * say nothing of the kind.
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> The chunk, in the form
+	 *   {@see findUnreadData()} gives; empty when there is none or it reads.
+	 */
+	protected function findUnreadProfile(): array
+	{
+		$chunk = $this->getChunk(PNGChunkType::ICCProfile);
+		if ($chunk === null || $this->colorFacts($chunk)[0]) {
+			return [];
+		}
+		return ['ICC profile not read' => [
+			PrivacyCategory::UnreadCarrier,
+			sprintf('%d bytes that do not inflate to a profile', $chunk->getHeldSize()),
+			fn () => $this->swapChunk($chunk, null),
+		]];
+	}
+
+	/**
+	 * Finds what a PNG holds that this class does not read: the bytes after its last
+	 * chunk, the chunks {@see classifyChunks()} sorts out as read by nothing, the bytes a
+	 * chunk that is read or kept holds beside what it is defined to, and the image data
+	 * that follows the end of the picture.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
 	 *   it is and how much, and a function that removes it.
 	 */
 	protected function findUnreadData(): array
 	{
+		$sorted = $this->classifyChunks($this->isAsked(PrivacyCategory::UnreadCarrier) || $this->isAsked(PrivacyCategory::UnknownBlock));
+		// Text a scrub of descriptions is about to remove chunk by chunk, and count so, is
+		// not removed first as one kind of unknown block.
+		$described = $this->_cleaning && ($this->_asked & PrivacyCategory::Description);
 		$kinds = [];
-		foreach ($this->classifyUnreadChunks() as $index => [$name, $category, $what]) {
+		foreach ($sorted['unread'] as $place => [$name, $category, $what]) {
+			if ($described && $name === self::UnknownText[0]) {
+				continue;
+			}
 			$kinds[$name] ??= [$category, $what, 0, 0];
 			$kinds[$name][2]++;
-			$kinds[$name][3] += $this->_chunks[$index]->getHeldSize();
+			$kinds[$name][3] += $this->_chunks[$place]->getHeldSize();
 		}
 		$found = [];
 		$trailing = $this->getTrailingLength();
@@ -889,166 +1600,487 @@ class PNGImage extends ImageFile
 		}
 		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
 			$found[$name] = [$category, self::describeUnread($count, 'chunk', $bytes, $what), function () use ($name): void {
-				$unread = array_filter($this->classifyUnreadChunks(), static fn (array $kind): bool => $kind[0] === $name);
-				$this->_chunks = array_values(array_diff_key($this->_chunks, $unread));
+				$this->dropChunks(array_keys(array_filter($this->classifyChunks(true)['unread'], static fn (array $kind): bool => $kind[0] === $name)));
 			}];
+		}
+		if ($sorted['beside'] !== []) {
+			$found['bytes a chunk has no place for'] = [
+				PrivacyCategory::UnknownBlock,
+				self::describeUnread(count($sorted['beside']), 'chunk', array_sum($sorted['beside']), 'past the length a chunk is defined to have, after the end of its compressed stream, or in a name, a tag or a line that nothing reads'),
+				fn () => $this->tidyChunks(),
+			];
+		}
+		$after = $this->isAsked(PrivacyCategory::UnknownBlock) ? $this->measureImageData()[0] : [];
+		if ($after !== []) {
+			$bytes = 0;
+			foreach ($after as $place => $kept) {
+				$bytes += $this->_chunks[$place]->getHeldSize() - $kept;
+			}
+			$found['image data after the end of the picture'] = [
+				PrivacyCategory::UnknownBlock,
+				self::describeUnread(count($after), 'chunk', $bytes, 'what follows the end of the compressed stream the picture is, where no decoder looks'),
+				fn () => $this->cutImageData(),
+			];
 		}
 		return $found;
 	}
 
 	/**
-	 * Says which chunks a scrub should know of.  An `eXIf` chunk or an XMP text chunk
-	 * after the first, an `eXIf` chunk that does not parse, and a `Raw profile type`
-	 * text chunk other than the ones read here (ImageMagick writes Exif and XMP that way
-	 * too) are unread carriers.  A chunk of a type this class does not know is a block of
-	 * unknown purpose when the file says a decoder may ignore it, by the lower-case first
-	 * letter of its type; one a decoder must understand is part of the picture.
-	 * @return array<int, array{0: string, 1: int, 2: string}> By the chunk's place in the
-	 *   file: the name of its kind, the {@see PrivacyCategory::Unread} flag, and what it is.
+	 * Sorts the chunks for a scrub: which are read, which are copies of a carrier beside
+	 * the one that is read, which are read by nothing, and which hold more than they are
+	 * defined to.
+	 *
+	 * A carrier is read from one chunk ({@see findPlaces()}).  A packet's chunk after
+	 * that one, an `eXIf` chunk after the first, the {@see IptcKeyword} profile where
+	 * another chunk holds what is read, and the first raw profile of each of another
+	 * tool's keywords that is not the one read, are copies: read and cleaned by category
+	 * where they lie, the first {@see MaxFurtherCopies} of them.  Every other chunk of a
+	 * carrier's keyword is an unread carrier, wherever it stands: one that does not
+	 * decode, one that does not read as what its keyword says, a copy past those that are
+	 * read, a raw profile of a keyword this class does not know, and a color profile's
+	 * text chunk that holds no color profile.
+	 *
+	 * A text chunk under a keyword of no known purpose ({@see TextKeywords}), a chunk of
+	 * a type this class does not know -- whether the file says a decoder may ignore it or
+	 * not -- one more of a chunk a file holds one of, a `pCAL`, `sCAL` or `sPLT` chunk
+	 * that is not in the form its type defines, and frame data or a frame control that no
+	 * animation reaches are blocks of unknown purpose.
+	 * @param bool $resolve Whether the copies are read to tell which of them do not read.
+	 *   Without that, each is taken to read unless it is known not to, which is as much as
+	 *   a scrub that does not remove unread carriers needs.
+	 * @return array{copies: array<int, array{0: string, 1: ImageChunk}>, unread: array<int, array{0: string, 1: int, 2: string}>, beside: array<int, int>}
+	 *   By the chunk's place in the file.  `copies`: `Exif`, `XMP`, `IPTC` or `Photoshop`,
+	 *   and the chunk.  `unread`: the name of its kind, the {@see PrivacyCategory::Unread}
+	 *   flag, and what it is.  `beside`: how many bytes a chunk that is read or kept holds
+	 *   beside what it is defined to.
 	 */
-	protected function classifyUnreadChunks(): array
+	protected function classifyChunks(bool $resolve = true): array
 	{
 		$carrier = ['metadata chunks not read', PrivacyCategory::UnreadCarrier, 'a second copy, one that did not parse, or another tool\'s own form of a carrier'];
-		$unread = [];
+		$unknown = ['chunks of unknown purpose', PrivacyCategory::UnknownBlock, 'not a chunk this library knows'];
+		$places = $this->findPlaces();
+		$first = $places['first'];
+		$sorted = ['copies' => [], 'unread' => [], 'beside' => []];
+		$left = static::MaxFurtherCopies;
 		$seen = [];
-		// The second copies that are read are cleaned by category, and are not unread.
-		$further = $this->findReadCopies();
-		$profiles = $this->findCarrierProfiles();
-		foreach ($this->_chunks as $index => $chunk) {
+		$animated = $this->getIsAnimated();
+		$sawImage = false;
+		$framed = false;
+		foreach ($this->_chunks as $place => $chunk) {
 			$type = $chunk->getType();
-			$key = $type;
-			if (in_array($type, self::TextChunks, true)) {
-				$keyword = (string) strstr($chunk->getData(), "\0", true);
-				$key = $keyword;
-				if (str_starts_with($keyword, self::RawProfilePrefix) && !in_array($keyword, self::RawProfileKeywords, true)) {
-					// A profile that holds a carrier is read: as the carrier itself where the
-					// file has no chunk of the standard's own, and beside it otherwise.
-					$profile = $profiles[$index] ?? null;
-					$read = $profile !== null && $this->getReadProfile($profile[0]) === $index && $this->readFurtherCarrier($profile[0], $profile[1]) !== null;
-					if (!$read && !isset($further[$index])) {
-						$unread[$index] = $carrier;
-					}
+			$keyword = self::keywordOf($chunk);
+			$kind = null;     // what a copy would be read as
+			$slack = 0;
+			if ($keyword === self::XmpKeyword) {
+				if ($place !== ($first[$keyword] ?? null)) {
+					$kind = $place > ($first[$keyword] ?? PHP_INT_MAX) ? 'XMP' : '';
 				}
-				if ($keyword !== self::XmpKeyword && !in_array($keyword, self::RawProfileKeywords, true)) {
-					continue;   // ordinary text, which is read and scrubbed by its keyword
+			} elseif (isset(self::ProfileNames[(string) $keyword])) {
+				if ($place !== ($first[$keyword] ?? null)) {
+					$kind = '';
+				} elseif ($keyword === self::IrbKeyword) {
+					$kind = $this->readsAsRead($chunk, 'Photoshop') ? null : '';
+				} elseif ($keyword === self::IptcKeyword) {
+					// The file's own where nothing else holds what it does.
+					$held = $this->iptcKind($chunk);
+					$read = $held === 'Photoshop' ? !isset($first[self::IrbKeyword]) : $held === 'IPTC' && !$this->hasIptcInBlock($first);
+					$kind = $read ? null : $held;
+				} elseif (in_array($keyword, self::ColorProfileKeywords, true)) {
+					[$reads, , $excess] = $this->colorFacts($chunk);
+					$kind = $reads ? null : '';
+					$slack = $excess;
+				} elseif ($place !== $places[$this->profileKind($chunk)]) {
+					$kind = $this->profileKind($chunk);
+				} elseif ($places['Exif'] === $place && !$this->readsAsRead($chunk, 'Exif')) {
+					$kind = '';   // a packet that does not read is the container's to report
 				}
-			} elseif ($type !== PNGChunkType::Exif) {
-				if (!in_array($type, self::KnownChunks, true) && ctype_lower($type[0] ?? 'A')) {
-					$unread[$index] = ['chunks of unknown purpose', PrivacyCategory::UnknownBlock, 'not a chunk this library knows'];
+			} elseif ($keyword !== null) {
+				if (str_starts_with($keyword, self::RawProfilePrefix)) {
+					$kind = '';
+				} elseif (static::getTextKeywordFlags($keyword) === null) {
+					$sorted['unread'][$place] = self::UnknownText;
 				}
+				if ($kind === null) {
+					continue;
+				}
+			} elseif ($type === PNGChunkType::Exif) {
+				if (isset($seen[$type])) {
+					$kind = 'Exif';
+				} elseif ($places['Exif'] === $place && !$this->readsAsRead($chunk, 'Exif')) {
+					$kind = '';
+				}
+				$seen[$type] = true;
+			} elseif (!in_array($type, static::KnownChunks, true)) {
+				$sorted['unread'][$place] = $unknown;
+				continue;
+			} elseif (isset($seen[$type]) && !in_array($type, self::RepeatableChunks, true)) {
+				$sorted['unread'][$place] = $type === PNGChunkType::ICCProfile ? $carrier : ['chunks a file holds one of', PrivacyCategory::UnknownBlock, 'one more of a chunk a decoder reads once'];
+				continue;
+			} else {
+				$seen[$type] = true;
+				$sawImage = $sawImage || $type === PNGChunkType::ImageData;
+				if ($type === PNGChunkType::FrameControl) {
+					$framed = $sawImage;
+				}
+				if (in_array($type, [PNGChunkType::FrameControl, PNGChunkType::FrameData], true) && (!$animated || ($type === PNGChunkType::FrameData && !$framed))) {
+					$sorted['unread'][$place] = ['animation chunks no frame reaches', PrivacyCategory::UnknownBlock, 'frame data and frame controls that no animation a decoder plays holds'];
+					continue;
+				}
+				if (!self::isInForm($chunk)) {
+					$sorted['unread'][$place] = ['chunks not in the form of their type', PrivacyCategory::UnknownBlock, 'a calibration, a scale or a suggested palette that holds something else'];
+					continue;
+				}
+				if ($type === PNGChunkType::ICCProfile) {
+					[$reads, $tail, $excess] = $this->colorFacts($chunk);
+					$slack = $reads ? $tail + $excess : 0;   // one that does not read is reported whole
+				} else {
+					$slack = max(0, $chunk->getHeldSize() - (self::ChunkLengths[$type] ?? PHP_INT_MAX));
+				}
+			}
+
+			// A copy is read, the first of them; one that does not read, and every one past
+			// those, is a carrier nothing reads.
+			if ($kind !== null && $kind !== '' && $left-- > 0 && ($resolve ? $this->readsAs($chunk, $kind) : $this->_facts[$this->touch($chunk)]['reads'][$kind] ?? true)) {
+				$sorted['copies'][$place] = [$kind, $chunk];
+				if (!$resolve) {
+					continue;   // not read, and so not looked into
+				}
+				$kind = null;
+			}
+			if ($kind !== null) {
+				$sorted['unread'][$place] = $carrier;
 				continue;
 			}
-			$second = isset($seen[$key]) && !isset($further[$index]);
-			// The first profile of a resource block or of a record set that reads as neither.
-			// And the first packet whose text cannot be got at: one compressed to more than
-			// the inflation ceiling, or compressed at all where zlib is not loaded.
-			$unparsed = !isset($seen[$key])
-				&& (($key === self::IrbKeyword && $this->getPhotoshopIRB() === null) || ($key === self::IptcKeyword && $this->readIptcProfile() === null)
-					|| ($key === self::XmpKeyword && $this->getTextChunk(self::XmpKeyword) === null));
-			if ($second || $unparsed || ($type === PNGChunkType::Exif && $chunk->getData() !== '' && $this->getEXIF() === null)) {
-				$unread[$index] = $carrier;
+			if ($keyword !== null) {
+				$slack += $this->carrierFacts($chunk)[2];
 			}
-			$seen[$key] = true;
+			if ($slack > 0) {
+				$sorted['beside'][$place] = $slack;
+			}
 		}
-		return $unread;
+		return $sorted;
 	}
 
 	/**
-	 * Lists the `eXIf` chunks and the XMP `iTXt` chunks after the first of each, and the
-	 * raw profiles that hold a carrier beside the one that is read.
+	 * Tells whether the chunk an accessor reads does read as its carrier, asking the
+	 * accessor only where that is not known.
+	 * @param ImageChunk $chunk The chunk.
+	 * @param string $kind `Exif` or `Photoshop`.
+	 * @return bool Whether it reads.
+	 */
+	private function readsAsRead(ImageChunk $chunk, string $kind): bool
+	{
+		$id = $this->touch($chunk);
+		if (!isset($this->_facts[$id]['reads'][$kind])) {
+			$kind === 'Exif' ? $this->getEXIF() : $this->getPhotoshopIRB();
+		}
+		return $this->_facts[$id]['reads'][$kind];
+	}
+
+	/**
+	 * Tells whether the Photoshop resource block of the {@see IrbKeyword} chunk holds an
+	 * IPTC record set, reading the block only where that is not known.
+	 * @param array<string, int> $first The place of the chunk read for each keyword.
+	 * @return bool Whether it does; false where the file has no such chunk.
+	 */
+	private function hasIptcInBlock(array $first): bool
+	{
+		if (!isset($first[self::IrbKeyword])) {
+			return false;
+		}
+		$id = $this->touch($this->_chunks[$first[self::IrbKeyword]]);
+		return $this->_facts[$id]['holds'] ??= $this->getPhotoshopIRB()?->getIPTC() !== null;
+	}
+
+	/**
+	 * Tells whether a `pCAL`, `sCAL` or `sPLT` chunk is in the form its type defines; any
+	 * other chunk is.  A calibration is a name, two numbers, an equation type, a count,
+	 * a unit, and that many parameters written as ASCII numbers, each after a NUL (one
+	 * more NUL at the end, which some writers leave, says nothing); a scale is a unit and
+	 * two ASCII numbers; a suggested palette is a name, a sample depth of 8 or 16, and
+	 * entries of six or ten bytes.  What their numbers are is the picture's to say, but
+	 * text where a number is defined is not a number.
+	 * @param ImageChunk $chunk The chunk.
+	 * @return bool Whether it is in form.
+	 */
+	private static function isInForm(ImageChunk $chunk): bool
+	{
+		$type = $chunk->getType();
+		if (!in_array($type, [PNGChunkType::PixelCalibration, PNGChunkType::PhysicalScale, PNGChunkType::SuggestedPalette], true)) {
+			return true;
+		}
+		$data = $chunk->getData();
+		if ($type === PNGChunkType::PhysicalScale) {
+			return preg_match('/^[\x01\x02]' . self::NumberPattern . '\x00' . self::NumberPattern . '$/D', $data) === 1;
+		}
+		$nul = strpos($data, "\0");
+		if ($nul === false) {
+			return false;
+		}
+		if ($type === PNGChunkType::SuggestedPalette) {
+			$entry = [8 => 6, 16 => 10][ord($data[$nul + 1] ?? "\0")] ?? 0;
+			return $entry > 0 && (strlen($data) - $nul - 2) % $entry === 0;
+		}
+		// Past the name: two four-byte numbers, the equation type, the count of parameters.
+		$count = ord($data[$nul + 10] ?? "\0");
+		return strlen($data) >= $nul + 11 && ord($data[$nul + 9]) <= 3
+			&& preg_match(sprintf('/^[^\x00]*+(?:\x00%s){%d}\x00?$/D', self::NumberPattern, $count), substr($data, $nul + 11)) === 1;
+	}
+
+	/**
+	 * Writes each chunk that holds more than it is defined to ({@see classifyChunks()})
+	 * in the form its definition gives it: a chunk of a set length cut to that length, a
+	 * packet's chunk with no language tag and no translated keyword, a raw profile with
+	 * the name and the length of what it holds and nothing among its hexadecimal, and a
+	 * compressed chunk ending where its stream does.  Each keeps what it is read as, and
+	 * a compressed one stays compressed.
+	 */
+	private function tidyChunks(): void
+	{
+		foreach (array_keys($this->classifyChunks(true)['beside']) as $place) {
+			$chunk = $this->_chunks[$place];
+			$type = $chunk->getType();
+			$keyword = self::keywordOf($chunk);
+			$data = $chunk->getData();
+			if ($keyword === self::XmpKeyword) {
+				$this->_chunks[$place] = $this->packetChunk((string) $this->carrierValue($chunk, false), $this->carrierFacts($chunk)[1]);
+			} elseif ($keyword !== null) {
+				$bytes = (string) $this->carrierValue($chunk, false);
+				$excess = in_array($keyword, self::ColorProfileKeywords, true) ? $this->colorFacts($chunk)[2] : 0;
+				$this->_chunks[$place] = $this->rawProfileChunk($keyword, self::ProfileNames[$keyword], substr($bytes, 0, strlen($bytes) - $excess), $this->carrierFacts($chunk)[1]);
+			} elseif ($type === PNGChunkType::ICCProfile) {
+				$profile = (string) $this->inflateProfile($chunk);
+				$chunk->setData(substr($data, 0, (int) strpos($data, "\0") + 2) . $this->deflate(substr($profile, 0, strlen($profile) - $this->colorFacts($chunk)[2])));
+			} else {
+				$chunk->setData(substr($data, 0, self::ChunkLengths[$type]));
+			}
+		}
+		$this->forgetFacts();
+	}
+
+	/**
+	 * Puts a chunk in the place of another, or removes that one.  The chunk is found by
+	 * what it is and not by where it stood when it was listed, since a chunk removed
+	 * before it moves it.
+	 * @param ImageChunk $old The chunk to replace.
+	 * @param ?ImageChunk $new The chunk to put there, or null to remove the old one.
+	 */
+	private function swapChunk(ImageChunk $old, ?ImageChunk $new): void
+	{
+		$chunks = [];
+		foreach ($this->_chunks as $chunk) {
+			if ($chunk !== $old) {
+				$chunks[] = $chunk;
+			} elseif ($new !== null) {
+				$chunks[] = $new;
+			}
+		}
+		$this->_chunks = $chunks;
+		$this->forgetFacts();
+	}
+
+	/**
+	 * Returns the function that writes a copy of a carrier back in the place and the form
+	 * it had: an `eXIf` chunk, a packet's chunk, or a raw profile, compressed where it
+	 * was.  A copy with nothing left in it is removed: written back empty, it read as a
+	 * carrier that does not parse, and a second scrub removed what the first had left.
+	 * @param ImageChunk $chunk The chunk the copy lies in.
+	 * @return \Closure The function, which takes the bytes of the carrier.
+	 */
+	private function copyWriter(ImageChunk $chunk): \Closure
+	{
+		return function (string $bytes) use ($chunk): void {
+			$keyword = self::keywordOf($chunk);
+			if ($bytes === '') {
+				$new = null;
+			} elseif ($keyword === null) {
+				$new = new (static::ChunkClass)(PNGChunkType::Exif, strlen($bytes), 0, $bytes);
+			} else {
+				[, $compressed, , $identifier] = $this->carrierFacts($chunk);
+				$new = $keyword === self::XmpKeyword ? $this->packetChunk($bytes, $compressed) : $this->rawProfileChunk($keyword, self::ProfileNames[$keyword], $identifier . $bytes, $compressed);
+			}
+			$this->swapChunk($chunk, $new);
+		};
+	}
+
+	/**
+	 * Lists the copies of a carrier beside the one that is read ({@see classifyChunks()}),
+	 * at most {@see MaxFurtherCopies} of them, each with a function that decodes its
+	 * bytes when they are asked for: listing them reads none.
 	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure}> The copies by the place
 	 *   of each chunk, as {@see ImageFile::findFurtherCopies()} gives them.
 	 */
 	protected function findFurtherCopies(): array
 	{
 		$copies = [];
-		$seen = [];
-		$prefix = self::XmpKeyword . "\0";
-		foreach ($this->_chunks as $index => $chunk) {
-			$type = $chunk->getType();
-			$data = $chunk->getData();
-			if ($type === PNGChunkType::Exif) {
-				$kind = 'Exif';
-				$bytes = $data;
-			} elseif ($type === PNGChunkType::InternationalText && str_starts_with($data, $prefix)) {
-				$kind = 'XMP';
-				// Read when it is asked for: a compressed packet is then inflated on its
-				// own, and not with every other the file has.
-				$bytes = fn (): string => (string) $this->iTxtText(substr($data, strlen($prefix)));
-			} else {
-				continue;
-			}
-			if (isset($seen[$kind])) {
-				$copies[$index] = [$kind, $bytes, function (string $bytes) use ($index, $kind, $prefix): void {
-					$payload = $kind === 'XMP' ? $prefix . "\x00\x00" . "\0" . "\0" . $bytes : $bytes;
-					$this->_chunks[$index] = new (static::ChunkClass)($this->_chunks[$index]->getType(), strlen($payload), 0, $payload);
-				}];
-			}
-			$seen[$kind] = true;
+		foreach ($this->classifyChunks(false)['copies'] as $place => [$kind, $chunk]) {
+			$copies[$place] = [$kind, fn (): string => (string) $this->carrierBytes($chunk, false), $this->copyWriter($chunk)];
 		}
-		// The profile under the IPTC keyword, where another holds what is read.
-		$profile = $this->readIptcProfile();
-		if ($profile !== null && !$this->getIsIptcProfileRead($profile[0])) {
-			$index = (int) $this->getTextChunkIndex(self::IptcKeyword);
-			$copies[$index] = [$profile[0], $profile[2], function (string $bytes) use ($index): void {
-				$this->_chunks[$index] = $this->rawProfileChunk(self::IptcKeyword, 'iptc', $bytes);
-			}];
-		}
-		// Another tool's raw profiles, but for the one a carrier is read from.
-		foreach ($this->findCarrierProfiles() as $index => [$kind, $bytes, $identifier, $keyword]) {
-			if ($index !== $this->getReadProfile($kind)) {
-				$copies[$index] = [$kind, $bytes, function (string $bytes) use ($index, $identifier, $keyword): void {
-					$this->_chunks[$index] = $this->rawProfileChunk($keyword, self::CarrierProfiles[$keyword], $identifier . $bytes);
-				}];
-			}
-		}
-		ksort($copies);
 		return $copies;
 	}
 
 	/**
-	 * Decodes the text of an `iTXt` payload after its keyword: a compression flag and
-	 * method, the language tag, the translated keyword, then the text.
-	 * @param string $rest The payload after the keyword and its NUL.
-	 * @return ?string The text, or null when the payload is malformed.
+	 * Reads the {@see findFurtherCopies() further copies} that read as what they are, one
+	 * at a time, noting of each whether it read: {@see classifyChunks()} then knows which
+	 * are unread carriers without reading any of them a second time.
+	 * @return \Generator<int, array{0: string, 1: \Belisoful\Image\Meta\EXIF|\Belisoful\Image\Meta\XMP|IPTC|PhotoshopIRB, 2: \Closure}>
+	 *   For each, by its place in the file: its name in a report, the carrier, and the
+	 *   function that writes its bytes back.
 	 */
-	protected function iTxtText(string $rest): ?string
+	protected function findFurtherCarriers(): \Generator
 	{
-		$compressed = ord($rest[0] ?? "\0");
-		if (strlen($rest) < 2) {
-			return null;   // cut off before the compression flag and method
+		foreach ($this->classifyChunks(false)['copies'] as $place => [$kind, $chunk]) {
+			$carrier = $this->readCopy($chunk, $kind);
+			if ($carrier !== null) {
+				yield $place => ['other ' . $kind, $carrier, $this->copyWriter($chunk)];
+			}
 		}
-		$position = strpos($rest, "\0", 2);
-		if ($position === false) {
-			return null;
-		}
-		$position = strpos($rest, "\0", $position + 1);
-		if ($position === false) {
-			return null;
-		}
-		$text = substr($rest, $position + 1);
-		if ($compressed !== 1) {
-			return $text;
-		}
-		$inflated = $this->inflate($text);
-		return $inflated === false ? null : $inflated;
 	}
 
 	/**
-	 * Decodes the PNG image data into a graphics-library image.
+	 * Measures the image data to its end.  The `IDAT` chunks are one zlib stream, and so
+	 * is the frame data of each frame of an animation; a decoder reads a stream to its end
+	 * and no further, so what follows in the same chunks is read by nobody.  Each stream
+	 * is inflated a step at a time with nothing kept -- chunks a lazy read left in its
+	 * source are read from there a piece at a time -- to at most
+	 * {@see MaxMeasuredImageData} bytes of picture in all.  A stream cut short has no end
+	 * to follow, and nothing is said of it.
+	 * @return array{0: array<int, int>, 1: ?string} By the place of each image-data chunk
+	 *   that holds bytes after the end of its stream, how many of its bytes are the
+	 *   stream's -- none for a chunk that follows the end; and why the data could not be
+	 *   measured, or null where it was, or where ext-zlib is not loaded.
+	 */
+	private function measureImageData(): array
+	{
+		// The image data, then each frame an animation reaches, as the chunks they are
+		// read from and the bytes of each that are not the stream's: a sequence number.
+		$streams = [[]];
+		$key = [static::MaxMeasuredImageData];
+		$animated = $this->getIsAnimated();
+		$frame = 0;
+		foreach ($this->_chunks as $place => $chunk) {
+			$type = $chunk->getType();
+			if ($type === PNGChunkType::ImageData) {
+				$streams[0][] = [$place, 0];
+			} elseif ($type === PNGChunkType::FrameControl && $animated && $streams[0] !== []) {
+				$streams[++$frame] = [];
+			} elseif ($type === PNGChunkType::FrameData && $frame > 0) {
+				$streams[$frame][] = [$place, 4];
+			} elseif ($type !== PNGChunkType::AppleOptimized) {
+				continue;
+			}
+			$key[] = [$place, $type, $chunk->getDeferredRange() ?? $chunk->getData()];
+		}
+		if (!$this->hasZlib()) {
+			return [[], null];
+		}
+		if (($this->_measured[0] ?? null) === $key) {
+			return $this->_measured[1];
+		}
+		$after = [];
+		$unmeasured = null;
+		$left = static::MaxMeasuredImageData;
+		foreach ($streams as $stream) {
+			$end = $this->findStreamEnd($stream, $left);
+			if (is_string($end)) {
+				$unmeasured = $end;
+				break;
+			}
+			foreach ($end === null ? [] : array_slice($stream, $end[0]) as $index => [$place, $skip]) {
+				$kept = $index === 0 ? $end[1] : 0;
+				if ($this->_chunks[$place]->getHeldSize() > max($kept, $skip)) {
+					$after[$place] = $kept;
+				}
+			}
+		}
+		$this->_measured = [$key, [$after, $unmeasured]];
+		return $this->_measured[1];
+	}
+
+	/**
+	 * Inflates one stream of image data, keeping nothing, to find where it ends.
+	 * @param array<int, array{0: int, 1: int}> $stream The place of each chunk the stream
+	 *   is read from, and the bytes each opens with that are not the stream's.
+	 * @param int $left The bytes of picture that may still be inflated; counted down.
+	 * @return null|array{0: int, 1: int}|string Which of the chunks the stream ends in
+	 *   and after how many of its bytes; null for a stream that does not end in them; or
+	 *   why it could not be measured.
+	 */
+	private function findStreamEnd(array $stream, int &$left): null|array|string
+	{
+		// Apple's optimized pictures hold a stream with no zlib header about it.
+		$context = inflate_init($this->getChunk(PNGChunkType::AppleOptimized) === null ? ZLIB_ENCODING_DEFLATE : ZLIB_ENCODING_RAW);
+		foreach ($stream as $index => [$place, $skip]) {
+			$chunk = $this->_chunks[$place];
+			$range = $chunk->getDeferredRange();
+			$size = $chunk->getHeldSize();
+			for ($at = $skip; $at < $size; $at += StreamIO::ReadSize) {
+				$piece = $range === null ? substr($chunk->getData(), $at, StreamIO::ReadSize) : $range->slice(8 + $at, min(StreamIO::ReadSize, $size - $at))->read();
+				for ($in = 0, $length = strlen($piece); $in < $length; $in += static::InflateStep) {
+					$read = inflate_get_read_len($context);
+					$inflated = @inflate_add($context, substr($piece, $in, static::InflateStep), ZLIB_SYNC_FLUSH);
+					if ($inflated === false) {
+						return 'the image data is not a compressed stream that inflates, so where the picture ends in it is not known';
+					}
+					if (inflate_get_status($context) === ZLIB_STREAM_END) {
+						return [$index, $at + $in + inflate_get_read_len($context) - $read];
+					}
+					$left -= strlen($inflated);
+					if ($left < 0) {
+						return sprintf('the image data inflates to more than the %d bytes of picture that are measured, so what may follow the end of the picture in it was not looked for', static::MaxMeasuredImageData);
+					}
+				}
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Removes the image data that follows the end of the picture
+	 * ({@see measureImageData()}): the chunk a stream ends in is cut to where it ends,
+	 * and the chunks after it that hold more of the same are removed.  A chunk a lazy
+	 * read left in its source is cut there, and not read.
+	 */
+	private function cutImageData(): void
+	{
+		$drop = [];
+		foreach ($this->measureImageData()[0] as $place => $kept) {
+			$chunk = $this->_chunks[$place];
+			$range = $chunk->getDeferredRange();
+			if ($kept === 0) {
+				$drop[] = $place;
+			} elseif ($range === null) {
+				$chunk->setData(substr($chunk->getData(), 0, $kept));
+			} else {
+				$this->_chunks[$place] = static::ChunkClass::deferred($chunk->getType(), $kept, $chunk->getOffset(), $range->slice(0, 8 + $kept));
+			}
+		}
+		$this->dropChunks($drop);
+	}
+
+	/**
+	 * Decodes the PNG image data into a graphics-library image.  A file that was opened
+	 * lazily is composed for it, which reads the image data it left in its source: where
+	 * that is more than may be read whole the picture cannot be had this way, and that is
+	 * said rather than answered as a picture that does not decode.
 	 * @param ?string $mode The {@see ImageGraphicsMode} to decode in; null for the default.
+	 * @throws \UnexpectedValueException When the file was opened lazily and its image data
+	 *   is longer than may be read whole.
 	 * @return false|\GdImage|\Imagick The image, or false when undecodable.
 	 */
 	public function getImage(?string $mode = null): false|\GdImage|\Imagick
 	{
-		return static::GraphicsClass::decode($this->getBytesDirect(), $mode);
+		$bytes = $this->getBytesDirect();
+		return static::GraphicsClass::decode($bytes === '' ? $this->toBinary() : $bytes, $mode);
 	}
 
 	/**
 	 * Re-encodes the PNG from a graphics-library image, carrying the metadata and
 	 * colour-space chunks ({@see CarriedChunks}) onto the new image data so an edit does
 	 * not strip them.  The palette and the other pixel-dependent chunks belong to the old
-	 * raster and are not carried.
+	 * raster and are not carried.  Every carried chunk is kept, in the order the file had
+	 * them, each where {@see ChunkOrder} puts its type; what the encoder wrote of a
+	 * carried type, or under a carried keyword, gives way to it.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @throws \RuntimeException When the image's graphics library cannot write PNG.
 	 */
@@ -1058,37 +2090,47 @@ class PNGImage extends ImageFile
 		if ($bytes === false) {
 			throw new \RuntimeException(sprintf('The %s graphics library on this installation cannot write PNG.', static::GraphicsClass::getModeOf($image)));
 		}
+		$key = static fn (ImageChunk $chunk): string => in_array($chunk->getType(), self::TextChunks, true) ? "\0" . self::keywordOf($chunk) : $chunk->getType();
 		$carried = [];
+		$replaced = [];   // the types and the keywords the carried chunks take the place of
 		foreach ($this->_chunks as $chunk) {
 			if (in_array($chunk->getType(), self::CarriedChunks, true)) {
 				$carried[] = $chunk;
+				$replaced[$key($chunk)] = true;
 			}
 		}
 		$this->load($bytes);
-		foreach ($carried as $chunk) {
-			$this->carryChunk($chunk);
-		}
-		$this->setBytesDirect($this->compose());
-	}
 
-	/**
-	 * Restores a chunk onto a freshly encoded PNG.  All but the textual chunks may appear
-	 * only once, so they replace whatever the encoder wrote rather than joining it; a
-	 * textual chunk is added, displacing only an earlier chunk of the same keyword.
-	 * @param ImageChunk $chunk The chunk to carry over.
-	 */
-	protected function carryChunk(ImageChunk $chunk): void
-	{
-		if (!in_array($chunk->getType(), self::TextChunks, true)) {
-			$this->setChunk($chunk);
-			return;
+		// Sorted into the new chunks in one pass: placed one at a time, each chunk was looked
+		// a place for among all those placed before it.
+		$fresh = [];
+		foreach ($this->_chunks as $chunk) {
+			if (!isset($replaced[$key($chunk)])) {
+				$fresh[] = $chunk;
+			}
 		}
-		$data = $chunk->getData();
-		$nul = strpos($data, "\0");
-		if ($nul !== false) {
-			$this->removeTextChunk(substr($data, 0, $nul));
+		$before = [];   // by the place of a new chunk, the carried chunks that go before it
+		$places = [];
+		foreach ($carried as $chunk) {
+			$type = $chunk->getType();
+			if (!isset($places[$type])) {
+				$places[$type] = count($fresh);
+				foreach ($fresh as $place => $existing) {
+					if ((self::rankOf($existing->getType()) ?? -1) >= self::rankOf($type)) {
+						$places[$type] = $place;
+						break;
+					}
+				}
+			}
+			$before[$places[$type]][] = $chunk;
 		}
-		$this->addChunk($chunk);
+		$chunks = [];
+		foreach ($fresh as $place => $chunk) {
+			array_push($chunks, ...($before[$place] ?? []), ...[$chunk]);
+		}
+		$this->_chunks = array_merge($chunks, $before[count($fresh)] ?? []);
+		$this->forgetFacts();
+		$this->setBytesDirect($this->compose());
 	}
 
 	/**
@@ -1117,6 +2159,27 @@ class PNGImage extends ImageFile
 	public function getIsAnimated(): bool
 	{
 		return $this->getChunk(PNGChunkType::AnimationControl) !== null;
+	}
+
+	/**
+	 * Indicates whether the animation keeps a default image that is not one of its
+	 * frames: image data that no `fcTL` chunk precedes, which a viewer that does not play
+	 * animations shows and one that does never shows.  {@see setApngFrames()} keeps such
+	 * an image as it is; remove it first (`removeChunk(PNGChunkType::ImageData)`) to have
+	 * the first frame become the default image instead.
+	 * @return bool Whether the default image is apart from the frames.
+	 */
+	public function getHasSeparateDefaultImage(): bool
+	{
+		foreach ($this->getIsAnimated() ? $this->_chunks : [] as $chunk) {
+			if ($chunk->getType() === PNGChunkType::FrameControl) {
+				return false;
+			}
+			if ($chunk->getType() === PNGChunkType::ImageData) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -1155,45 +2218,53 @@ class PNGImage extends ImageFile
 	 * Returns the animation frames as {@see APNGFrame} objects, each with its `fcTL`
 	 * geometry and operations and its joined image data.  The default image (the `IDAT`)
 	 * is the first frame when an `fcTL` precedes it; frames are read, not composited, so
-	 * their offsets and disposal survive.
+	 * their offsets and disposal survive.  Frame data belongs to the `fcTL` it follows,
+	 * after the default image; frame data no such chunk introduces is no frame's.
+	 * @throws \UnexpectedValueException When the file was opened lazily and the image data
+	 *   a frame is read from is longer than may be read whole.
 	 * @return array<int, APNGFrame> The frames in file order (empty when not animated).
 	 */
 	public function getApngFrames(): array
 	{
+		return $this->readFrames(null);
+	}
+
+	/**
+	 * Reads the frames, joining the image data of all of them or of one alone: joined for
+	 * every frame to hand one back, a file of many frames was copied whole for each.
+	 * @param ?int $only The one frame whose image data is wanted, or null for every frame's.
+	 * @return array<int, APNGFrame> The frames in file order.
+	 */
+	private function readFrames(?int $only): array
+	{
 		$frames = [];
 		/** @var ?APNGFrame $pending */
 		$pending = null;
-		$data = '';
+		$parts = [];
+		$held = 0;
 		$sawImageData = false;
-		$flush = static function () use (&$frames, &$pending, &$data): void {
-			if ($pending !== null) {
-				$pending->setData($data);
-				$frames[] = $pending;
-			}
-			$pending = null;
-			$data = '';
-		};
-		foreach ($this->_chunks as $chunk) {
-			switch ($chunk->getType()) {
-				case PNGChunkType::FrameControl:
-					$flush();
-					$pending = (new (static::FrameClass)())->loadFcTl($chunk->getData());
-					$pending->setIsDefault(!$sawImageData);   // an fcTL before any IDAT describes the default image
-					break;
-				case PNGChunkType::ImageData:
-					$sawImageData = true;
-					if ($pending !== null && $pending->getIsDefault()) {
-						$data .= $chunk->getData();
-					}
-					break;
-				case PNGChunkType::FrameData:
-					if ($pending !== null) {
-						$data .= substr($chunk->getData(), 4);   // drop the four-byte sequence number
-					}
-					break;
+		foreach ([...$this->_chunks, null] as $chunk) {
+			$type = $chunk?->getType() ?? PNGChunkType::FrameControl;   // the end of the chunks ends the last frame
+			$wanted = $pending !== null && ($only === null || $only === count($frames));
+			if ($type === PNGChunkType::FrameControl) {
+				if ($pending !== null) {
+					$pending->setData(implode('', $parts));
+					$frames[] = $pending;
+				}
+				$parts = [];
+				$pending = $chunk === null ? null : (new (static::FrameClass)())->loadFcTl($chunk->getData());
+				$pending?->setIsDefault(!$sawImageData);   // an fcTL before any IDAT describes the default image
+			} elseif ($type === PNGChunkType::ImageData) {
+				$sawImageData = true;
+				if ($wanted && $pending->getIsDefault()) {
+					// Counted before it is read: a lazy read left it in its source.
+					self::assertHeldSize($held += $chunk->getHeldSize());
+					$parts[] = $chunk->getData();
+				}
+			} elseif ($type === PNGChunkType::FrameData && $wanted && !$pending->getIsDefault()) {
+				$parts[] = substr($chunk->getData(), 4);   // drop the four-byte sequence number
 			}
 		}
-		$flush();
 		return $frames;
 	}
 
@@ -1207,7 +2278,7 @@ class PNGImage extends ImageFile
 	 */
 	public function getApngFrameImage(int $index, ?string $mode = null): false|\GdImage|\Imagick
 	{
-		$frames = $this->getApngFrames();
+		$frames = $this->readFrames($index);
 		if (!isset($frames[$index])) {
 			throw new \RuntimeException(sprintf('APNG frame \'%s\' is not present in the image.', $index));
 		}
@@ -1216,12 +2287,22 @@ class PNGImage extends ImageFile
 
 	/**
 	 * Rebuilds the animation from a list of frames, writing the `acTL`, one `fcTL` per
-	 * frame, the default image's `IDAT`, and the remaining frames' `fdAT` chunks with a
-	 * single ascending sequence number across them all.  The header dimensions become the
-	 * canvas the frame offsets sit on.  The first frame is the default image.
-	 * @param array<int, APNGFrame> $frames The frames; the first is the default image.
+	 * frame, and the frames' image data with a single ascending sequence number across
+	 * every `fcTL` and `fdAT`.
+	 *
+	 * In a still picture, and in an animation whose default image is its first frame, the
+	 * first frame given becomes the default image (its data the `IDAT`), and the header
+	 * dimensions become the canvas the frame offsets sit on.  An animation that keeps a
+	 * default image apart from its frames ({@see getHasSeparateDefaultImage()}) keeps it:
+	 * the image data and the canvas stay as they are, since the canvas is that image's
+	 * size and its data would no longer decode under another, and every frame given is
+	 * written as frame data after it.
+	 * @param array<int, APNGFrame> $frames The frames; the first is the default image
+	 *   unless the animation keeps one of its own.
 	 * @param int $playCount The number of plays (0 loops forever). Default 0.
 	 * @throws \RuntimeException When the frame list is empty.
+	 * @throws \InvalidArgumentException When the animation keeps a default image of its
+	 *   own and a frame does not lie within it; nothing is changed.
 	 */
 	public function setApngFrames(array $frames, int $playCount = 0): void
 	{
@@ -1237,9 +2318,21 @@ class PNGImage extends ImageFile
 			$canvasWidth = max($canvasWidth, $frame->getXOffset() + $frame->getWidth());
 			$canvasHeight = max($canvasHeight, $frame->getYOffset() + $frame->getHeight());
 		}
-		$this->setIhdrSize($canvasWidth, $canvasHeight);
-		$this->setWidthDirect($canvasWidth);
-		$this->setHeightDirect($canvasHeight);
+		$default = [];
+		if ($this->getHasSeparateDefaultImage()) {
+			if ($canvasWidth > (int) $this->getWidth() || $canvasHeight > (int) $this->getHeight()) {
+				throw new \InvalidArgumentException(sprintf('The frames reach %d by %d pixels, past the %d by %d of the default image this animation keeps apart from them; remove that image first to have the first frame take its place.', $canvasWidth, $canvasHeight, (int) $this->getWidth(), (int) $this->getHeight()));
+			}
+			foreach ($this->_chunks as $chunk) {
+				if ($chunk->getType() === PNGChunkType::ImageData) {
+					$default[] = $chunk;
+				}
+			}
+		} else {
+			$this->setIhdrSize($canvasWidth, $canvasHeight);
+			$this->setWidthDirect($canvasWidth);
+			$this->setHeightDirect($canvasHeight);
+		}
 
 		// Drop the previous animation and image data; they are rebuilt below.
 		foreach ([PNGChunkType::AnimationControl, PNGChunkType::FrameControl, PNGChunkType::FrameData, PNGChunkType::ImageData] as $type) {
@@ -1247,13 +2340,14 @@ class PNGImage extends ImageFile
 		}
 		$this->setChunk(new (static::ChunkClass)(PNGChunkType::AnimationControl, 8, 0, pack('NN', count($frames), max(0, $playCount))));
 
-		// The interleaved frame region: fcTL/IDAT for frame 0, then fcTL/fdAT per frame,
-		// with one ascending sequence number across every fcTL and fdAT.
-		$region = [];
+		// The interleaved frame region: the default image where it is kept apart, else
+		// fcTL/IDAT for frame 0, then fcTL/fdAT per frame, with one ascending sequence
+		// number across every fcTL and fdAT.
+		$region = $default;
 		$sequence = 0;
 		foreach ($frames as $index => $frame) {
 			$region[] = new (static::ChunkClass)(PNGChunkType::FrameControl, 26, 0, pack('N', $sequence++) . $frame->fcTlFields());
-			if ($index === 0) {
+			if ($index === 0 && $default === []) {
 				$region[] = new (static::ChunkClass)(PNGChunkType::ImageData, strlen($frame->getData()), 0, $frame->getData());
 			} else {
 				$payload = pack('N', $sequence++) . $frame->getData();
@@ -1261,7 +2355,9 @@ class PNGImage extends ImageFile
 			}
 		}
 		$this->spliceBeforeEnd($region);
-		$this->setBytesDirect($this->compose());
+		// The bytes a picture is decoded from; one a lazy read left in its source is
+		// composed when it is asked for.
+		$this->setBytesDirect($this->getDeferredSize() > 0 ? '' : $this->compose());
 	}
 
 	/**
@@ -1415,6 +2511,7 @@ class PNGImage extends ImageFile
 
 		$this->_chunks = [];
 		$this->_damaged = [];
+		$this->_facts = [];
 		$i = 8;
 		while ($i + 8 <= $len) {
 			$size = (int) unpack('N', substr($bytes, $i, 4))[1];
@@ -1447,11 +2544,17 @@ class PNGImage extends ImageFile
 	/**
 	 * Returns the bytes after the last chunk, where a decoder of this image does not look --
 	 * typically an appended file.  They are written back where they stood.
+	 * @throws \UnexpectedValueException When a lazy read left them in its source and they
+	 *   are longer than may be read whole.
 	 * @return string The trailing bytes, or '' when there are none.
 	 */
 	public function getTrailingData(): string
 	{
-		return is_string($this->_trailing) ? $this->_trailing : $this->_trailing->read();
+		if (is_string($this->_trailing)) {
+			return $this->_trailing;
+		}
+		self::assertFileSize($this->_trailing->getLength());
+		return $this->_trailing->read();
 	}
 
 	/**
@@ -1482,7 +2585,10 @@ class PNGImage extends ImageFile
 	 * chunks are read, but each `IDAT` pixel chunk is kept as a {@see SourceRange} into the
 	 * still-open source rather than loaded, so a PNG far larger than memory opens for a
 	 * metadata edit.  Pair it with {@see streamTo()}, which copies the deferred pixel
-	 * chunks straight through; the source must stay open and seekable until then.
+	 * chunks from there a piece at a time; the source must stay open and seekable until
+	 * then.  It reads every file as {@see fromStream()} does but for the checksums, which
+	 * it does not check: what that accepts this accepts -- a file that ends inside a
+	 * chunk is read with what it has of it -- and what one reports the other does.
 	 * @param mixed $stream The seekable {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @throws \RuntimeException When the stream is not seekable.
 	 * @throws \UnexpectedValueException When the bytes lack the PNG signature.
@@ -1497,7 +2603,10 @@ class PNGImage extends ImageFile
 	}
 
 	/**
-	 * Walks the chunk framing of a seekable stream, deferring each `IDAT` payload.
+	 * Walks the chunk framing of a seekable stream, deferring each `IDAT` payload.  The
+	 * end of the stream is found first and nothing is read or sought past it: a chunk
+	 * that states more than the stream holds is read to the end of the stream, as the
+	 * whole-file reader reads it, and not asked of the stream at its stated length.
 	 * @param mixed $stream The seekable stream or resource, positioned at the PNG start.
 	 * @throws \RuntimeException When the stream is not seekable.
 	 * @throws \UnexpectedValueException When the bytes lack the PNG signature.
@@ -1508,51 +2617,70 @@ class PNGImage extends ImageFile
 		if (!$binary->isSeekable()) {
 			throw new \RuntimeException('Lazily reading a PNG requires a seekable stream.');
 		}
-		if ($binary->readBytes(8) !== self::Signature) {
+		$origin = $binary->tell();
+		$binary->seek(0, SEEK_END);
+		$end = $binary->tell();
+		$binary->seek($origin);
+		if ($binary->readUpTo(8) !== self::Signature) {
 			throw new \UnexpectedValueException(sprintf('PNG data is invalid: %s.', 'missing PNG signature'));
 		}
 		$this->_chunks = [];
+		$this->_damaged = [];
+		$this->_facts = [];
 		$held = 0;
-		while (true) {
-			$start = $binary->tell();
-			try {
-				$header = $binary->readBytes(8);   // 4-byte length + 4-byte type
-			} catch (\RuntimeException $e) {
-				break;   // the stream ended (a well-formed PNG has already broken at IEND)
-			}
+		$at = $origin + 8;
+		while ($at + 8 <= $end) {
+			$binary->seek($at);
+			$header = $binary->readBytes(8);   // 4-byte length + 4-byte type
 			$size = (int) unpack('N', substr($header, 0, 4))[1];
 			$type = substr($header, 4, 4);
-			self::assertPartCount(count($this->_chunks) + 1, $start + 8 + $size);
+			$has = min($size, $end - $at - 8);   // what the stream holds of the payload
+			if ($type !== PNGChunkType::ImageData) {
+				self::assertHeldSize($held += $has);   // before it is read
+			}
+			// Counted against what is held and not the length of the source: a chunk left
+			// there costs its record and nothing more, however long it is.
+			self::assertPartCount(count($this->_chunks) + 1, $held, $end - $origin);
 			if ($type === PNGChunkType::ImageData) {
-				// Defer the whole on-disk chunk (length + type + payload + CRC) and skip its bytes.
-				$this->_chunks[] = static::ChunkClass::deferred($type, $size, $start + 8, new SourceRange($stream, $start, 8 + $size + 4));
-				$binary->seek($start + 8 + $size + 4);
-				continue;
+				// Left in the source: the chunk as it lies there, as much of it as there is.
+				$this->_chunks[] = static::ChunkClass::deferred($type, $has, $at + 8, new SourceRange($stream, $at, min(8 + $size + 4, $end - $at)));
+			} else {
+				$payload = $has > 0 ? $binary->readBytes($has) : '';
+				$this->_chunks[] = new (static::ChunkClass)($type, $size, $at + 8, $payload);
+				if ($type === PNGChunkType::Header && strlen($payload) >= 8) {
+					$this->setWidthDirect((int) unpack('N', substr($payload, 0, 4))[1]);
+					$this->setHeightDirect((int) unpack('N', substr($payload, 4, 4))[1]);
+				}
 			}
-			self::assertHeldSize($held += $size);   // before it is read: the size is the file's word
-			$payload = $binary->readBytes($size);
-			$binary->seek($binary->tell() + 4);   // skip the CRC
-			$this->_chunks[] = new (static::ChunkClass)($type, $size, $start + 8, $payload);
-			if ($type === PNGChunkType::Header && strlen($payload) >= 8) {
-				$this->setWidthDirect((int) unpack('N', substr($payload, 0, 4))[1]);
-				$this->setHeightDirect((int) unpack('N', substr($payload, 4, 4))[1]);
-			}
+			$at += 8 + $size + 4;   // length + type + payload + CRC
 			if ($type === PNGChunkType::End) {
-				$start += 8 + $size + 4;
 				break;
 			}
 		}
 		// What follows the last chunk stays in the source, and is copied from there.
-		$binary->seek(0, SEEK_END);
-		$length = $binary->tell() - $start;
-		$this->_trailing = $length > 0 ? new SourceRange($stream, $start, $length) : '';
+		$this->_trailing = $at < $end ? new SourceRange($stream, $at, $end - $at) : '';
 	}
 
 	/**
-	 * Writes the PNG to a target, copying each deferred `IDAT` chunk straight from the
-	 * source in bounded memory and rebuilding every other (loaded or edited) chunk.  A PNG
-	 * opened with {@see fromStreamLazy()} is rewritten around a metadata edit without ever
-	 * holding its pixels; a fully loaded PNG streams the same bytes {@see toBinary()} would.
+	 * Tells how many bytes a lazy read left in its source: the image data and what
+	 * follows the last chunk.
+	 * @return int The bytes left in the source.
+	 */
+	protected function getDeferredSize(): int
+	{
+		$deferred = is_string($this->_trailing) ? 0 : $this->_trailing->getLength();
+		foreach ($this->_chunks as $chunk) {
+			$deferred += $chunk->getDeferredRange() === null ? 0 : $chunk->getSize();
+		}
+		return $deferred;
+	}
+
+	/**
+	 * Writes the PNG to a target, copying each deferred `IDAT` chunk from the source a
+	 * piece at a time and rebuilding every other (loaded or edited) chunk.  A PNG opened
+	 * with {@see fromStreamLazy()} is rewritten around a metadata edit without ever
+	 * holding its pixels, and it is written as {@see toBinary()} writes one that was read
+	 * whole: each chunk with the length of what it holds and a checksum of its own.
 	 * @param mixed $target A writable {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @throws \InvalidArgumentException When the target is neither.
 	 * @throws \RuntimeException When the target stops accepting bytes.
@@ -1562,14 +2690,23 @@ class PNGImage extends ImageFile
 	{
 		$written = StreamIO::writeAll($target, self::Signature);
 		foreach ($this->getChunks() as $chunk) {
+			$type = $chunk->getType();
 			$range = $chunk->getDeferredRange();
-			if ($range !== null) {
-				$written += $range->writeTo($target);
+			if ($range === null) {
+				$data = $chunk->getData();
+				$written += StreamIO::writeAll($target, pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data)));
 				continue;
 			}
-			$type = $chunk->getType();
-			$data = $chunk->getData();
-			$written += StreamIO::writeAll($target, pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data)));
+			$size = $chunk->getSize();
+			$written += StreamIO::writeAll($target, pack('N', $size) . $type);
+			$checksum = hash_init('crc32b');
+			hash_update($checksum, $type);
+			for ($at = 0; $at < $size; $at += StreamIO::ReadSize) {
+				$piece = $range->slice(8 + $at, min(StreamIO::ReadSize, $size - $at))->read();
+				hash_update($checksum, $piece);
+				$written += StreamIO::writeAll($target, $piece);
+			}
+			$written += StreamIO::writeAll($target, hash_final($checksum, true));
 		}
 		return $written + (is_string($this->_trailing) ? StreamIO::writeAll($target, $this->_trailing) : $this->_trailing->writeTo($target));
 	}

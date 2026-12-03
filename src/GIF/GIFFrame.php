@@ -11,6 +11,7 @@
 namespace Belisoful\Image\GIF;
 
 use Belisoful\Image\Compression\GIFLZWCompressor;
+use Belisoful\Image\ImageFile;
 use Belisoful\Image\ImageGraphics;
 use Belisoful\Image\Stream\SourceRange;
 
@@ -25,7 +26,10 @@ use Belisoful\Image\Stream\SourceRange;
  * A frame is an *authored* frame, not a composited one: {@see getLeft()}/{@see getTop()}
  * and {@see getWidth()}/{@see getHeight()} are the sub-rectangle the file actually
  * stores, which is usually smaller than the logical screen.  Nothing is coalesced, so a
- * parse/compose cycle reproduces the frame byte for byte.
+ * parse/compose cycle reproduces the frame byte for byte -- the bits of its descriptor
+ * that say nothing ({@see getDescriptorSpare()}), a graphic control written in a form of
+ * its writer's own ({@see getGraphicControlSubBlocks()}) and the extensions that stood
+ * between that control and the image ({@see getGraphicControlAnchor()}) included.
  *
  * {@see getPixels()} decodes the LZW data into one palette-index byte per pixel,
  * undoing the four-pass interlace when the frame is interlaced; {@see setPixels()}
@@ -58,6 +62,9 @@ class GIFFrame
 	/** @var int The maximum bytes one data sub-block holds. */
 	public const MaxSubBlock = 255;
 
+	/** The most bytes of a deferred frame's data taken from its source in one piece. */
+	protected const ReadPiece = 0x10000;
+
 	/** @var int The frame's left position on the logical screen. */
 	private int $_left = 0;
 
@@ -79,8 +86,20 @@ class GIFFrame
 	/** @var ?string The local color table as RGB triplets, or null when absent. */
 	private ?string $_localColorTable = null;
 
+	/**
+	 * @var int The bits of the descriptor's packed field that say nothing: the two that
+	 *   are reserved, and the three that size a local color table while there is none.
+	 */
+	private int $_descriptorSpare = 0;
+
 	/** @var int The LZW minimum code size. */
 	private int $_minCodeSize = 8;
+
+	/**
+	 * @var ?array{0: int, 1: string, 2: int, 3: int} Where the picture ends in the image
+	 *   data ({@see GIFLZWCompressor::measure()}), once it has been looked for.
+	 */
+	private ?array $_dataEnd = null;
 
 	/** @var array<int, string> The LZW data sub-blocks, in the framing they were read with. */
 	private array $_dataSubBlocks = [];
@@ -105,6 +124,15 @@ class GIFFrame
 
 	/** @var int The Graphic Control Extension's three reserved bits, preserved as read. */
 	private int $_graphicControlReserved = 0;
+
+	/**
+	 * @var ?array<int, string> The sub-blocks the Graphic Control Extension was read as,
+	 *   or null for one that is written the format's way.
+	 */
+	private ?array $_graphicControlSubBlocks = null;
+
+	/** @var ?GIFExtension The extension block before the image that the Graphic Control Extension is written ahead of; null for directly before the image. */
+	private ?GIFExtension $_graphicControlAnchor = null;
 
 	//
 	// ─── Geometry ────────────────────────────────────────────────────────────
@@ -144,6 +172,7 @@ class GIFFrame
 	public function setWidth(int $value): void
 	{
 		$this->_width = $value & 0xFFFF;
+		$this->_dataEnd = null;
 	}
 
 	/** @return int The frame height in pixels. */
@@ -156,6 +185,7 @@ class GIFFrame
 	public function setHeight(int $value): void
 	{
 		$this->_height = $value & 0xFFFF;
+		$this->_dataEnd = null;
 	}
 
 	/** @return bool Whether the rows are interlaced. */
@@ -174,7 +204,8 @@ class GIFFrame
 		if ($value === $this->_interlaced) {
 			return;
 		}
-		$pixels = $this->_dataSubBlocks === [] ? null : $this->getPixels();
+		// Data left in its source by a lazy read is the frame's as much as data in hand.
+		$pixels = $this->_dataSubBlocks === [] && $this->_dataRange === null ? null : $this->getPixels();
 		$this->_interlaced = $value;
 		if ($pixels !== null) {
 			$this->setPixels($pixels);
@@ -191,6 +222,24 @@ class GIFFrame
 	public function setSorted(bool $value): void
 	{
 		$this->_sorted = $value;
+	}
+
+	/**
+	 * Returns the bits of the descriptor's packed field that say nothing of the frame: the
+	 * two the format reserves (0x18), and the three that give the size of a local color
+	 * table (0x07), which are written as they were read only while the frame has no table
+	 * of its own.  They are kept so that a frame is written as the bytes it was read from.
+	 * @return int The five bits, in the places they have in the packed field.
+	 */
+	public function getDescriptorSpare(): int
+	{
+		return $this->_descriptorSpare;
+	}
+
+	/** @param int $value The reserved bits (0x18) and the size bits of a table that is not there (0x07). */
+	public function setDescriptorSpare(int $value): void
+	{
+		$this->_descriptorSpare = $value & 0x1F;
 	}
 
 	//
@@ -236,10 +285,101 @@ class GIFFrame
 		return $this->_hasGraphicControl;
 	}
 
-	/** @param bool $value Whether to write a Graphic Control Extension. */
+	/**
+	 * Sets whether the frame has a Graphic Control Extension.  One that is dropped takes
+	 * the form it was read in and its place among the extensions with it.
+	 * @param bool $value Whether to write a Graphic Control Extension.
+	 */
 	public function setHasGraphicControl(bool $value): void
 	{
 		$this->_hasGraphicControl = $value;
+		if (!$value) {
+			$this->_graphicControlSubBlocks = null;
+			$this->_graphicControlAnchor = null;
+		}
+	}
+
+	/**
+	 * Returns the sub-blocks the Graphic Control Extension was read as.  The format gives
+	 * it one sub-block of four bytes; a writer that gave it more, or split it otherwise, or
+	 * left a color index in it with no transparent color, has it written back that way --
+	 * with the frame's own fields in the four bytes that are theirs -- so that the file
+	 * stays the bytes it was read from.
+	 * @return ?array<int, string> The sub-blocks as read, or null for an extension that is
+	 *   written the format's way.
+	 */
+	public function getGraphicControlSubBlocks(): ?array
+	{
+		return $this->_graphicControlSubBlocks;
+	}
+
+	/**
+	 * Gives the frame its Graphic Control Extension as the sub-blocks of one: the delay,
+	 * the disposal method, the user-input flag and the transparent index are read from
+	 * their first four bytes, and the sub-blocks are kept as the form to write it in.
+	 * Null leaves the fields as they are and has the extension written the format's way,
+	 * which is how the bytes past the four it defines ({@see getGraphicControlExcess()})
+	 * are removed.
+	 * @param ?array<int, string> $value The sub-blocks, or null.
+	 * @throws \InvalidArgumentException When the sub-blocks hold fewer than four bytes.
+	 */
+	public function setGraphicControlSubBlocks(?array $value): void
+	{
+		if ($value === null) {
+			$this->_graphicControlSubBlocks = null;
+			return;
+		}
+		$blocks = [];
+		foreach ($value as $block) {
+			foreach ($block === '' ? [] : str_split($block, self::MaxSubBlock) as $piece) {
+				$blocks[] = $piece;
+			}
+		}
+		$data = implode('', $blocks);
+		if (strlen($data) < 4) {
+			throw new \InvalidArgumentException(sprintf('A GIF graphic control extension holds four bytes; %d were given.', strlen($data)));
+		}
+		$packed = ord($data[0]);
+		$this->_hasGraphicControl = true;
+		$this->_graphicControlReserved = ($packed >> 5) & 0x07;
+		$this->_disposalMethod = ($packed >> 2) & 0x07;
+		$this->_userInput = ($packed & 0x02) !== 0;
+		$this->_delayTime = unpack('v', $data, 1)[1];
+		$this->_transparentIndex = ($packed & 0x01) !== 0 ? ord($data[3]) : null;
+		$this->_graphicControlSubBlocks = $blocks;
+	}
+
+	/**
+	 * Tells how many bytes the Graphic Control Extension holds past the four the format
+	 * defines.  No decoder reads them, so a scrub reports them and removes them.
+	 * @return int The bytes past the definition; none for a frame with no such extension.
+	 */
+	public function getGraphicControlExcess(): int
+	{
+		return $this->_hasGraphicControl && $this->_graphicControlSubBlocks !== null
+			? strlen(implode('', $this->_graphicControlSubBlocks)) - 4
+			: 0;
+	}
+
+	/**
+	 * Returns the extension block the Graphic Control Extension is written ahead of.  The
+	 * format's grammar has the control directly before its image, and writers put other
+	 * extensions between the two all the same -- ExifTool the comment and the XMP packet
+	 * it adds to an animation.  A file read that way is written that way: the frame
+	 * remembers the first block that stood behind its control, and the container writes
+	 * the control ahead of that block for as long as it stands among the extensions
+	 * before the image.  Once it does not, the control goes where the grammar has it.
+	 * @return ?GIFExtension The block, or null for a control written directly before its image.
+	 */
+	public function getGraphicControlAnchor(): ?GIFExtension
+	{
+		return $this->_graphicControlAnchor;
+	}
+
+	/** @param ?GIFExtension $value The extension block before the image that the control is written ahead of, or null for directly before the image. */
+	public function setGraphicControlAnchor(?GIFExtension $value): void
+	{
+		$this->_graphicControlAnchor = $value;
 	}
 
 	/** @return int The delay before the next frame, in hundredths of a second. */
@@ -347,26 +487,71 @@ class GIFFrame
 		return $this->_minCodeSize;
 	}
 
-	/** @param int $value The LZW minimum code size (2-8). */
+	/**
+	 * Sets the LZW minimum code size.  The format has it between 2 and 8; the 1 that some
+	 * encoders of two-color images wrote is taken as well, since decoders in use read it
+	 * and data read with it has to be written back under it.  The frame's own encoder
+	 * never writes less than 2.
+	 * @param int $value The LZW minimum code size (2-8, or the 1 some files state).
+	 * @throws \InvalidArgumentException When the size is outside 1 to 8.
+	 */
 	public function setMinCodeSize(int $value): void
 	{
-		if ($value < 2 || $value > 8) {
-			throw new \InvalidArgumentException(sprintf('GIF LZW minimum code size \'%s\' must be between 2 and 8.', $value));
+		if ($value < GIFLZWCompressor::MinReadCodeSize || $value > GIFLZWCompressor::MaxMinCodeSize) {
+			throw new \InvalidArgumentException(sprintf('GIF LZW minimum code size \'%s\' must be between 2 and 8, or the 1 some files state.', $value));
 		}
 		$this->_minCodeSize = $value;
+		$this->_dataEnd = null;
 	}
 
 	/**
 	 * Returns the LZW data sub-blocks in their original framing, materializing a deferred
 	 * frame's data from its source on demand.
+	 * @throws \UnexpectedValueException When the data was left in its source by a lazy
+	 *   read and is longer than the {@see ImageFile::getMaxFileSize() file ceiling}.
 	 * @return array<int, string> The sub-blocks.
 	 */
 	public function getDataSubBlocks(): array
 	{
-		if ($this->_dataRange !== null) {
-			return self::splitSubBlocks($this->_dataRange->read());
+		if ($this->_dataRange === null) {
+			return $this->_dataSubBlocks;
 		}
-		return $this->_dataSubBlocks;
+		$ceiling = ImageFile::getMaxFileSize();
+		if ($ceiling !== null && $this->_dataRange->getLength() > $ceiling) {
+			throw new \UnexpectedValueException(sprintf('The GIF frame was opened lazily and left %d bytes of image data in its source, more than the %d that may be read whole; raise that ceiling with ImageFile::setMaxFileSize() or the memory budget.', $this->_dataRange->getLength(), $ceiling));
+		}
+		return iterator_to_array($this->subBlocks(), false);
+	}
+
+	/**
+	 * Goes through the data sub-blocks one at a time, wherever they are held: those of a
+	 * deferred frame are taken from its source a piece at a time, so the data is never
+	 * all in hand.
+	 * @return \Generator<int, string> Each sub-block, by where its length byte lies in the
+	 *   run of them.
+	 */
+	private function subBlocks(): \Generator
+	{
+		$offset = 0;
+		if ($this->_dataRange === null) {
+			foreach ($this->_dataSubBlocks as $block) {
+				yield $offset => $block;
+				$offset += 1 + strlen($block);
+			}
+			return;
+		}
+		$length = $this->_dataRange->getLength();
+		$carry = '';
+		for ($read = 0; $read < $length; $read += $take) {
+			$take = min(static::ReadPiece, $length - $read);
+			$buffer = $carry . $this->_dataRange->slice($read, $take)->read();
+			$end = strlen($buffer);
+			for ($at = 0; $at < $end && ($size = ord($buffer[$at])) !== 0 && $at + $size < $end; $at += 1 + $size) {
+				yield $offset + $at => substr($buffer, $at + 1, $size);
+			}
+			$carry = substr($buffer, $at);   // the sub-block the piece ended in, for the next
+			$offset += $at;
+		}
 	}
 
 	/**
@@ -379,6 +564,7 @@ class GIFFrame
 		// A sub-block of no bytes is the terminator, so it is never one of the data's.
 		$this->_dataSubBlocks = array_values(array_filter($value, static fn (string $block): bool => $block !== ''));
 		$this->_dataRange = null;
+		$this->_dataEnd = null;
 	}
 
 	/**
@@ -390,6 +576,7 @@ class GIFFrame
 	{
 		$this->_dataRange = $range;
 		$this->_dataSubBlocks = [];
+		$this->_dataEnd = null;
 	}
 
 	/**
@@ -402,34 +589,15 @@ class GIFFrame
 	}
 
 	/**
-	 * Splits a raw image-data run (length-prefixed sub-blocks ended by a zero block) into
-	 * its sub-block chunks.
-	 * @param string $run The raw run.
-	 * @return array<int, string> The sub-block chunks.
-	 */
-	private static function splitSubBlocks(string $run): array
-	{
-		$chunks = [];
-		$i = 0;
-		$len = strlen($run);
-		while ($i < $len) {
-			$size = ord($run[$i]);
-			if ($size === 0) {
-				break;
-			}
-			$chunks[] = substr($run, $i + 1, $size);
-			$i += 1 + $size;
-		}
-		return $chunks;
-	}
-
-	/**
-	 * Returns the raw LZW-compressed bytes, the sub-blocks joined.
+	 * Returns the raw LZW-compressed bytes, the sub-blocks joined.  Those of a deferred
+	 * frame are read from its source, as {@see getDataSubBlocks()} reads them.
+	 * @throws \UnexpectedValueException When the data was left in its source by a lazy
+	 *   read and is longer than the {@see ImageFile::getMaxFileSize() file ceiling}.
 	 * @return string The compressed data.
 	 */
 	public function getLzwData(): string
 	{
-		return implode('', $this->_dataSubBlocks);
+		return implode('', $this->getDataSubBlocks());
 	}
 
 	/**
@@ -440,6 +608,90 @@ class GIFFrame
 	{
 		$this->_dataSubBlocks = $value === '' ? [] : str_split($value, self::MaxSubBlock);
 		$this->_dataRange = null;
+		$this->_dataEnd = null;
+	}
+
+	/**
+	 * Finds where the picture ends in the image data, once for the data the frame has:
+	 * the codes are walked wherever the data is held, and none of it is decoded or joined.
+	 *
+	 * Data of a minimum code size of 1 is read two ways by the decoders in use
+	 * ({@see GIFLZWCompressor}), and cut by the wrong one it would be another picture to
+	 * the readers of the other.  Where the reading of GD and ImageMagick does not come to
+	 * an end code with every pixel decoded and the other reading does, the data is taken
+	 * to be written for that one.
+	 * @return array{0: int, 1: string, 2: int, 3: int} What {@see GIFLZWCompressor::measure()} answers.
+	 */
+	private function measureData(): array
+	{
+		if ($this->_dataEnd !== null) {
+			return $this->_dataEnd;
+		}
+		$pixels = $this->_width * $this->_height;
+		$end = GIFLZWCompressor::measure($this->subBlocks(), $this->_minCodeSize, $pixels);
+		if ($this->_minCodeSize < GIFLZWCompressor::MinMinCodeSize && ($end[1] !== '' || $end[3] < $pixels)) {
+			$other = GIFLZWCompressor::measure($this->subBlocks(), $this->_minCodeSize, $pixels, true);
+			if ($other[1] === '' && $other[3] >= $pixels) {
+				$end = $other;
+			}
+		}
+		return $this->_dataEnd = $end;
+	}
+
+	/**
+	 * Tells how many bytes of the image data lie after the picture: past the code that
+	 * ends the data, past a code that is none, or past the last pixel the frame has.  A
+	 * decoder stops at each of those, so nothing reads what follows, and a sub-block of
+	 * anything at all can be put there.  A scrub reports the bytes and removes them
+	 * ({@see trimData()}).
+	 * @return int The bytes of the data that no decoder of the picture reads.
+	 */
+	public function getDataExcess(): int
+	{
+		[$keep, $end, $length] = $this->measureData();
+		return max(0, $length - $keep - strlen($end));
+	}
+
+	/**
+	 * Removes the bytes of the image data that lie after the picture
+	 * ({@see getDataExcess()}).  The sub-blocks before them keep their framing, and data
+	 * that did not end itself where the picture does is given the code that ends it.  The
+	 * data of a deferred frame stays in its source: the range is cut where the picture
+	 * ends and the last bytes are written in place of what stood there, so that removing
+	 * what follows a picture too large to hold does not mean holding it.
+	 * @return int The number of bytes removed.
+	 */
+	public function trimData(): int
+	{
+		$excess = $this->getDataExcess();
+		if ($excess === 0) {
+			return 0;
+		}
+		[$keep, $end] = $this->measureData();
+		// The sub-blocks that lie before the end of the picture whole, then the one it ends
+		// in: there is one, since bytes follow that end.
+		$blocks = $this->subBlocks();
+		$whole = 0;
+		for ($seen = 0; $seen + strlen($blocks->current()) <= $keep; $blocks->next()) {
+			$seen += strlen($blocks->current());
+			$whole++;
+		}
+		$offset = $blocks->key();
+		$last = substr($blocks->current(), 0, $keep - $seen) . $end;
+		$pieces = $last === '' ? [] : str_split($last, self::MaxSubBlock);
+		if ($this->_dataRange === null) {
+			$this->_dataSubBlocks = array_merge(array_slice($this->_dataSubBlocks, 0, $whole), $pieces);
+		} else {
+			$patch = '';
+			foreach ($pieces as $piece) {
+				$patch .= chr(strlen($piece)) . $piece;
+			}
+			$patch .= "\x00";
+			// Shorter than what it replaces, so it is written over the source's own bytes there.
+			$this->_dataRange = $this->_dataRange->slice(0, $offset + strlen($patch))->withPatches([[$offset, $patch]]);
+		}
+		$this->_dataEnd = null;
+		return $excess;
 	}
 
 	/**
@@ -497,14 +749,16 @@ class GIFFrame
 	 * @param string $palette The effective color table as RGB triplets — the frame's
 	 *   own when it has one, otherwise the file's global table.
 	 * @param ?string $mode The graphics library name, or null for the default.
-	 * @throws \InvalidArgumentException When the frame has no pixels to render.
-	 * @throws \RuntimeException When the frame has no pixels to render.
+	 * @throws \UnexpectedValueException When the frame has no pixels to render, or its
+	 *   data does not decode.
+	 * @throws \RuntimeException When the graphics library cannot build the image.
 	 * @return \GdImage|\Imagick The rendered frame.
 	 */
 	public function getImage(string $palette, ?string $mode = null): \GdImage|\Imagick
 	{
 		if ($this->_width < 1 || $this->_height < 1) {
-			throw new \InvalidArgumentException('A GIF frame with no pixel dimensions cannot be rendered.');
+			// What the file states, not what the caller passed: refused as data is.
+			throw new \UnexpectedValueException('A GIF frame with no pixel dimensions cannot be rendered.');
 		}
 		$indexes = $this->getPixels();
 		$colors = strlen($palette) >= 3 ? intdiv(strlen($palette), 3) : 1;
@@ -516,7 +770,7 @@ class GIFFrame
 		}
 		$image = static::GraphicsClass::fromRgbPixels($rgb, $this->_width, $this->_height, $mode);
 		if ($image === false) {
-			throw new \InvalidArgumentException('The graphics library could not build an image from the GIF frame\'s pixels.');
+			throw new \RuntimeException('The graphics library could not build an image from the GIF frame\'s pixels.');
 		}
 		return $image;
 	}
@@ -530,8 +784,8 @@ class GIFFrame
 	{
 		[$width, $height] = static::GraphicsClass::getSize($image);
 		[$palette, $pixels] = static::GraphicsClass::paletteQuantize($image);
-		$this->_width = $width;
-		$this->_height = $height;
+		$this->setWidth($width);
+		$this->setHeight($height);
 		$this->setLocalColorTable($palette);
 		$this->_minCodeSize = static::minCodeSizeFor($this->_localColorTable);
 		$ordered = $this->_interlaced ? static::interlace($pixels, $width, $height) : $pixels;
@@ -557,11 +811,14 @@ class GIFFrame
 	 * its header, then each data sub-block behind its length.  A stored sub-block is
 	 * handed on as it is, so the file is written without the frame's data being gathered
 	 * into a string of its own first.
+	 * @param bool $withGraphicControl Whether the parts begin with the frame's Graphic
+	 *   Control Extension; false where the container has written it already, ahead of the
+	 *   extensions that stand between the two. Default true.
 	 * @return string[] The parts, in order.
 	 */
-	public function toParts(): array
+	public function toParts(bool $withGraphicControl = true): array
 	{
-		$parts = [$this->frameHeaderBytes()];
+		$parts = [$this->frameHeaderBytes($withGraphicControl)];
 		if ($this->_dataRange !== null) {
 			$parts[] = $this->_dataRange->read();
 			return $parts;
@@ -577,27 +834,55 @@ class GIFFrame
 	}
 
 	/**
+	 * Returns the frame's Graphic Control Extension: the delay, the disposal method, the
+	 * user-input flag and the transparent index in the four bytes the format defines, in
+	 * one sub-block -- or, for an extension {@see getGraphicControlSubBlocks() read in
+	 * another form}, in the sub-blocks it was read as, with whatever else they held.
+	 * @return string The extension bytes, or '' for a frame that has none.
+	 */
+	public function graphicControlBytes(): string
+	{
+		if (!$this->_hasGraphicControl) {
+			return '';
+		}
+		$packed = (($this->_graphicControlReserved & 0x07) << 5)
+			| (($this->_disposalMethod & 0x07) << 2)
+			| ($this->_userInput ? 0x02 : 0)
+			| ($this->_transparentIndex !== null ? 0x01 : 0);
+		$fields = chr($packed) . pack('v', $this->_delayTime) . chr($this->_transparentIndex ?? 0);
+		$out = chr(GIFBlockType::ExtensionIntroducer) . chr(GIFBlockType::GraphicControlLabel);
+		if ($this->_graphicControlSubBlocks === null) {
+			return $out . chr(4) . $fields . "\x00";
+		}
+		$data = implode('', $this->_graphicControlSubBlocks);
+		if ($this->_transparentIndex === null) {
+			$fields[3] = $data[3];   // the index a file states with no transparent color says nothing, and is kept
+		}
+		$data = substr_replace($data, $fields, 0, 4);
+		$at = 0;
+		foreach ($this->_graphicControlSubBlocks as $block) {
+			$out .= chr(strlen($block)) . substr($data, $at, strlen($block));
+			$at += strlen($block);
+		}
+		return $out . "\x00";
+	}
+
+	/**
 	 * Returns the frame's bytes up to (and including) the LZW minimum-code-size: the
 	 * graphic-control extension, the image descriptor, the local colour table, and the
 	 * minimum-code-size byte — everything before the data sub-blocks.
+	 * @param bool $withGraphicControl Whether the bytes begin with the frame's Graphic
+	 *   Control Extension; false where the container has written it already. Default true.
 	 * @return string The frame header bytes.
 	 */
-	public function frameHeaderBytes(): string
+	public function frameHeaderBytes(bool $withGraphicControl = true): string
 	{
-		$out = '';
-		if ($this->_hasGraphicControl) {
-			$packed = (($this->_graphicControlReserved & 0x07) << 5)
-				| (($this->_disposalMethod & 0x07) << 2)
-				| ($this->_userInput ? 0x02 : 0)
-				| ($this->_transparentIndex !== null ? 0x01 : 0);
-			$out .= chr(GIFBlockType::ExtensionIntroducer) . chr(GIFBlockType::GraphicControlLabel) . chr(4)
-				. chr($packed) . pack('v', $this->_delayTime)
-				. chr($this->_transparentIndex ?? 0) . "\x00";
-		}
+		$out = $withGraphicControl ? $this->graphicControlBytes() : '';
 		$packed = ($this->_localColorTable !== null ? 0x80 : 0)
 			| ($this->_interlaced ? 0x40 : 0)
 			| ($this->_sorted ? 0x20 : 0)
-			| ($this->_localColorTable !== null ? (static::tableSizeBits($this->_localColorTable) & 0x07) : 0);
+			| ($this->_descriptorSpare & 0x18)
+			| ($this->_localColorTable !== null ? (static::tableSizeBits($this->_localColorTable) & 0x07) : $this->_descriptorSpare & 0x07);
 		$out .= chr(GIFBlockType::ImageSeparator) . pack('vvvv', $this->_left, $this->_top, $this->_width, $this->_height) . chr($packed);
 		if ($this->_localColorTable !== null) {
 			$out .= $this->_localColorTable;

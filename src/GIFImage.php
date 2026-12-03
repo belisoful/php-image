@@ -10,6 +10,7 @@
 
 namespace Belisoful\Image;
 
+use Belisoful\Image\Compression\GIFLZWCompressor;
 use Belisoful\Image\GIF\GIFExtension;
 use Belisoful\Image\GIF\GIFBlockType;
 use Belisoful\Image\GIF\GIFFrame;
@@ -29,8 +30,15 @@ use Belisoful\Image\Stream\StreamIO;
  * Frames are *authored*, not composited.  Each keeps the sub-rectangle, interlace flag,
  * local color table, delay, disposal method, and transparent index the file actually
  * stores, and the block order is preserved, so a parse/compose cycle reproduces the file
- * byte for byte — including the sub-block framing and the exact case of application
- * extension identities such as `XMP DataXMP` and `ICCRGBG1012`.
+ * byte for byte — including the sub-block framing, the exact case of application
+ * extension identities such as `XMP DataXMP` and `ICCRGBG1012`, the place of a graphic
+ * control that other extensions stand between and its image (the layout ExifTool
+ * leaves), and whether the file ends with its trailer.
+ *
+ * A Graphic Control Extension belongs to the image that follows it and is that
+ * {@see GIFFrame}'s to answer for.  One that no image follows -- before a plain text
+ * extension, before another control, or at the end of the file -- controls no picture
+ * and stays in the block stream as the extension it is.
  *
  * ```php
  * $gif = GIFImage::fromFile('animation.gif');
@@ -90,6 +98,16 @@ class GIFImage extends ImageFile
 	/** @var string[] The identities that state how an animation loops, which are the picture's. */
 	public const AnimationIdentities = [self::NetscapeIdentity, 'ANIMEXTS1.0'];
 
+	/** @var int The length of what names an application: eight bytes of identifier and three of authentication code. */
+	public const IdentityLength = 11;
+
+	/**
+	 * @var array<int, int> The sub-blocks a loop extension defines, by the byte each
+	 *   begins with, and the length of each: the loop count (a 1 and two bytes) and the
+	 *   buffer size (a 2 and four).
+	 */
+	public const LoopBlockLengths = [1 => 3, 2 => 5];
+
 	/**
 	 * @var array<string, string> The identities ImageMagick writes an IPTC record set and
 	 *   a Photoshop resource block under, each with the kind of carrier it holds.  The
@@ -116,8 +134,17 @@ class GIFImage extends ImageFile
 	/** @var int The pixel aspect ratio field. */
 	private int $_aspectRatio = 0;
 
+	/** @var int The size bits of the screen descriptor's packed field, as read, while there is no global color table for them to size. */
+	private int $_spareTableBits = 0;
+
 	/** @var array<int, GIFExtension|GIFFrame> The block stream, in file order. */
 	private array $_blocks = [];
+
+	/** @var ?array<int, GIFFrame> The frames of the block stream, once they are asked for and until the stream changes. */
+	private ?array $_frames = null;
+
+	/** @var bool Whether the file ends with its trailer byte. */
+	private bool $_hasTrailer = true;
 
 	/** @var bool Whether a GIF87a stays that version though it holds extensions: it was read so, or the caller set it. */
 	private bool $_keepsVersion = false;
@@ -125,20 +152,30 @@ class GIFImage extends ImageFile
 	/** @var string Any bytes following the trailer, preserved verbatim. */
 	private string $_trailingBytes = '';
 
-	/** @var int The blocks and data sub-blocks the parse has counted. */
+	/**
+	 * How many data sub-blocks are counted as one part.  A sub-block is a string in a list
+	 * and no object: measured at 30 to 90 bytes beside its own, where a part is paid for
+	 * at {@see ImageFile::BudgetBytesPerPart}.
+	 */
+	public const SubBlocksPerPart = 16;
+
+	/** @var int The blocks the parse has counted. */
 	private int $_partCount = 0;
 
-	/** @var int The length of the data the parse has walked, for the part ceiling. */
+	/** @var int The data sub-blocks the parse has counted. */
+	private int $_subBlockCount = 0;
+
+	/** @var int The bytes held that the parts are counted in: all of them, or what a lazy read has read whole. */
 	private int $_partBytes = 0;
+
+	/** @var ?int The length of the source of a lazy read, or null when all of it is held. */
+	private ?int $_partLength = null;
 
 	/** @var int The bytes a lazy read has read whole, beside the picture data it leaves in its source. */
 	private int $_heldBytes = 0;
 
 	/** The most bytes a lazy read takes from its source in one piece. */
 	protected const ReadPiece = 0x10000;
-
-	/** @var null|false|int Where the parse in progress last found an XMP packet's trailer; false when there is none ahead, null before it has looked. */
-	private null|false|int $_xmpTrailer = null;
 
 	/**
 	 * Returns the format name.
@@ -190,30 +227,59 @@ class GIFImage extends ImageFile
 	}
 
 	/**
-	 * Reports a GIF87a that holds extension blocks, which that version does not define.
+	 * Reports a GIF87a that holds extension blocks, which that version does not define,
+	 * and a file that ends without its trailer.
 	 * @param int $types The {@see ConformanceCategory} flags to report.
 	 * @return array<string, string> What is wrong, by field.
 	 */
 	protected function validateFormat(int $types): array
 	{
-		if (($types & ConformanceCategory::Structure) && $this->getVersion() === self::Signature87a && $this->holdsExtensions()) {
-			return ['GIF version' => 'the file is GIF87a and holds extension blocks, which GIF89a defines'];
+		$problems = [];
+		if (($types & ConformanceCategory::Structure) === 0) {
+			return $problems;
 		}
-		return [];
+		if ($this->getVersion() === self::Signature87a && $this->holdsExtensions()) {
+			$problems['GIF version'] = 'the file is GIF87a and holds extension blocks, which GIF89a defines';
+		}
+		if (!$this->getHasTrailer()) {
+			$problems['GIF trailer'] = 'the file ends without the trailer byte that closes it';
+		}
+		return $problems;
 	}
 
 	/**
-	 * Makes a GIF87a that holds extension blocks a GIF89a.
+	 * Makes a GIF87a that holds extension blocks a GIF89a, and gives a file that ends
+	 * without its trailer the trailer.
 	 * @param int $types The {@see ConformanceCategory} flags to correct.
 	 * @return int The number of corrections made.
 	 */
 	protected function conformFormat(int $types): int
 	{
-		if ($this->validateFormat($types) === []) {
-			return 0;
+		$problems = $this->validateFormat($types);
+		if (isset($problems['GIF version'])) {
+			$this->_version = self::Signature89a;
 		}
-		$this->_version = self::Signature89a;
-		return 1;
+		if (isset($problems['GIF trailer'])) {
+			$this->_hasTrailer = true;
+		}
+		return count($problems);
+	}
+
+	/**
+	 * Tells whether the file ends with its trailer byte.  One that was read without it is
+	 * written without it, as it was read, unless bytes follow where the trailer goes;
+	 * {@see validate()} reports it and {@see conform()} adds the byte.
+	 * @return bool Whether the trailer is written.
+	 */
+	public function getHasTrailer(): bool
+	{
+		return $this->_hasTrailer || $this->_trailingBytes !== '';
+	}
+
+	/** @param bool $value Whether the file ends with its trailer byte. */
+	public function setHasTrailer(bool $value): void
+	{
+		$this->_hasTrailer = $value;
 	}
 
 	/**
@@ -328,15 +394,18 @@ class GIFImage extends ImageFile
 	public function setBlocks(array $value): void
 	{
 		$this->_blocks = array_values($value);
+		$this->_frames = null;
 	}
 
 	/**
-	 * Returns the frames in file order.
+	 * Returns the frames in file order.  The list is made once and kept until the block
+	 * stream changes: made for every call, a loop over the frames by index went through
+	 * the whole stream for each of them.
 	 * @return array<int, GIFFrame> The frames.
 	 */
 	public function getFrames(): array
 	{
-		return array_values(array_filter($this->_blocks, fn ($b) => $b instanceof GIFFrame));
+		return $this->_frames ??= array_values(array_filter($this->_blocks, fn ($b) => $b instanceof GIFFrame));
 	}
 
 	/**
@@ -374,6 +443,7 @@ class GIFImage extends ImageFile
 	public function addFrame(GIFFrame $frame): void
 	{
 		$this->_blocks[] = $frame;
+		$this->_frames = null;
 	}
 
 	/**
@@ -389,7 +459,7 @@ class GIFImage extends ImageFile
 		}
 		$at = array_search($frame, $this->_blocks, true);
 		unset($this->_blocks[$at]);
-		$this->_blocks = array_values($this->_blocks);
+		$this->setBlocks($this->_blocks);
 		return true;
 	}
 
@@ -400,6 +470,7 @@ class GIFImage extends ImageFile
 	public function addExtension(GIFExtension $extension): void
 	{
 		$this->_blocks[] = $extension;
+		$this->_frames = null;
 	}
 
 	/**
@@ -452,7 +523,7 @@ class GIFImage extends ImageFile
 	 */
 	public function addComment(string $text): void
 	{
-		$this->_blocks[] = static::ExtensionClass::comment($text);
+		$this->addExtension(static::ExtensionClass::comment($text));
 	}
 
 	/**
@@ -502,14 +573,14 @@ class GIFImage extends ImageFile
 				$kept[] = $block;
 			}
 		}
-		$this->_blocks = $kept;
+		$this->setBlocks($kept);
 		return $removed;
 	}
 
 	/**
 	 * Finds what a GIF holds that this class does not read: the bytes after the trailer,
-	 * and the application extensions that are, or may be, metadata
-	 * ({@see classifyUnreadExtension()}).
+	 * the extensions that are, or may be, metadata ({@see classifyUnreadBlocks()}), and
+	 * what the blocks that stay hold past their definitions ({@see findExcess()}).
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
 	 *   it is and how much, and a function that removes it.
 	 */
@@ -525,23 +596,49 @@ class GIFImage extends ImageFile
 			];
 		}
 		$kinds = [];
-		foreach ($this->classifyUnreadBlocks() as $index => [$name, $category, $what]) {
-			$kinds[$name] ??= [$category, $what, 0, 0];
+		$whole = $this->classifyUnreadBlocks();
+		foreach ($whole as $index => [$name, $category, $what]) {
+			$kinds[$name] ??= [$category, $what, 0, 0, []];
 			$kinds[$name][2]++;
 			$kinds[$name][3] += strlen($this->_blocks[$index]->getData());
+			$kinds[$name][4][spl_object_id($this->_blocks[$index])] = $this->_blocks[$index];
 		}
-		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
-			$found[$name] = [$category, self::describeUnread($count, 'extension', $bytes, $what), function () use ($name): void {
-				$unread = array_filter($this->classifyUnreadBlocks(), static fn (array $kind): bool => $kind[0] === $name);
-				$this->_blocks = array_values(array_diff_key($this->_blocks, $unread));
+		foreach ($kinds as $name => [$category, $what, $count, $bytes, $blocks]) {
+			// The blocks that were found, and not the ones that would be told apart when the
+			// function is called: by then the packet or the profile ahead of a second copy
+			// may be gone, the copy the first of its kind, and a scrub of everything would
+			// have left it for the next one to find.
+			$found[$name] = [$category, self::describeUnread($count, 'extension', $bytes, $what), function () use ($blocks): void {
+				$this->setBlocks(array_filter($this->_blocks, static fn ($block): bool => !isset($blocks[spl_object_id($block)])));
+			}];
+		}
+		$kinds = [];
+		foreach ($this->findExcess($whole) as [$name, $noun, $what, $bytes]) {
+			$kinds[$name] ??= [$noun, $what, 0, 0];
+			$kinds[$name][2]++;
+			$kinds[$name][3] += $bytes;
+		}
+		foreach ($kinds as $name => [$noun, $what, $count, $bytes]) {
+			$found[$name] = [PrivacyCategory::UnknownBlock, self::describeUnread($count, $noun, $bytes, $what), function () use ($name): void {
+				foreach ($this->findExcess($this->classifyUnreadBlocks()) as [$kind, , , , $remove]) {
+					if ($kind === $name) {
+						$remove();
+					}
+				}
 			}];
 		}
 		return $found;
 	}
 
 	/**
-	 * Lists the copies of the Exif block and the XMP packet after the first of each.
-	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
+	 * Lists the carriers beside the ones the accessors read: an XMP packet after the
+	 * first, and the record sets ImageMagick writes in extensions of its own.  No more
+	 * than {@see ImageFile::MaxFurtherCopies} are listed, since that many are read, and
+	 * each with a function that reads its bytes: a file may hold as many extensions as
+	 * the part ceiling allows, and a row and a copy of the bytes for every one of them is
+	 * memory no ceiling had counted.  The ones past those stay unread carriers
+	 * ({@see classifyUnreadBlocks()}).
+	 * @return array<int, array{0: string, 1: \Closure, 2: \Closure}> The copies by the place
 	 *   of each, as {@see ImageFile::findFurtherCopies()} gives them.
 	 */
 	protected function findFurtherCopies(): array
@@ -549,33 +646,41 @@ class GIFImage extends ImageFile
 		$copies = [];
 		$seen = false;
 		foreach ($this->_blocks as $index => $block) {
-			$identity = $block instanceof GIFExtension ? (string) $block->getApplicationIdentifier() : '';
-			if (isset(self::ForeignCarrierIdentities[$identity])) {
-				$copies[$index] = [self::ForeignCarrierIdentities[$identity], $block->getApplicationData(), function (string $bytes) use ($index, $identity): void {
-					$this->_blocks[$index] = static::ExtensionClass::application($identity, $bytes);
-				}];
+			if (count($copies) >= static::MaxFurtherCopies) {
+				break;
 			}
-			if ($identity !== self::XmpIdentity) {
+			$identity = $block instanceof GIFExtension ? (string) $block->getApplicationIdentifier() : '';
+			$kind = self::ForeignCarrierIdentities[$identity] ?? ($seen && $identity === self::XmpIdentity ? 'XMP' : null);
+			$seen = $seen || $identity === self::XmpIdentity;
+			if ($kind === null) {
 				continue;
 			}
-			if ($seen) {
-				$copies[$index] = ['XMP', $block->getApplicationData(), function (string $bytes) use ($index): void {
-					$this->_blocks[$index] = static::ExtensionClass::rawApplication(self::XmpIdentity, $bytes);
-				}];
-			}
-			$seen = true;
+			$copies[$index] = [$kind, static fn (): string => $block->getApplicationData(), function (string $bytes) use ($block, $identity, $kind): void {
+				if ($bytes === '') {
+					// A carrier cleaned of all it held is removed: written back empty, it
+					// would read as an extension that is no carrier at all.
+					$this->setBlocks(array_filter($this->_blocks, static fn ($other): bool => $other !== $block));
+					return;
+				}
+				// The block is changed where it stands, so the places of the others hold.
+				$written = $kind === 'XMP' ? static::ExtensionClass::rawApplication($identity, $bytes) : static::ExtensionClass::application($identity, $bytes);
+				$block->setSubBlocks($written->getSubBlocks());
+				$block->setIsRaw($written->getIsRaw());
+			}];
 		}
 		return $copies;
 	}
 
 	/**
-	 * Says which blocks are application extensions a scrub should know of.  The first
-	 * XMP packet and the first color profile are read, and the loop count is the
-	 * animation's: an extension after the first of an identity read only once is an
-	 * unread carrier, as are the record sets ImageMagick writes in extensions of its own;
-	 * any other application's extension is a block of unknown purpose.  So is a plain text
-	 * extension -- text the format would have drawn over the picture, which no reader in
-	 * use draws -- and an extension under a label the format does not define.
+	 * Says which blocks are extensions a scrub removes whole.  The first XMP packet and
+	 * the first color profile are read, and the loop count is the animation's: an
+	 * extension after the first of an identity read only once is an unread carrier, as
+	 * are the record sets ImageMagick writes in extensions of its own past the ones that
+	 * are read; any other application's extension is a block of unknown purpose, and so is
+	 * one that names no application at all, its first sub-block being shorter than a name.
+	 * So is a plain text extension -- text the format would have drawn over the picture,
+	 * which no reader in use draws -- a graphic control that no image follows, and an
+	 * extension under a label the format does not define.
 	 * @return array<int, array{0: string, 1: int, 2: string}> By the block's place in the
 	 *   stream: the name of its kind, the {@see PrivacyCategory::Unread} flag, and what
 	 *   it is.
@@ -587,16 +692,19 @@ class GIFImage extends ImageFile
 		// The second copies that are read are cleaned by category, and are not unread.
 		$further = $this->findReadCopies();
 		foreach ($this->_blocks as $index => $block) {
-			$identity = $block instanceof GIFExtension ? $block->getApplicationIdentifier() : null;
-			if ($block instanceof GIFExtension && !$block->getIsApplication() && $block->getLabel() !== GIFBlockType::CommentLabel) {
-				$unread[$index] = $block->getLabel() === GIFBlockType::PlainTextLabel
-					? ['plain text extensions', PrivacyCategory::UnknownBlock, 'text the format would draw over the picture, and no reader in use does']
-					: ['extensions of unknown purpose', PrivacyCategory::UnknownBlock, 'under a label the format does not define'];
-			}
-			if ($identity === null) {
+			if (!$block instanceof GIFExtension || $block->getLabel() === GIFBlockType::CommentLabel) {
 				continue;
 			}
-			if (in_array($identity, self::ReadIdentities, true)) {
+			$identity = $block->getApplicationIdentifier();
+			if (!$block->getIsApplication()) {
+				$unread[$index] = match ($block->getLabel()) {
+					GIFBlockType::PlainTextLabel => ['plain text extensions', PrivacyCategory::UnknownBlock, 'text the format would draw over the picture, and no reader in use does'],
+					GIFBlockType::GraphicControlLabel => ['graphic control extensions with no image', PrivacyCategory::UnknownBlock, 'a control block that no image follows'],
+					default => ['extensions of unknown purpose', PrivacyCategory::UnknownBlock, 'under a label the format does not define'],
+				};
+			} elseif ($identity === null) {
+				$unread[$index] = ['application extensions of unknown purpose', PrivacyCategory::UnknownBlock, 'not an application this library knows'];
+			} elseif (in_array($identity, self::ReadIdentities, true)) {
 				if (isset($seen[$identity]) && !isset($further[$index])) {
 					$unread[$index] = ['metadata extensions not read', PrivacyCategory::UnreadCarrier, 'a second copy, or another tool\'s own form of a carrier'];
 				}
@@ -610,6 +718,103 @@ class GIFImage extends ImageFile
 			}
 		}
 		return $unread;
+	}
+
+	/**
+	 * Finds what the blocks that stay hold past their definitions.  A block is kept for
+	 * what it is -- the loop count, the color profile, a frame -- and that says nothing
+	 * of bytes it has room for and no use: text after the eleven bytes that name an
+	 * application, sub-blocks a loop extension does not define, bytes after the length a
+	 * profile states, a graphic control longer than its four bytes, and whatever follows
+	 * the end of a frame's picture in its own sub-blocks.  No decoder reads any of it, so
+	 * each is an unknown block, and removing it writes the block as its definition has it.
+	 * @param array<int, mixed> $whole The blocks a scrub removes whole
+	 *   ({@see classifyUnreadBlocks()}), which are not looked into.
+	 * @return array<int, array{0: string, 1: string, 2: string, 3: int, 4: \Closure}> For
+	 *   each: the name of its kind, what one block of that kind is called, what the bytes
+	 *   are, how many there are, and a function that removes them.
+	 */
+	protected function findExcess(array $whole): array
+	{
+		$excess = [];
+		$profile = $this->getApplicationExtension(self::ICCIdentity);
+		foreach ($this->_blocks as $index => $block) {
+			if ($block instanceof GIFFrame) {
+				if (($bytes = $block->getGraphicControlExcess()) > 0) {
+					$excess[] = ['graphic control extensions longer than the format defines', 'extension', 'past the four bytes that say how a frame is shown', $bytes, static fn () => $block->setGraphicControlSubBlocks(null)];
+				}
+				if (($bytes = $block->getDataExcess()) > 0) {
+					$excess[] = ['bytes after the image data', 'frame', 'in the sub-blocks of the picture, past where it ends', $bytes, static fn () => $block->trimData()];
+				}
+				continue;
+			}
+			$identity = $block->getApplicationIdentifier();
+			if ($identity === null || isset($whole[$index])) {
+				continue;
+			}
+			$subBlocks = $block->getSubBlocks();
+			if (strlen($subBlocks[0]) > self::IdentityLength) {
+				$excess[] = ['bytes after an application identity', 'extension', 'in the sub-block that names the application, past the eleven bytes of its name', strlen($subBlocks[0]) - self::IdentityLength, static function () use ($block): void {
+					$named = $block->getSubBlocks();
+					$named[0] = substr($named[0], 0, self::IdentityLength);
+					$block->setSubBlocks($named);
+				}];
+			}
+			$data = array_slice($subBlocks, 1);
+			$length = strlen(implode('', $data));
+			$defined = null;
+			if (in_array($identity, self::AnimationIdentities, true)) {
+				$defined = self::definedLoopBlocks($data);
+				$what = ['loop extensions holding more than the loop', 'sub-blocks the application does not define'];
+			} elseif ($block === $profile && static::IccClass::parse($block->getApplicationData()) !== null) {
+				$defined = static::ExtensionClass::truncateSubBlocks($data, self::profileLength($block->getApplicationData()));
+				$what = ['bytes after the color profile', 'past the length the profile states'];
+			}
+			if ($defined !== null && ($bytes = $length - strlen(implode('', $defined))) > 0) {
+				$excess[] = [$what[0], 'extension', $what[1], $bytes, static fn () => $block->setSubBlocks([$block->getSubBlocks()[0], ...$defined])];
+			}
+		}
+		return $excess;
+	}
+
+	/**
+	 * Returns the sub-blocks of a loop extension that its application defines: the loop
+	 * count (a 1 and two bytes) and the buffer size (a 2 and four), the first of each.
+	 * @param array<int, string> $subBlocks The sub-blocks after the identity.
+	 * @return array<int, string> The ones that are to their definition.
+	 */
+	private static function definedLoopBlocks(array $subBlocks): array
+	{
+		$defined = [];
+		foreach ($subBlocks as $block) {
+			$kind = ord($block[0] ?? "\0");
+			if (!isset($defined[$kind]) && strlen($block) === (self::LoopBlockLengths[$kind] ?? -1)) {
+				$defined[$kind] = $block;
+			}
+		}
+		return array_values($defined);
+	}
+
+	/**
+	 * Tells where a color profile ends in the bytes it was read from: at the length its
+	 * header states, or where the last of its tags ends when that lies further, since a
+	 * tag is the profile's wherever the header says the profile stops.
+	 * @param string $bytes The bytes, which read as a profile.
+	 * @return int The length of the profile, at most that of the bytes.
+	 */
+	private static function profileLength(string $bytes): int
+	{
+		$table = static::IccClass::HeaderSize + 4;
+		$count = unpack('N', $bytes, $table - 4)[1];
+		// The header and the table of tags are the profile's whatever length it states.
+		$length = max(unpack('N', $bytes)[1], $table + $count * 12);
+		for ($i = 0; $i < $count; $i++) {
+			$tag = unpack('Noffset/Nsize', $bytes, $table + $i * 12 + 4);   // past the four bytes of its signature
+			if ($tag['offset'] + $tag['size'] <= strlen($bytes)) {
+				$length = max($length, $tag['offset'] + $tag['size']);
+			}
+		}
+		return min($length, strlen($bytes));
 	}
 
 	/**
@@ -639,7 +844,7 @@ class GIFImage extends ImageFile
 			if ($existing !== null) {
 				$at = array_search($existing, $this->_blocks, true);
 				unset($this->_blocks[$at]);
-				$this->_blocks = array_values($this->_blocks);
+				$this->setBlocks($this->_blocks);
 			}
 			return;
 		}
@@ -658,6 +863,7 @@ class GIFImage extends ImageFile
 			}
 		}
 		array_splice($this->_blocks, $at, 0, [$extension]);
+		$this->_frames = null;
 	}
 
 	//
@@ -680,7 +886,11 @@ class GIFImage extends ImageFile
 	 * Renders one frame.
 	 * @param int $index The zero-based frame index.
 	 * @param ?string $mode The graphics library name, or null for the default.
-	 * @throws \InvalidArgumentException When the frame or a color table is missing.
+	 * @throws \InvalidArgumentException When the file has no frame of that index.
+	 * @throws \UnexpectedValueException When the file gives the frame no color table or
+	 *   no pixels, its data does not decode, or the frame was left in its source by a lazy
+	 *   read and is longer than may be read whole.
+	 * @throws \RuntimeException When the graphics library cannot build the image.
 	 * @return \GdImage|\Imagick The rendered frame.
 	 */
 	public function getFrameImage(int $index, ?string $mode = null): \GdImage|\Imagick
@@ -691,18 +901,27 @@ class GIFImage extends ImageFile
 		}
 		$palette = $this->getFramePalette($index);
 		if ($palette === null) {
-			throw new \InvalidArgumentException(sprintf('GIF frame \'%s\' has neither a local color table nor a global one to render against.', $index));
+			// What the file lacks, not what the caller passed: refused as data is.
+			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', sprintf('frame %d has neither a local color table nor a global one to render against', $index)));
 		}
 		return $frame->getImage($palette, $mode);
 	}
 
 	/**
-	 * Returns the first frame, the still image a non-animated GIF holds.
+	 * Returns the first frame, the still image a non-animated GIF holds.  A file opened
+	 * with {@see fromStreamLazy()} gives the same picture: the frame's data is read from
+	 * the source for it.
 	 * @param ?string $mode The graphics library name, or null for the default.
+	 * @throws \UnexpectedValueException When the file holds no frame, or the frame cannot
+	 *   be rendered ({@see getFrameImage()}).
+	 * @throws \RuntimeException When the graphics library cannot build the image.
 	 * @return \GdImage|\Imagick The rendered image.
 	 */
 	public function getImage(?string $mode = null): \GdImage|\Imagick
 	{
+		if ($this->getFrameCount() === 0) {
+			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'the file holds no image'));
+		}
 		return $this->getFrameImage(0, $mode);
 	}
 
@@ -726,10 +945,11 @@ class GIFImage extends ImageFile
 		$frame->setMinCodeSize(GIFFrame::minCodeSizeFor($palette));
 		$frame->setPixels($pixels);
 
-		// The extensions stay, in order; every frame is replaced by the one new frame.
-		$blocks = array_values(array_filter($this->_blocks, fn ($block): bool => $block instanceof GIFExtension));
+		// The extensions stay, in order; every frame is replaced by the one new frame.  A
+		// graphic control that no image followed would become the new frame's, and goes.
+		$blocks = array_filter($this->_blocks, fn ($block): bool => $block instanceof GIFExtension && $block->getLabel() !== GIFBlockType::GraphicControlLabel);
 		$blocks[] = $frame;
-		$this->_blocks = $blocks;
+		$this->setBlocks($blocks);
 		$this->setBytesDirect($this->compose());
 	}
 
@@ -845,7 +1065,7 @@ class GIFImage extends ImageFile
 			$at = (int) array_search($existing, $this->_blocks, true);
 			if ($extension === null) {
 				unset($this->_blocks[$at]);
-				$this->_blocks = array_values($this->_blocks);
+				$this->setBlocks($this->_blocks);
 			} else {
 				$this->_blocks[$at] = $extension;
 			}
@@ -854,6 +1074,7 @@ class GIFImage extends ImageFile
 		if ($extension === null) {
 			return;
 		}
+		$this->_frames = null;
 		foreach ($this->_blocks as $index => $block) {
 			if ($block instanceof GIFFrame) {
 				array_splice($this->_blocks, $index, 0, [$extension]);
@@ -913,16 +1134,10 @@ class GIFImage extends ImageFile
 			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'missing GIF87a or GIF89a signature'));
 		}
 		$this->_partCount = 0;
+		$this->_subBlockCount = 0;
 		$this->_partBytes = $len;
-		$this->_xmpTrailer = null;
-		$this->_version = substr($bytes, 0, 6);
-		$this->setWidthDirect(unpack('v', substr($bytes, 6, 2))[1]);
-		$this->setHeightDirect(unpack('v', substr($bytes, 8, 2))[1]);
-		$packed = ord($bytes[10]);
-		$this->_colorResolution = ($packed >> 4) & 0x07;
-		$this->_globalSorted = ($packed & 0x08) !== 0;
-		$this->_backgroundIndex = ord($bytes[11]);
-		$this->_aspectRatio = ord($bytes[12]);
+		$this->_partLength = null;
+		$packed = $this->parseHeader(substr($bytes, 0, 13));
 
 		$i = 13;
 		if ($packed & 0x80) {
@@ -935,9 +1150,11 @@ class GIFImage extends ImageFile
 		}
 
 		$pending = null;
+		$this->_hasTrailer = false;
 		while ($i < $len) {
 			$marker = ord($bytes[$i]);
 			if ($marker === GIFBlockType::Trailer) {
+				$this->_hasTrailer = true;
 				$i++;
 				break;
 			}
@@ -952,19 +1169,41 @@ class GIFImage extends ImageFile
 			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', sprintf("unexpected block marker 0x%02X at offset %d", $marker, $i)));
 		}
 		$this->_trailingBytes = substr($bytes, $i);
+		$this->setBlocks($this->_blocks);   // closing the places of the controls their frames took
 		$this->_keepsVersion = $this->holdsExtensions();
 	}
 
 	/**
-	 * Parses one extension block, holding a Graphic Control Extension back for the
-	 * frame it introduces.
+	 * Reads the signature and the logical screen descriptor.
+	 * @param string $header The first thirteen bytes of the file.
+	 * @return int The descriptor's packed field, which says whether a global color table follows and how long it is.
+	 */
+	private function parseHeader(string $header): int
+	{
+		$this->_version = substr($header, 0, 6);
+		$this->setWidthDirect(unpack('v', $header, 6)[1]);
+		$this->setHeightDirect(unpack('v', $header, 8)[1]);
+		$packed = ord($header[10]);
+		$this->_colorResolution = ($packed >> 4) & 0x07;
+		$this->_globalSorted = ($packed & 0x08) !== 0;
+		$this->_spareTableBits = ($packed & 0x80) !== 0 ? 0 : $packed & 0x07;
+		$this->_backgroundIndex = ord($header[11]);
+		$this->_aspectRatio = ord($header[12]);
+		return $packed;
+	}
+
+	/**
+	 * Parses one extension block.  A Graphic Control Extension is put in the stream where
+	 * it stands and remembered: the image that follows takes it out again as its own
+	 * ({@see addParsedFrame()}), and one that no image follows stays the extension it is.
 	 * @param string $bytes The GIF bytes.
 	 * @param int $i The offset of the introducer.
-	 * @param ?array $pending The held Graphic Control Extension fields, by reference.
+	 * @param ?int $pending The place in the stream of a Graphic Control Extension that
+	 *   waits for its image, by reference.
 	 * @throws \UnexpectedValueException When the block is truncated.
 	 * @return int The offset just past the block.
 	 */
-	private function parseExtension(string $bytes, int $i, ?array &$pending): int
+	private function parseExtension(string $bytes, int $i, ?int &$pending): int
 	{
 		$len = strlen($bytes);
 		if ($i + 2 > $len) {
@@ -978,22 +1217,16 @@ class GIFImage extends ImageFile
 			return $i;
 		}
 		$subBlocks = $this->readSubBlocks($bytes, $i);
-		if ($label === GIFBlockType::GraphicControlLabel) {
-			$data = implode('', $subBlocks);
-			if (strlen($data) < 4) {
-				throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'a graphic control extension is too short'));
-			}
-			$packed = ord($data[0]);
-			$pending = [
-				'reserved' => ($packed >> 5) & 0x07,
-				'disposal' => ($packed >> 2) & 0x07,
-				'userInput' => ($packed & 0x02) !== 0,
-				'transparent' => ($packed & 0x01) !== 0 ? ord($data[3]) : null,
-				'delay' => unpack('v', substr($data, 1, 2))[1],
-			];
-			return $i;
+		if ($label === GIFBlockType::GraphicControlLabel && strlen(implode('', $subBlocks)) < 4) {
+			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'a graphic control extension is too short'));
 		}
 		$this->_blocks[] = new (static::ExtensionClass)($label, $subBlocks);
+		if ($label === GIFBlockType::GraphicControlLabel) {
+			// One that waited already has no image of its own, this one being nearer the next.
+			$pending = array_key_last($this->_blocks);
+		} elseif ($label === GIFBlockType::PlainTextLabel) {
+			$pending = null;   // the control was for this text, which is what the format draws next
+		}
 		return $i;
 	}
 
@@ -1001,13 +1234,13 @@ class GIFImage extends ImageFile
 	 * Parses one Image Descriptor and its pixel data.
 	 * @param string $bytes The GIF bytes.
 	 * @param int $i The offset of the separator.
-	 * @param ?array $pending The held Graphic Control Extension fields, by reference;
-	 *   the frame consumes them, so it is always null on return.
+	 * @param ?int $pending The place in the stream of the Graphic Control Extension that
+	 *   waits for this image, by reference; the frame takes it, so it is always null on return.
 	 * @param-out null $pending
 	 * @throws \UnexpectedValueException When the descriptor is truncated.
 	 * @return int The offset just past the frame.
 	 */
-	private function parseFrame(string $bytes, int $i, ?array &$pending): int
+	private function parseFrame(string $bytes, int $i, ?int &$pending): int
 	{
 		$len = strlen($bytes);
 		if ($i + 10 > $len) {
@@ -1015,17 +1248,9 @@ class GIFImage extends ImageFile
 		}
 		$this->countPart();
 		$frame = new (static::FrameClass)();
-		$d = unpack('vleft/vtop/vwidth/vheight', substr($bytes, $i + 1, 8));
-		$frame->setLeft($d['left']);
-		$frame->setTop($d['top']);
-		$frame->setWidth($d['width']);
-		$frame->setHeight($d['height']);
-		$packed = ord($bytes[$i + 9]);
-		$frame->setInterlaced(($packed & 0x40) !== 0);
-		$frame->setSorted(($packed & 0x20) !== 0);
+		$size = $this->parseDescriptor($frame, substr($bytes, $i + 1, 9));
 		$i += 10;
-		if ($packed & 0x80) {
-			$size = 3 * (2 << ($packed & 0x07));
+		if ($size > 0) {
 			if ($i + $size > $len) {
 				throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'a local color table runs past the end of the data'));
 			}
@@ -1035,21 +1260,68 @@ class GIFImage extends ImageFile
 		if ($i >= $len) {
 			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'the image data is missing its minimum code size'));
 		}
-		$frame->setMinCodeSize(max(2, ord($bytes[$i])));
+		$this->parseCodeSize($frame, ord($bytes[$i]));
 		$i++;
 		$frame->setDataSubBlocks($this->readSubBlocks($bytes, $i));
+		$this->addParsedFrame($frame, $pending);
+		return $i;
+	}
 
+	/**
+	 * Reads an Image Descriptor into a frame.
+	 * @param GIFFrame $frame The frame.
+	 * @param string $descriptor The nine bytes after the separator.
+	 * @return int The length of the local color table that follows; none when there is no table.
+	 */
+	private function parseDescriptor(GIFFrame $frame, string $descriptor): int
+	{
+		$d = unpack('vleft/vtop/vwidth/vheight/Cpacked', $descriptor);
+		$frame->setLeft($d['left']);
+		$frame->setTop($d['top']);
+		$frame->setWidth($d['width']);
+		$frame->setHeight($d['height']);
+		$packed = $d['packed'];
+		$frame->setInterlaced(($packed & 0x40) !== 0);
+		$frame->setSorted(($packed & 0x20) !== 0);
+		// The bits that size a table are the table's to give while there is one.
+		$frame->setDescriptorSpare($packed & (($packed & 0x80) !== 0 ? 0x18 : 0x1F));
+		return ($packed & 0x80) !== 0 ? 3 * (2 << ($packed & 0x07)) : 0;
+	}
+
+	/**
+	 * Gives a frame the LZW minimum code size its file states, as stated: written back
+	 * under another, the data no longer decodes.  A size no decoder reads -- none, or over
+	 * the eight bits of a palette index -- is not a picture's, and the file is refused.
+	 * @param GIFFrame $frame The frame.
+	 * @param int $size The code size byte.
+	 * @throws \UnexpectedValueException When the size is outside 1 to 8.
+	 */
+	private function parseCodeSize(GIFFrame $frame, int $size): void
+	{
+		if ($size < GIFLZWCompressor::MinReadCodeSize || $size > GIFLZWCompressor::MaxMinCodeSize) {
+			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', sprintf('an image states an LZW minimum code size of %d, and the format has none under 2 or over 8', $size)));
+		}
+		$frame->setMinCodeSize($size);
+	}
+
+	/**
+	 * Puts a frame that was read into the stream, with the Graphic Control Extension that
+	 * waited for it: the frame takes the extension's fields and the form it was read in,
+	 * and remembers the first of the extensions that stood between the two, so that it is
+	 * written back ahead of them.
+	 * @param GIFFrame $frame The frame.
+	 * @param ?int $pending The place in the stream of the extension, by reference.
+	 * @param-out null $pending
+	 */
+	private function addParsedFrame(GIFFrame $frame, ?int &$pending): void
+	{
 		if ($pending !== null) {
-			$frame->setHasGraphicControl(true);
-			$frame->setGraphicControlReserved($pending['reserved']);
-			$frame->setDisposalMethod($pending['disposal']);
-			$frame->setUserInput($pending['userInput']);
-			$frame->setDelayTime($pending['delay']);
-			$frame->setTransparentIndex($pending['transparent']);
+			$frame->setGraphicControlSubBlocks($this->_blocks[$pending]->getSubBlocks());
+			$frame->setGraphicControlAnchor($this->_blocks[$pending + 1] ?? null);
+			unset($this->_blocks[$pending]);
 			$pending = null;
 		}
 		$this->_blocks[] = $frame;
-		return $i;
 	}
 
 	/**
@@ -1059,35 +1331,29 @@ class GIFImage extends ImageFile
 	 * nothing of XMP walk past it.  Sub-block framing would otherwise swallow one byte of
 	 * the packet for every 255 as a length.
 	 *
-	 * A writer that framed the payload normally is left to {@see readSubBlocks()}: this
-	 * returns null unless the identity is one that uses the trailer and the trailer is
-	 * really there.
+	 * The extension ends where that reader's walk ends it, and is a raw one when the walk
+	 * ends on a trailer: the trailer is built so that it does.  A trailer further on in
+	 * the file says nothing of this extension -- taken for its end, a packet a writer
+	 * framed normally swallowed every frame up to the next packet written raw, and a scrub
+	 * of the "packet" that did not parse then removed the picture.  A writer that framed
+	 * the payload normally is left to {@see readSubBlocks()}.
 	 * @param string $bytes The GIF bytes.
 	 * @param int &$i The offset just past the label, advanced past the block when read.
 	 * @return ?GIFExtension The extension, or null when this is not a raw one.
 	 */
 	private function parseRawApplication(string $bytes, int &$i): ?GIFExtension
 	{
-		if (ord($bytes[$i] ?? "\0") !== 11) {
-			return null;
-		}
-		$identity = substr($bytes, $i + 1, 11);
-		if ($identity !== self::XmpIdentity) {
+		if (ord($bytes[$i] ?? "\0") !== 11 || substr($bytes, $i + 1, 11) !== self::XmpIdentity) {
 			return null;
 		}
 		$start = $i + 12;
-		// The trailer found for an earlier packet answers for this one while it lies ahead,
-		// and none found means none anywhere after: looking again from each packet would
-		// read the rest of the file once for every packet in it.
-		if ($this->_xmpTrailer === null || ($this->_xmpTrailer !== false && $this->_xmpTrailer < $start)) {
-			$this->_xmpTrailer = strpos($bytes, GIFExtension::MagicTrailer, $start);
-		}
-		$trailer = $this->_xmpTrailer;
-		if ($trailer === false) {
+		$end = static::ExtensionClass::chainEnd($bytes, $start) ?? $start;   // a chain with no end is no extension at all
+		$trailer = $end - strlen(GIFExtension::MagicTrailer);
+		if ($trailer < $start || substr_compare($bytes, GIFExtension::MagicTrailer, $trailer, strlen(GIFExtension::MagicTrailer)) !== 0) {
 			return null;
 		}
-		$extension = static::ExtensionClass::rawApplication($identity, substr($bytes, $start, $trailer - $start));
-		$i = $trailer + strlen(GIFExtension::MagicTrailer);
+		$extension = static::ExtensionClass::rawApplication(self::XmpIdentity, substr($bytes, $start, $trailer - $start));
+		$i = $end;
 		return $extension;
 	}
 
@@ -1110,7 +1376,7 @@ class GIFImage extends ImageFile
 			if ($i + 1 + $size > $len) {
 				throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'a data sub-block runs past the end of the data'));
 			}
-			$this->countPart();
+			$this->countPart(true);
 			$blocks[] = substr($bytes, $i + 1, $size);
 			$i += 1 + $size;
 		}
@@ -1118,14 +1384,26 @@ class GIFImage extends ImageFile
 	}
 
 	/**
-	 * Counts one block or data sub-block against the {@see ImageFile::getMaxParts() part
-	 * ceiling}.  Sub-blocks count because the framing is kept, one string each: a chain of
-	 * one-byte sub-blocks would otherwise cost many times its size.
+	 * Counts one block or data sub-block against the {@see ImageFile::getPartAllowance()
+	 * part allowance}.  Sub-blocks count because the framing is kept, one string each: a
+	 * chain of one-byte sub-blocks would otherwise cost many times its size.  They count
+	 * {@see SubBlocksPerPart} to the part, being that much cheaper than a block.
+	 * @param bool $subBlock Whether it is a data sub-block that is counted.
 	 * @throws \UnexpectedValueException When the GIF holds more parts than its ceiling and length allow.
 	 */
-	private function countPart(): void
+	private function countPart(bool $subBlock = false): void
 	{
-		self::assertPartCount(++$this->_partCount, $this->_partBytes);
+		$subBlock ? $this->_subBlockCount++ : $this->_partCount++;
+		$this->assertParts();
+	}
+
+	/**
+	 * Holds the parts counted to what the bytes held allow.
+	 * @throws \UnexpectedValueException When the GIF holds more parts than its ceiling and length allow.
+	 */
+	private function assertParts(): void
+	{
+		self::assertPartCount($this->_partCount + intdiv($this->_subBlockCount, static::SubBlocksPerPart), $this->_partBytes, $this->_partLength);
 	}
 
 	//
@@ -1141,14 +1419,48 @@ class GIFImage extends ImageFile
 		// Gathered and joined once: a frame's sub-blocks go from where they are held straight
 		// into the file, without the frame being built as a string of its own on the way.
 		$parts = [$this->headerBytes()];
-		foreach ($this->_blocks as $block) {
-			foreach ($block->toParts() as $part) {
+		$controls = $this->placeGraphicControls();
+		foreach ($this->_blocks as $index => $block) {
+			if (isset($controls[$index])) {
+				$parts[] = $controls[$index]->graphicControlBytes();
+			}
+			foreach ($block instanceof GIFFrame ? $block->toParts(false) : $block->toParts() as $part) {
 				$parts[] = $part;
 			}
 		}
-		$parts[] = chr(GIFBlockType::Trailer);
-		$parts[] = $this->_trailingBytes;
+		$parts[] = $this->trailerBytes();
 		return implode('', $parts);
+	}
+
+	/**
+	 * Says where each frame's Graphic Control Extension is written: directly before the
+	 * image, or ahead of the extension that stood behind it when the file was read
+	 * ({@see GIFFrame::getGraphicControlAnchor()}) while that extension is still one of
+	 * those before the image.  It is never put before another image, a plain text
+	 * extension or a control that has no image, each of which would make it something
+	 * else's.
+	 * @return array<int, GIFFrame> The frame whose control is written before a block, by
+	 *   the place of that block in the stream.
+	 */
+	private function placeGraphicControls(): array
+	{
+		$controls = [];
+		$run = 0;   // where the extensions that may stand behind a control begin
+		foreach ($this->_blocks as $index => $block) {
+			if ($block instanceof GIFExtension) {
+				if ($block->getLabel() === GIFBlockType::GraphicControlLabel || $block->getLabel() === GIFBlockType::PlainTextLabel) {
+					$run = $index + 1;
+				}
+				continue;
+			}
+			if ($block->getHasGraphicControl()) {
+				$anchor = $block->getGraphicControlAnchor();
+				$at = $anchor === null ? false : array_search($anchor, array_slice($this->_blocks, $run, $index - $run, true), true);
+				$controls[$at === false ? $index : $at] = $block;
+			}
+			$run = $index + 1;
+		}
+		return $controls;
 	}
 
 	/**
@@ -1161,7 +1473,7 @@ class GIFImage extends ImageFile
 		$packed = ($this->_globalColorTable !== null ? 0x80 : 0)
 			| (($this->_colorResolution & 0x07) << 4)
 			| ($this->_globalSorted ? 0x08 : 0)
-			| ($this->_globalColorTable !== null ? (GIFFrame::tableSizeBits($this->_globalColorTable) & 0x07) : 0);
+			| ($this->_globalColorTable !== null ? (GIFFrame::tableSizeBits($this->_globalColorTable) & 0x07) : $this->_spareTableBits);
 
 		$out = $this->getVersion()
 			. pack('vv', $this->getWidthDirect() ?? 0, $this->getHeightDirect() ?? 0)
@@ -1170,11 +1482,23 @@ class GIFImage extends ImageFile
 	}
 
 	/**
+	 * Returns what ends the file: the trailer, unless the file was read without one and
+	 * nothing follows, and the bytes after it.
+	 * @return string The closing bytes.
+	 */
+	private function trailerBytes(): string
+	{
+		return ($this->getHasTrailer() ? chr(GIFBlockType::Trailer) : '') . $this->_trailingBytes;
+	}
+
+	/**
 	 * Lazily reads a GIF from a seekable stream: the block structure, extensions, and frame
 	 * headers are read, but each frame's LZW image-data run is kept as a deferred range into
 	 * the still-open source rather than loaded, so a GIF far larger than memory opens for a
 	 * metadata edit.  Pair it with {@see streamTo()}; the source must stay open and seekable
-	 * until then.
+	 * until then.  The file is read as {@see fromString()} reads it -- the same blocks,
+	 * the same refusals, the same report of what is unread -- and a frame decodes as it
+	 * does there, its data read from the source when the picture is asked for.
 	 * @param mixed $stream The seekable {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @throws \RuntimeException When the stream is not seekable.
 	 * @throws \UnexpectedValueException When the bytes lack a GIF signature or a block is malformed.
@@ -1201,43 +1525,55 @@ class GIFImage extends ImageFile
 		if (!$binary->isSeekable()) {
 			throw new \RuntimeException('Lazily reading a GIF requires a seekable stream.');
 		}
-		$header = $binary->readBytes(13);
+		// Where the source ends is asked once, so that a block said to run past it is refused
+		// as the reader of the whole file refuses it, and never looked for by seeking there:
+		// some streams refuse that seek and others allow it, and the same bytes then opened
+		// or failed by the stream they came in.
+		$origin = $binary->tell();
+		$binary->seek(0, SEEK_END);
+		$length = $binary->tell();
+		$binary->seek($origin);
+		$header = $binary->readUpTo(13);
 		if (strlen($header) < 13 || !static::isGIF($header)) {
 			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'missing GIF87a or GIF89a signature'));
 		}
+		// The parts are counted against what is read whole, the picture data left in the
+		// source costing a record and no more.  A lazy read counts fewer parts than the
+		// reader of the whole file, the data sub-blocks it steps over being none, and
+		// holds less: it never refuses for their number a file the other accepts.
 		$this->_partCount = 0;
+		$this->_subBlockCount = 0;
+		$this->_partBytes = 0;
+		$this->_partLength = $length - $origin;
 		$this->_heldBytes = 0;
-		$this->_version = substr($header, 0, 6);
-		$this->setWidthDirect(unpack('v', substr($header, 6, 2))[1]);
-		$this->setHeightDirect(unpack('v', substr($header, 8, 2))[1]);
-		$packed = ord($header[10]);
-		$this->_colorResolution = ($packed >> 4) & 0x07;
-		$this->_globalSorted = ($packed & 0x08) !== 0;
-		$this->_backgroundIndex = ord($header[11]);
-		$this->_aspectRatio = ord($header[12]);
+		$packed = $this->parseHeader($header);
 		if ($packed & 0x80) {
-			$this->_globalColorTable = $binary->readBytes(3 * (2 << ($packed & 0x07)));
+			$this->_globalColorTable = $this->readOrRefuse($binary, 3 * (2 << ($packed & 0x07)), 'the global color table runs past the end of the data');
 		}
 		$pending = null;
-		while (($markerByte = $this->readByteOrNull($binary)) !== null) {
+		$this->_hasTrailer = false;
+		while (($markerByte = $binary->readUpTo(1)) !== '') {
 			$marker = ord($markerByte);
 			if ($marker === GIFBlockType::Trailer) {
+				$this->_hasTrailer = true;
 				break;
 			}
 			if ($marker === GIFBlockType::ExtensionIntroducer) {
-				$body = $this->readExtensionBody($binary);
-				$this->_partBytes = $binary->tell();
+				// The label and the chain of sub-blocks after it, which is all any extension
+				// is: the reader of the whole file then tells a raw packet from one in
+				// sub-blocks, so the two readers cannot tell them differently.
+				$body = $this->readOrRefuse($binary, 1, 'an extension block is truncated') . $this->readSubBlockChain($binary);
 				$this->parseExtension(chr(GIFBlockType::ExtensionIntroducer) . $body, 0, $pending);
 				continue;
 			}
 			if ($marker === GIFBlockType::ImageSeparator) {
-				$this->parseFrameStream($binary, $stream, $pending);
-				$pending = null;
+				$this->parseFrameStream($binary, $stream, $length, $pending);
 				continue;
 			}
-			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', sprintf('unexpected block marker 0x%02X', $marker)));
+			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', sprintf("unexpected block marker 0x%02X at offset %d", $marker, $binary->tell() - 1 - $origin)));
 		}
 		$this->_trailingBytes = $this->readRemaining($binary);
+		$this->setBlocks($this->_blocks);
 		$this->_keepsVersion = $this->holdsExtensions();
 	}
 
@@ -1245,63 +1581,49 @@ class GIFImage extends ImageFile
 	 * Reads the image descriptor and defers the frame's LZW image-data run.
 	 * @param BinaryReader $binary The reader, positioned after the image separator.
 	 * @param mixed $stream The still-open source.
-	 * @param ?array $pending A pending graphic-control extension to attach.
+	 * @param int $length The length of the source.
+	 * @param ?int $pending The place in the stream of the Graphic Control Extension that
+	 *   waits for this image, by reference.
+	 * @param-out null $pending
+	 * @throws \UnexpectedValueException When the source ends inside the frame.
 	 */
-	private function parseFrameStream(BinaryReader $binary, mixed $stream, ?array $pending): void
+	private function parseFrameStream(BinaryReader $binary, mixed $stream, int $length, ?int &$pending): void
 	{
 		$frame = new (static::FrameClass)();
-		$descriptor = $binary->readBytes(9);   // 8 geometry bytes + 1 packed byte
-		$d = unpack('vleft/vtop/vwidth/vheight', substr($descriptor, 0, 8));
-		$frame->setLeft($d['left']);
-		$frame->setTop($d['top']);
-		$frame->setWidth($d['width']);
-		$frame->setHeight($d['height']);
-		$packed = ord($descriptor[8]);
-		$frame->setInterlaced(($packed & 0x40) !== 0);
-		$frame->setSorted(($packed & 0x20) !== 0);
-		if ($packed & 0x80) {
-			$frame->setLocalColorTable($binary->readBytes(3 * (2 << ($packed & 0x07))));
+		$size = $this->parseDescriptor($frame, $this->readOrRefuse($binary, 9, 'an image descriptor is truncated'));
+		if ($size > 0) {
+			$frame->setLocalColorTable($this->readOrRefuse($binary, $size, 'a local color table runs past the end of the data'));
 		}
-		$frame->setMinCodeSize(max(2, ord($binary->readBytes(1))));
+		$this->parseCodeSize($frame, ord($this->readOrRefuse($binary, 1, 'the image data is missing its minimum code size')));
 		$runStart = $binary->tell();
-		while (($size = ord($binary->readBytes(1))) !== 0) {
-			$binary->seek($binary->tell() + $size);   // skip a data sub-block without loading it
+		// Each data sub-block is stepped over without being read.
+		for ($at = $runStart; ($size = ord($this->readOrRefuse($binary, 1, 'a data sub-block chain is unterminated'))) !== 0; $binary->seek($at)) {
+			$at += 1 + $size;
+			if ($at > $length) {
+				throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', 'a data sub-block runs past the end of the data'));
+			}
 		}
-		$this->_partBytes = $binary->tell();
 		$this->countPart();
 		$frame->setDeferredData(new SourceRange($stream, $runStart, $binary->tell() - $runStart));
-		if ($pending !== null) {
-			$frame->setHasGraphicControl(true);
-			$frame->setGraphicControlReserved($pending['reserved']);
-			$frame->setDisposalMethod($pending['disposal']);
-			$frame->setUserInput($pending['userInput']);
-			$frame->setDelayTime($pending['delay']);
-			$frame->setTransparentIndex($pending['transparent']);
-		}
-		$this->_blocks[] = $frame;
+		$this->addParsedFrame($frame, $pending);
 	}
 
 	/**
-	 * Reads one extension's bytes (its label and sub-block chain, or the raw XMP packet
-	 * ending in the magic trailer) so the shared {@see parseExtension()} can decode it.
-	 * @param BinaryReader $binary The reader, positioned after the extension introducer.
-	 * @return string The extension bytes (label onward).
+	 * Reads a number of bytes a block has to have, refusing the file as the reader of the
+	 * whole file does where the source ends first.
+	 * @param BinaryReader $binary The reader.
+	 * @param int $length The bytes to read.
+	 * @param string $what What is wrong with a file that has fewer.
+	 * @throws \UnexpectedValueException When the source ends before the bytes do.
+	 * @return string The bytes.
 	 */
-	private function readExtensionBody(BinaryReader $binary): string
+	private function readOrRefuse(BinaryReader $binary, int $length, string $what): string
 	{
-		$label = $binary->readBytes(1);
-		$first = $binary->readBytes(1);
-		if (ord($label) === GIFBlockType::ApplicationLabel && ord($first) === 11) {
-			$identity = $binary->readBytes(11);
-			if ($identity === self::XmpIdentity) {   // raw XMP: not sub-block framed, ends at the magic trailer
-				return $label . $first . $identity . $this->readUntilTrailer($binary);
-			}
-			return $label . $first . $identity . $this->readSubBlockChain($binary);
+		$bytes = $binary->readUpTo($length);
+		if (strlen($bytes) < $length) {
+			throw new \UnexpectedValueException(sprintf('GIF data is invalid: %s.', $what));
 		}
-		if (ord($first) === 0) {
-			return $label . $first;
-		}
-		return $label . $first . $binary->readBytes(ord($first)) . $this->readSubBlockChain($binary);
+		return $bytes;
 	}
 
 	/**
@@ -1314,6 +1636,9 @@ class GIFImage extends ImageFile
 	{
 		$this->_heldBytes += $bytes;
 		static::assertHeldSize($this->_heldBytes);
+		// The parts counted so far are paid for beside what is held, which has just grown.
+		$this->_partBytes = $this->_heldBytes;
+		$this->assertParts();
 	}
 
 	/**
@@ -1325,56 +1650,15 @@ class GIFImage extends ImageFile
 	{
 		$out = '';
 		do {
-			$sizeByte = $binary->readBytes(1);
+			$sizeByte = $this->readOrRefuse($binary, 1, 'a data sub-block chain is unterminated');
 			$out .= $sizeByte;
 			$size = ord($sizeByte);
 			if ($size !== 0) {
 				$this->hold($size + 1);
-				$out .= $binary->readBytes($size);
+				$out .= $this->readOrRefuse($binary, $size, 'a data sub-block runs past the end of the data');
 			}
 		} while ($size !== 0);
 		return $out;
-	}
-
-	/**
-	 * Reads bytes until the magic trailer is seen, returning them (trailer included).
-	 * @param BinaryReader $binary The reader.
-	 * @return string The bytes up to and including the trailer.
-	 */
-	private function readUntilTrailer(BinaryReader $binary): string
-	{
-		$trailer = GIFExtension::MagicTrailer;
-		$start = $binary->tell();
-		$buffer = '';
-		do {
-			// Looked for in what is read a piece at a time, from where the last look left
-			// off: asked of every byte as it came, a packet took a read and a comparison for
-			// each byte it has.
-			$from = max(0, strlen($buffer) - strlen($trailer) + 1);
-			$piece = $binary->readUpTo(self::ReadPiece);
-			if ($piece === '') {
-				throw new \RuntimeException('Unexpected end of stream: the XMP packet has no trailer.');
-			}
-			$this->hold(strlen($piece));
-			$buffer .= $piece;
-			$end = strpos($buffer, $trailer, $from);
-		} while ($end === false);
-		$binary->seek($start + $end + strlen($trailer));
-		return substr($buffer, 0, $end + strlen($trailer));
-	}
-
-	/**
-	 * Reads a single byte, or null at end of stream (a GIF without its trailer).
-	 * @param BinaryReader $binary The reader.
-	 * @return ?string The byte, or null at end of stream.
-	 */
-	private function readByteOrNull(BinaryReader $binary): ?string
-	{
-		try {
-			return $binary->readBytes(1);
-		} catch (\RuntimeException $e) {
-			return null;
-		}
 	}
 
 	/**
@@ -1393,9 +1677,25 @@ class GIFImage extends ImageFile
 	}
 
 	/**
+	 * Tells how many bytes of image data a lazy read left in its source, which composing
+	 * the file as one string reads all of.
+	 * @return int The length of the frames' deferred data together.
+	 */
+	protected function getDeferredSize(): int
+	{
+		$size = 0;
+		foreach ($this->getFrames() as $frame) {
+			$size += $frame->getDeferredData()?->getLength() ?? 0;
+		}
+		return $size;
+	}
+
+	/**
 	 * Writes the GIF to a target, copying each frame's deferred image-data run straight from
 	 * the source in bounded memory and rebuilding every other block, so a GIF opened with
 	 * {@see fromStreamLazy()} is rewritten around a metadata edit without holding its pixels.
+	 * A file that was only read is written as the bytes it was read from, as
+	 * {@see toBinary()} writes it.
 	 * @param mixed $target A writable {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @throws \InvalidArgumentException When the target is neither.
 	 * @throws \RuntimeException When the target stops accepting bytes.
@@ -1404,14 +1704,18 @@ class GIFImage extends ImageFile
 	public function streamTo(mixed $target): int
 	{
 		$written = StreamIO::writeAll($target, $this->headerBytes());
-		foreach ($this->_blocks as $block) {
+		$controls = $this->placeGraphicControls();
+		foreach ($this->_blocks as $index => $block) {
+			if (isset($controls[$index])) {
+				$written += StreamIO::writeAll($target, $controls[$index]->graphicControlBytes());
+			}
 			if ($block instanceof GIFFrame && ($range = $block->getDeferredData()) !== null) {
-				$written += StreamIO::writeAll($target, $block->frameHeaderBytes());
+				$written += StreamIO::writeAll($target, $block->frameHeaderBytes(false));
 				$written += $range->writeTo($target);
 				continue;
 			}
-			$written += StreamIO::writeAll($target, $block->toBinary());
+			$written += StreamIO::writeAll($target, implode('', $block instanceof GIFFrame ? $block->toParts(false) : $block->toParts()));
 		}
-		return $written + StreamIO::writeAll($target, chr(GIFBlockType::Trailer) . $this->_trailingBytes);
+		return $written + StreamIO::writeAll($target, $this->trailerBytes());
 	}
 }

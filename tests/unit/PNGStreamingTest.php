@@ -99,15 +99,21 @@ class PNGStreamingTest extends PHPUnit\Framework\TestCase
 		fclose($source);
 	}
 
-	public function testALazyReadOfAPngThatEndsInsideAChunkFails()
+	public function testALazyReadOfAPngThatEndsInsideAChunkHoldsWhatTheFileDoes()
 	{
-		// A chunk that states more bytes than the stream has left is no chunk: the reading
-		// is refused, with the exception a file that cannot be read is answered with.
+		// A chunk that states more bytes than the stream has left is read with what there
+		// is of it, as the reader of a whole file reads it: the two accept the same files
+		// and write the same bytes.
 		$png = "\x89PNG\r\n\x1a\n" . pack('N', 13) . 'IHDR' . pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0) . pack('N', 0)
 			. pack('N', 40) . 'IDAT' . 'short';
-		$this->expectException(\RuntimeException::class);
 		$lazy = PNGImage::fromStreamLazy(TestIOHelper::dataResource($png));
+		$eager = PNGImage::fromString($png);
+		self::assertSame(['IHDR', 'IDAT'], array_map(static fn ($chunk): string => $chunk->getType(), $lazy->getChunks()));
+		self::assertSame(5, $lazy->getChunks()[1]->getHeldSize());
 		$target = fopen('php://temp', 'r+b');
-		$lazy->streamTo($target);
+		self::assertSame(strlen($eager->toBinary()), $lazy->streamTo($target));
+		rewind($target);
+		self::assertSame($eager->toBinary(), stream_get_contents($target));
+		self::assertSame($eager->toBinary(), $lazy->toBinary());
 	}
 }
