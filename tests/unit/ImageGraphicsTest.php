@@ -17,6 +17,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 	{
 		ImageGraphics::setDefaultMode(null);
 		ImageGraphics::setMaxPixels(null);
+		ImageGraphics::setMaxDecodedPixels(null);
 	}
 
 	public function testPixelCeiling()
@@ -713,6 +714,206 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 			$expected = [ord($rgb[$i * 3]), ord($rgb[$i * 3 + 1]), ord($rgb[$i * 3 + 2])];
 			$this->assertNearColor($expected, substr($palette, ord($pixels[$i]) * 3, 3), "pixel $i");
 		}
+	}
+
+	public function testDecodeAsksTheDecodingLibraryForTheSize()
+	{
+		TestGraphics::requireGd();
+		if ((imagetypes() & IMG_WBMP) === 0) {
+			self::markTestSkipped('This build of GD reads no WBMP.');
+		}
+		// The size was once asked of PHP's own helper alone, which reads no WBMP past 2,048
+		// pixels a side, and bytes it could not size went to the library unasked.  These
+		// are sixteen bytes stating 16,384 by 16,384, which GD allocates from the header.
+		$wbmp = "\0\0" . "\x81\x80\x00" . "\x81\x80\x00" . str_repeat("\0", 8);
+		self::assertFalse(@getimagesizefromstring($wbmp));
+		self::assertSame([16384, 16384], ImageGraphics::getEncodedSize($wbmp, ImageGraphicsMode::GD));
+		ImageGraphics::setMaxDecodedPixels(1 << 20);
+		try {
+			ImageGraphics::decode($wbmp, ImageGraphicsMode::GD);
+			self::fail('a picture of 268 million pixels was given to a graphics library');
+		} catch (\UnexpectedValueException $e) {
+			self::assertStringContainsString('A 16384x16384 picture exceeds the ceiling of 1048576 pixels a graphics library is given to decode', $e->getMessage());
+		}
+
+		// One of the same kind under the ceiling is decoded, its size now known.
+		$wide = "\0\0" . "\x90\x01" . "\x01" . str_repeat("\0", 257);
+		self::assertFalse(@getimagesizefromstring($wide));
+		$image = ImageGraphics::decode($wide, ImageGraphicsMode::GD);
+		self::assertInstanceOf(\GdImage::class, $image);
+		self::assertSame([2049, 1], ImageGraphics::getSize($image));
+
+		// And bytes that state no size are not handed to the library at all.
+		self::assertNull(ImageGraphics::getEncodedSize('not an image', ImageGraphicsMode::GD));
+		self::assertFalse(ImageGraphics::decode('not an image', ImageGraphicsMode::GD));
+	}
+
+	public function testGdSizesAPictureByTheHeaderGdDecodesFrom()
+	{
+		// Reading a header is PHP's own work, so this needs no graphics library.
+		$library = new ImageGraphicsGD();
+		$png = "\x89PNG\r\n\x1A\n" . pack('N', 13) . 'IHDR' . pack('NN', 640, 480) . "\x08\x02\0\0\0" . pack('N', 0);
+		self::assertSame([640, 480], $library->getEncodedSize($png));
+		$gif = static fn (int $width, int $height): string => 'GIF89a' . pack('vv', $width, $height) . "\0\0\0";
+		self::assertSame([7, 5], $library->getEncodedSize($gif(7, 5)));
+		// A size of nothing is no size.
+		self::assertNull($library->getEncodedSize($gif(0, 5)));
+		self::assertNull($library->getEncodedSize($gif(7, 0)));
+		// A Photoshop document is sized by PHP and not decoded by GD: its size is not one
+		// GD goes by.
+		$psd = '8BPS' . "\0\1" . str_repeat("\0", 6) . pack('n', 3) . pack('NN', 20, 10) . pack('nn', 8, 3);
+		self::assertSame([10, 20, 5], array_slice((array) @getimagesizefromstring($psd), 0, 3));
+		self::assertNull($library->getEncodedSize($psd));
+
+		// A WBMP past the 2,048 pixels a side PHP's helper stops at is read by GD's grammar:
+		// a type of zero, a fixed header ending at the first byte without its high bit,
+		// then two numbers of seven bits a byte.
+		self::assertSame([16384, 16384], $library->getEncodedSize("\0\0" . "\x81\x80\x00" . "\x81\x80\x00"));
+		self::assertSame([2049, 3], $library->getEncodedSize("\0\x80\x80\x00" . "\x90\x01" . "\x03"));
+		self::assertSame([0x7FFFFFFF, 1], $library->getEncodedSize("\0\0" . "\x87\xFF\xFF\xFF\x7F" . "\x01"));
+		self::assertNull($library->getEncodedSize("\0\0" . "\x90\x01"), 'no height');
+		self::assertNull($library->getEncodedSize("\0\0" . "\x90"), 'a width that does not end');
+		self::assertNull($library->getEncodedSize("\0\x80\x80"), 'a fixed header that does not end');
+		self::assertNull($library->getEncodedSize("\0\0" . "\x81\x81\x81\x81\x81\x01" . "\x01"), 'a number of more than five bytes');
+		self::assertNull($library->getEncodedSize("\0\0" . "\xA0\x00" . "\x00"), 'no rows');
+		self::assertNull($library->getEncodedSize("\0\0" . "\x00" . "\xA0\x00"), 'no columns');
+		self::assertNull($library->getEncodedSize("\0"));
+		self::assertNull($library->getEncodedSize(''));
+
+		// GD's own format, which PHP's helper does not know.
+		$gd2 = static fn (int $width, int $height): string => "gd2\0" . pack('n', 2) . pack('nn', $width, $height) . pack('n4', 128, 1, 1, 1);
+		self::assertFalse(@getimagesizefromstring($gd2(300, 200)));
+		self::assertSame([300, 200], $library->getEncodedSize($gd2(300, 200)));
+		self::assertNull($library->getEncodedSize($gd2(0, 200)));
+		self::assertNull($library->getEncodedSize($gd2(300, 0)));
+		self::assertNull($library->getEncodedSize("gd2\0\0\2\1\0\0"), 'cut short of its size');
+		self::assertNull($library->getEncodedSize('gd1 and some more'));
+	}
+
+	public function testNoPictureIsBuiltOfNoSize()
+	{
+		// Neither library has a picture of no pixels, and each says so its own way; the
+		// answer is the one a caller already has to read, before a library is asked.
+		self::assertFalse(ImageGraphics::fromRgbPixels('', 0, 0));
+		self::assertFalse(ImageGraphics::fromRgbPixels("\x01\x02\x03", 1, 0));
+		self::assertFalse(ImageGraphics::fromRgbPixels("\x01\x02\x03", -1, 1));
+		self::assertFalse(ImageGraphics::fromRgbPixels("\x01\x02", 1, 1));
+		self::assertFalse(ImageGraphics::fromCmykPixels('', 0, 0));
+		self::assertFalse(ImageGraphics::fromCmykPixels("\x01\x02\x03\x04", 1, 0));
+		self::assertFalse(ImageGraphics::fromCmykPixels("\x01\x02\x03\x04", -1, 1));
+		self::assertFalse(ImageGraphics::fromCmykPixels("\x01\x02\x03", 1, 1));
+
+		$image = $this->gdImage(4, 4);
+		self::assertFalse(ImageGraphics::resampled($image, 0, 5));
+		self::assertFalse(ImageGraphics::resampled($image, 5, 0));
+		self::assertSame([2, 3], ImageGraphics::getSize(ImageGraphics::resampled($image, 2, 3)));
+	}
+
+	public function testImagickSizesAPictureAsItWouldDecodeIt()
+	{
+		$this->requireImagick();
+		$image = ImageGraphics::fromRgbPixels(str_repeat("\x0A\x78\xC8", 48), 8, 6, ImageGraphicsMode::Imagick);
+		self::assertSame([8, 6], ImageGraphics::getEncodedSize(ImageGraphics::encodeJpeg($image, 90), ImageGraphicsMode::Imagick));
+
+		// A GIF whose frame is larger than its screen: PHP's helper reads the screen, one
+		// pixel, and ImageMagick decodes the frame, 3,600 million.  The library that
+		// decodes is the one whose reading counts.
+		$gif = 'GIF89a' . pack('vv', 1, 1) . "\x80\x00\x00" . "\0\0\0\xFF\xFF\xFF"
+			. ',' . pack('vvvv', 0, 0, 60000, 60000) . "\x00" . "\x02\x02\x44\x01\x00" . ';';
+		self::assertSame([1, 1], array_slice((array) @getimagesizefromstring($gif), 0, 2));
+		self::assertSame([60000, 60000], ImageGraphics::getEncodedSize($gif, ImageGraphicsMode::Imagick));
+		ImageGraphics::setMaxDecodedPixels(1 << 20);
+		try {
+			ImageGraphics::decode($gif, ImageGraphicsMode::Imagick);
+			self::fail('a frame of 3,600 million pixels was given to a graphics library');
+		} catch (\UnexpectedValueException $e) {
+			self::assertStringContainsString('A 60000x60000 picture exceeds the ceiling', $e->getMessage());
+		}
+
+		// Every frame is decoded, so every frame is counted: as wide as the widest and as
+		// high as all of them together.
+		$frames = new \Imagick();
+		foreach ([10, 12, 11] as $width) {
+			$frame = new \Imagick();
+			$frame->newImage($width, 8, 'red', 'gif');
+			$frames->addImage($frame);
+		}
+		$frames->setFormat('gif');
+		self::assertSame([12, 24], ImageGraphics::getEncodedSize($frames->getImagesBlob(), ImageGraphicsMode::Imagick));
+
+		// Bytes ImageMagick reads no picture in have no size, and are not decoded.
+		self::assertNull(ImageGraphics::getEncodedSize('not an image', ImageGraphicsMode::Imagick));
+		self::assertNull(ImageGraphics::getEncodedSize('', ImageGraphicsMode::Imagick));
+		self::assertFalse(ImageGraphics::decode('not an image', ImageGraphicsMode::Imagick));
+		// The library asked on its own answers the same of them.
+		self::assertFalse(ImageGraphics::getLibrary(ImageGraphicsMode::Imagick)->decode('not an image'));
+	}
+
+	public function testImagickPassesARasterInBands()
+	{
+		$this->requireImagick();
+		// ImageMagick's pixel calls speak in PHP lists of numbers, and a whole raster as one
+		// list was over a hundred bytes a pixel.  A raster goes in and comes out in bands of
+		// BandValues numbers; these stand in for a raster larger than one band, whose
+		// pixels must come out as they went in whatever the bands are.
+		$whole = ImageGraphics::getLibrary(ImageGraphicsMode::Imagick);
+		$banded = [
+			'runs of two columns' => new class () extends ImageGraphicsImagick {
+				public const BandValues = 7;
+			},
+			'bands of two rows' => new class () extends ImageGraphicsImagick {
+				public const BandValues = 30;
+			},
+			'a pixel at a time' => new class () extends ImageGraphicsImagick {
+				public const BandValues = 1;
+			},
+		];
+		$rgb = '';
+		for ($i = 0; $i < 5 * 3 * 3; $i++) {
+			$rgb .= chr(($i * 37 + 11) & 0xFF);
+		}
+		$cmyk = '';
+		for ($i = 0; $i < 5 * 3; $i++) {
+			$cmyk .= chr($i * 17) . chr(255 - $i * 17) . chr($i * 5) . "\x00";
+		}
+		$reference = $whole->fromRgbPixels($rgb, 5, 3);
+		self::assertSame(bin2hex($rgb), bin2hex($whole->rgbPixels($reference)));
+		foreach ($banded as $bands => $library) {
+			$image = $library->fromRgbPixels($rgb, 5, 3);
+			self::assertInstanceOf(\Imagick::class, $image, $bands);
+			self::assertSame(bin2hex($rgb), bin2hex($whole->rgbPixels($image)), "$bands: in");
+			self::assertSame(bin2hex($rgb), bin2hex($library->rgbPixels($reference)), "$bands: out");
+			self::assertSame(bin2hex($whole->cmykPixels($reference)), bin2hex($library->cmykPixels($reference)), "$bands: separated");
+			self::assertSame(
+				bin2hex($whole->rgbPixels($whole->fromCmykPixels($cmyk, 5, 3))),
+				bin2hex($whole->rgbPixels($library->fromCmykPixels($cmyk, 5, 3))),
+				"$bands: from separations",
+			);
+			self::assertSame(bin2hex($whole->monoPixels($reference, false)), bin2hex($library->monoPixels($reference, false)), "$bands: bilevel");
+			self::assertSame($whole->paletteQuantize($reference), $library->paletteQuantize($reference), "$bands: palette");
+		}
+
+		// A raster of many bands, by the memory it takes: as one list it was 119 bytes a
+		// pixel going in and 108 coming out, 28 megabytes for this one.
+		$large = str_repeat("\x10\x20\x30\x40\x50\x60", 600 * 400 / 2);
+		$held = memory_get_usage();
+		memory_reset_peak_usage();
+		$image = ImageGraphics::fromRgbPixels($large, 600, 400, ImageGraphicsMode::Imagick);
+		self::assertSame(md5($large), md5(ImageGraphics::rgbPixels($image)));
+		self::assertLessThan(8 << 20, memory_get_peak_usage() - $held);
+
+		// Fewer bytes than the picture takes is a failure answered as one.
+		self::assertFalse($whole->fromRgbPixels("\x01\x02", 1, 1));
+	}
+
+	public function testMonoPixelsImagickReadsEveryLevel()
+	{
+		$this->requireImagick();
+		// Two greys whose bytes are the characters '1' and '8': a level is a byte whatever
+		// character it would be, and the darker of two is black.
+		$rgb = str_repeat("\x31\x31\x31", 2) . str_repeat("\x38\x38\x38", 2);
+		$image = ImageGraphics::fromRgbPixels($rgb, 4, 1, ImageGraphicsMode::Imagick);
+		self::assertSame('00000101', bin2hex(ImageGraphics::monoPixels($image, false)));
 	}
 
 	public function testJfifCrossLibrary()

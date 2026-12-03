@@ -243,10 +243,16 @@ class EXIFInterpretTest extends PHPUnit\Framework\TestCase
 	{
 		TestExtensions::requireIconv();
 		// Text ending mid-character cannot be converted at all (iconv answers false
-		// whether or not it is asked to ignore): the charset marker is written with an
-		// empty payload rather than raising.
-		self::assertSame("UNICODE\0", EXIFTags::encodeCodedString("abc\xE2", 'UNICODE'));
-		self::assertSame("JIS\0\0\0\0\0", EXIFTags::encodeCodedString("abc\xE2", 'JIS'));
+		// whether or not it is asked to ignore).  It is refused: written, the comment was
+		// the charset marker and nothing after it.
+		foreach (['UNICODE', 'JIS', null] as $charset) {
+			try {
+				EXIFTags::encodeCodedString("abc\xE2", $charset);
+				self::fail('text that is not UTF-8 was written as ' . ($charset ?? 'the default'));
+			} catch (\InvalidArgumentException $e) {
+				self::assertStringContainsString('is not UTF-8', $e->getMessage());
+			}
+		}
 
 		// And a JIS payload that stops inside an escape sequence passes through as the
 		// stored bytes instead of decoding to nothing.
@@ -254,6 +260,45 @@ class EXIFInterpretTest extends PHPUnit\Framework\TestCase
 		self::assertSame("\x1B\x24", EXIFTags::decodeCodedString($coded));
 		$tag = new TIFFTag(37510, TIFFDataType::Undefined, $coded);
 		self::assertSame("\x1B\x24", EXIFTags::textValue($tag, EXIFTags::EXIF));
+	}
+
+	public function testACodedStringIsWrittenWholeOrNotAtAll()
+	{
+		TestExtensions::requireIconv();
+		// What the character code cannot hold was left out and nothing said so: "café" as
+		// JIS read back "caf", an emoji as JIS read back empty, and bytes that are no
+		// UTF-8 were written as UTF-16 without them.
+		$refused = [
+			['café', 'JIS', 'as JIS'],
+			["\u{1F600}", 'JIS', 'as JIS'],
+			["bad \xC3\x28 \xFF end", 'UNICODE', 'as UNICODE'],
+			["bad \xC3\x28 \xFF end", null, 'as UNICODE'],
+			['café', 'ASCII', 'as ASCII'],
+			['café', 'Latin1', 'as ASCII'],
+		];
+		foreach ($refused as [$text, $charset, $how]) {
+			try {
+				EXIFTags::encodeCodedString($text, $charset);
+				self::fail(bin2hex($text) . ' was written ' . $how);
+			} catch (\InvalidArgumentException $e) {
+				self::assertStringContainsString("cannot be written $how", $e->getMessage());
+			}
+		}
+		// What it can hold is written and reads back as it was.
+		$held = [['café', 'UNICODE'], ['café', null], ["\u{1F600}", null], ['日本語', 'JIS'], ['plain', 'JIS'], ['plain', 'ascii'], ['', null], ['', 'JIS']];
+		foreach ($held as [$text, $charset]) {
+			self::assertSame($text, EXIFTags::decodeCodedString(EXIFTags::encodeCodedString($text, $charset)), bin2hex($text) . ' as ' . ($charset ?? 'the default'));
+		}
+
+		// An iconv that writes a mark in place of what it cannot convert, instead of
+		// failing, is found out the same way: the bytes do not read back as the text.
+		try {
+			TEXIFTagsWithALenientIconv::encodeCodedString('café', 'JIS');
+			self::fail('a substituted character was written');
+		} catch (\InvalidArgumentException $e) {
+			self::assertStringContainsString('cannot be written as JIS', $e->getMessage());
+		}
+		self::assertSame('plain', EXIFTags::decodeCodedString(TEXIFTagsWithALenientIconv::encodeCodedString('plain', 'JIS')));
 	}
 
 	public function testFindByNameGroupScoping()
@@ -323,5 +368,17 @@ class TEXIFTagsWithoutIconv extends EXIFTags
 	protected static function hasIconv(): bool
 	{
 		return false;
+	}
+}
+
+/**
+ * The tag tables on an installation whose iconv does not fail on a character the target
+ * has no way to write, and writes an asterisk in its place: musl's does.
+ */
+class TEXIFTagsWithALenientIconv extends EXIFTags
+{
+	protected static function convertCharset(string $from, string $to, string $text): false|string
+	{
+		return parent::convertCharset($from, $to, $to === 'ISO-2022-JP' ? preg_replace('/[\x80-\xFF]+/', '*', $text) : $text);
 	}
 }

@@ -94,7 +94,12 @@ class TIFFDocument
 	 */
 	public const ThumbnailOffsetsTag = 513;
 
-	/** @var int The maximum IFD chain length / recursion depth honored on parse. */
+	/**
+	 * @var int The deepest a directory under a directory under a directory is read.  The
+	 *   chain itself is as long as the file makes it -- a scanned document has a page for
+	 *   every sheet -- and is bounded as every directory is, by the
+	 *   {@see ImageFile::getMaxParts() part ceiling}.
+	 */
 	protected const MaxIfds = 64;
 
 	/**
@@ -102,6 +107,9 @@ class TIFFDocument
 	 *   length of its data ({@see claimBytes()}).
 	 */
 	protected const MaxClaimShare = 2;
+
+	/** @var int The most zeros {@see streamTo()} writes at once to fill a gap between blocks. */
+	protected const GapPiece = 1048576;
 
 	/** @var bool Whether the document is big-endian (MM) rather than little-endian (II). */
 	private bool $_bigEndian = true;
@@ -136,6 +144,9 @@ class TIFFDocument
 	/** @var int The bytes the out-of-line values and blocks of the parse in progress have taken from the data. */
 	private int $_claimedBytes = 0;
 
+	/** @var int The bytes of values a scan has read whole, which its entries are paid for beside. */
+	private int $_heldBytes = 0;
+
 	/** @var int The memory the unpacked values of the parse in progress take. */
 	private int $_valueBytes = 0;
 
@@ -147,6 +158,12 @@ class TIFFDocument
 
 	/** @var bool Whether {@see dropUnowned()} was asked to let such runs go. */
 	private bool $_dropsUnowned = false;
+
+	/**
+	 * @var array<int, array{0: TIFFIfd, 1: TIFFTag, 2: string}> The offsets fields whose
+	 *   blocks the read could not tell apart: the directory, the field, and why.
+	 */
+	private array $_unplaced = [];
 
 	/**
 	 * Constructs an empty big-endian document.
@@ -197,10 +214,15 @@ class TIFFDocument
 	 * data as deferred {@see SourceRange} windows into the still-open source instead — for
 	 * {@see streamTo()}, which copies them straight through — in which case the source must
 	 * stay open and seekable until compose.
+	 *
+	 * A scan reads what {@see fromString()} reads, and refuses what it refuses.  It differs
+	 * only in a file longer than may be {@see ImageFile::getMaxFileSize() read whole},
+	 * which the other reader does not open at all: there a value is left out, with a
+	 * warning, once the values held have come to that ceiling.
 	 * @param mixed $stream The seekable {@see StreamInterface} or PHP stream resource.
 	 * @param ?int[] $subIfdTags The tag ids to parse as sub-IFD pointers; null for the defaults.
-	 * @param int $maxTagBytes The per-tag value-size cap; a larger value area is
-	 *   skipped with a warning. Default 16 MiB.
+	 * @param ?int $maxTagBytes A cap of the caller's own on the size of one value: a
+	 *   larger value area is skipped with a warning.  Default null, for none.
 	 * @param bool $deferStrips Whether to capture strip/tile data as deferred ranges (for streaming). Default false.
 	 * @throws \InvalidArgumentException When the source is not a stream.
 	 * @throws \RuntimeException When the source is not a stream.
@@ -208,7 +230,7 @@ class TIFFDocument
 	 * @throws \RuntimeException When the stream is not seekable or not a TIFF structure.
 	 * @return static The scanned document.
 	 */
-	public static function scanStream(mixed $stream, ?array $subIfdTags = null, int $maxTagBytes = 16777216, bool $deferStrips = false): static
+	public static function scanStream(mixed $stream, ?array $subIfdTags = null, ?int $maxTagBytes = null, bool $deferStrips = false): static
 	{
 		$io = new BinaryReader($stream);
 		if (!$io->isSeekable()) {
@@ -238,29 +260,134 @@ class TIFFDocument
 		$second = $this->_ifds[1] ?? null;
 		foreach ($this->getAllIfds() as $ifd) {
 			foreach (self::OffsetPairs as $offsetsId => $countsId) {
-				$offsetsTag = $ifd->getTag($offsetsId);
-				$countsTag = $ifd->getTag($countsId);
-				if ($offsetsTag === null || $countsTag === null || ($ifd === $second && $offsetsId === self::ThumbnailOffsetsTag)) {
+				if ($ifd === $second && $offsetsId === self::ThumbnailOffsetsTag) {
 					continue;
 				}
-				$offsets = $offsetsTag->getIntegers();
-				$counts = $countsTag->getIntegers();
-				if (count($offsets) !== count($counts)) {
-					$this->addWarning("tag $offsetsId has " . count($offsets) . ' offsets but ' . count($counts) . ' byte counts');
+				$spans = $this->pairBlocks($ifd, $offsetsId, $countsId, $this->_dataBytes);
+				if ($spans === null) {
 					continue;
 				}
 				$blocks = [];
-				foreach ($offsets as $i => $blockOffset) {
-					if ($blockOffset < 0 || $counts[$i] < 0) {
-						$this->addWarning("tag $offsetsId block $i has a negative offset or byte count");
-						continue 2;
-					}
-					$this->claimBytes($counts[$i]);   // written out in full, however many name the same bytes
-					$blocks[] = new SourceRange($stream, $this->_scanBase + $blockOffset, $counts[$i]);
+				foreach ($spans as [$blockOffset, $size]) {
+					$this->claimBytes($size);   // written out in full, however many name the same bytes
+					$blocks[] = $size === 0 ? '' : new SourceRange($stream, $this->_scanBase + $blockOffset, $size);
 				}
-				$offsetsTag->setExternalData($blocks);
+				$ifd->getTag($offsetsId)->setExternalData($blocks);
 			}
 		}
+	}
+
+	/**
+	 * Pairs the offsets of a field with their byte counts and says where in the data each
+	 * block lies, for the eager reader and the lazy one alike.
+	 *
+	 * A block is what the data holds of it: one that runs past the end is cut where the
+	 * data ends, and one whose offset or byte count is below zero, or whose offset lies
+	 * past the end, is no bytes at all.  Either is noted once for the field, and the field
+	 * is captured, so that a write carries every byte of the picture there is and states
+	 * the lengths that are true of it.
+	 *
+	 * Offsets that do not have a byte count each cannot be told apart: nothing says where
+	 * one block ends.  Such a field is not captured.  It is noted, and remembered
+	 * ({@see getUnplacedBlocks()}), because a write that laid the document out afresh
+	 * would leave it pointing at where its blocks no longer are.
+	 * @param TIFFIfd $ifd The directory.
+	 * @param int $offsetsId The offsets tag.
+	 * @param int $countsId The byte-counts tag.
+	 * @param int $length The length of the data the offsets are measured in.
+	 * @return ?array<int, array{0: int, 1: int}> Where each block begins and how long it is,
+	 *   or null when the directory has no such field or its blocks are not captured.
+	 */
+	protected function pairBlocks(TIFFIfd $ifd, int $offsetsId, int $countsId, int $length): ?array
+	{
+		$offsetsTag = $ifd->getTag($offsetsId);
+		if ($offsetsTag === null) {
+			return null;
+		}
+		$offsets = $offsetsTag->getIntegers();
+		$counts = $ifd->getTag($countsId)?->getIntegers();
+		if ($counts === null && $offsets === []) {
+			return null;
+		}
+		if ($counts === null || count($offsets) !== count($counts)) {
+			$why = $counts === null
+				? "tag $offsetsId has " . count($offsets) . " offsets and no byte counts (tag $countsId)"
+				: "tag $offsetsId has " . count($offsets) . ' offsets but ' . count($counts) . ' byte counts';
+			$this->addWarning($why);
+			if ($offsets !== []) {
+				$this->_unplaced[] = [$ifd, $offsetsTag, $why];   // offsets of no numbers name no blocks
+			}
+			return null;
+		}
+		$spans = [];
+		$short = 0;
+		foreach ($offsets as $i => $blockOffset) {
+			$size = $counts[$i];
+			if ($blockOffset < 0 || $size < 0 || $blockOffset > $length) {
+				$spans[] = [0, 0];
+				$short++;
+				continue;
+			}
+			if ($blockOffset + $size > $length) {
+				$size = $length - $blockOffset;
+				$short++;
+			}
+			$spans[] = [$blockOffset, $size];
+		}
+		if ($short > 0) {
+			$this->addWarning("tag $offsetsId has $short of its blocks cut short: each runs past the data, or has a negative offset or byte count");
+		}
+		return $spans;
+	}
+
+	/**
+	 * Lists the offsets fields whose blocks the read could not tell apart and that are
+	 * still as they were read: offsets with no byte counts, or with a different number of
+	 * them.  The bytes they point at are not held, so {@see toBinary()} and
+	 * {@see streamTo()} refuse to write the document while it has one: every other field
+	 * moves, and these would be left pointing at where their blocks used to be.  A caller
+	 * that would write the document without those blocks removes the fields
+	 * ({@see removeUnplacedBlocks()}), or gives each its blocks
+	 * ({@see TIFFTag::setExternalData()}).
+	 * @return array<int, array{0: TIFFIfd, 1: int, 2: string}> For each: the directory
+	 *   holding the field, its tag id, and what is wrong with it.  None for a document
+	 *   that was built, or {@see scanStream() scanned} without its strips.
+	 */
+	public function getUnplacedBlocks(): array
+	{
+		if ($this->_unplaced === []) {
+			return [];
+		}
+		$held = [];
+		foreach ($this->getAllIfds() as $ifd) {
+			$held[spl_object_id($ifd)] = true;
+		}
+		$unplaced = [];
+		foreach ($this->_unplaced as [$ifd, $tag, $why]) {
+			if (isset($held[spl_object_id($ifd)]) && $ifd->getTag($tag->getId()) === $tag && $tag->getExternalData() === null) {
+				$unplaced[] = [$ifd, $tag->getId(), $why];
+			}
+		}
+		return $unplaced;
+	}
+
+	/**
+	 * Removes the offsets fields whose blocks the read could not tell apart
+	 * ({@see getUnplacedBlocks()}), each with its byte counts, so that the document can be
+	 * written without them.  That is the caller's choice to make and never made for it
+	 * here: in a TIFF file such a field names the strips of a picture, which another
+	 * reader may still find by guessing at their lengths.
+	 * @return int How many offsets fields were removed.
+	 */
+	public function removeUnplacedBlocks(): int
+	{
+		$unplaced = $this->getUnplacedBlocks();
+		foreach ($unplaced as [$ifd, $offsetsId]) {
+			$ifd->removeTag($offsetsId);
+			$ifd->removeTag(self::OffsetPairs[$offsetsId]);
+		}
+		$this->_unplaced = [];
+		return count($unplaced);
 	}
 
 	/**
@@ -276,10 +403,10 @@ class TIFFDocument
 	/**
 	 * Scans the header and IFD chain by seeking.
 	 * @param BinaryReader $binary The seekable reader, positioned at the TIFF start.
-	 * @param int $maxTagBytes The per-tag value-size cap.
+	 * @param ?int $maxTagBytes The caller's cap on the size of one value, or null for none.
 	 * @throws \UnexpectedValueException When the stream is not a TIFF structure.
 	 */
-	protected function scan(BinaryReader $binary, int $maxTagBytes): void
+	protected function scan(BinaryReader $binary, ?int $maxTagBytes): void
 	{
 		$base = $binary->tell();
 		try {
@@ -305,8 +432,12 @@ class TIFFDocument
 		}
 		$this->_readIfds = [];
 		$binary->seek(0, SEEK_END);
-		$this->startCounts(0, $binary->tell() - $base);
-		while ($offset > 0 && count($this->_ifds) < static::MaxIfds) {
+		$length = $binary->tell() - $base;
+		// The length earns a scan the parts it earns a file read whole, and no more than
+		// the longest such file would: a scan holds the structure of a file of any length.
+		$this->startCounts(min($length, ImageFile::getMaxFileSize() ?? $length), $length);
+		while ($offset > 0) {
+			$this->countEntries(1);   // a directory is a part, whatever it holds
 			if (!$this->claimIfd($offset)) {
 				$this->addWarning("IFD chain loops back to offset $offset");
 				break;
@@ -321,27 +452,48 @@ class TIFFDocument
 
 	/**
 	 * Scans one IFD (and its sub-IFDs) by seeking: the entry table is pulled in one
-	 * read, and each out-of-line value area in one seek-and-read.
+	 * read, and each out-of-line value area in one seek-and-read.  It reads what
+	 * {@see readIfd()} reads of the same bytes, warning for warning: a directory that
+	 * declares more entries than the data holds is read as far as the data goes, and a
+	 * value is claimed only once it is known to lie inside the data.
 	 * @param BinaryReader $binary The typed reader over the seekable stream.
 	 * @param int $base The stream position of the TIFF start.
 	 * @param int $offset The IFD table offset within the TIFF.
 	 * @param int $depth The sub-IFD recursion depth.
-	 * @param int $maxTagBytes The per-tag value-size cap.
+	 * @param ?int $maxTagBytes The caller's cap on the size of one value, or null for none.
 	 * @return array The [?TIFFIfd, int nextOffset] pair.
 	 */
-	protected function scanIfd(BinaryReader $binary, int $base, int $offset, int $depth, int $maxTagBytes): array
+	protected function scanIfd(BinaryReader $binary, int $base, int $offset, int $depth, ?int $maxTagBytes): array
 	{
-		try {
-			$binary->seek($base + $offset);
-			$count = $binary->readUInt16();
-			$table = $binary->readBytes($count * 12 + 4);
-		} catch (\RuntimeException $e) {
+		$len = $this->_dataBytes;
+		if ($offset + 2 > $len) {   // never below zero: an offset here is four bytes of the file, unsigned
 			$this->addWarning("IFD offset $offset is outside the data");
 			return [null, 0];
 		}
-		$next = $this->readULong($table, $count * 12);
+		$count = $this->scanBytes($binary, $base + $offset, 2);
+		if ($count === null) {
+			$this->addWarning("IFD offset $offset is outside the data");
+			return [null, 0];
+		}
+		$count = $this->readUShort($count, 0);
+		$hasNext = $offset + 2 + $count * 12 + 4 <= $len;
+		if (!$hasNext) {
+			$this->addWarning("IFD at $offset declares $count entries beyond the data");
+			$count = max(0, intdiv($len - $offset - 2, 12));
+			$hasNext = $offset + 2 + $count * 12 + 4 <= $len;
+		}
 		$this->countEntries($count);
+		$table = $this->scanBytes($binary, $base + $offset + 2, $count * 12 + ($hasNext ? 4 : 0));
+		if ($table === null) {
+			$this->addWarning("IFD offset $offset is outside the data");
+			return [null, 0];
+		}
+		$next = $hasNext ? $this->readULong($table, $count * 12) : 0;
 		$ifd = new (static::IfdClass)();
+		// A file longer than may be read whole is one the other reader refuses: its
+		// values are held as far as that ceiling and the rest left where they are.
+		$ceiling = ImageFile::getMaxFileSize();
+		$ceiling = $ceiling !== null && $len > $ceiling ? $ceiling : null;
 		for ($i = 0; $i < $count; $i++) {
 			$entry = $i * 12;
 			$tagId = $this->readUShort($table, $entry);
@@ -357,24 +509,26 @@ class TIFFDocument
 				$valueOffset = null;
 			} else {
 				$valueOffset = $this->readULong($table, $entry + 8);
-				if ($byteSize > $maxTagBytes) {
+				if ($valueOffset + $byteSize > $len) {
+					$this->addWarning("tag $tagId value at $valueOffset runs past the data");
+					continue;
+				}
+				if ($maxTagBytes !== null && $byteSize > $maxTagBytes) {
 					$this->addWarning("tag $tagId value of $byteSize bytes exceeds the $maxTagBytes-byte scan cap");
 					continue;
 				}
 				// A scan holds the values and leaves the picture where it is, so the values
 				// are what counts against the file ceiling: fields may be many, each under
 				// its own cap, and all name the same bytes.
-				$ceiling = ImageFile::getMaxFileSize();
 				if ($ceiling !== null && $this->_claimedBytes + $byteSize > $ceiling) {
 					$this->addWarning("tag $tagId value of $byteSize bytes is more than the scan may still hold");
 					continue;
 				}
 				$this->claimBytes($byteSize);
+				$this->_heldBytes += $byteSize;   // read whole, where a strip is left in the source
 				$this->countValues($type, $valueCount);
-				try {
-					$binary->seek($base + $valueOffset);
-					$data = $binary->readBytes($byteSize);
-				} catch (\RuntimeException $e) {
+				$data = $this->scanBytes($binary, $base + $valueOffset, $byteSize);
+				if ($data === null) {
 					$this->addWarning("tag $tagId value at $valueOffset runs past the data");
 					continue;
 				}
@@ -385,6 +539,24 @@ class TIFFDocument
 			$ifd->setTag($tag);
 		}
 		return [$ifd, $next];
+	}
+
+	/**
+	 * Reads a run of the stream a scan has found to lie inside it.
+	 * @param BinaryReader $binary The reader.
+	 * @param int $position Where in the stream the run begins.
+	 * @param int $length Its length.
+	 * @return ?string The bytes, or null when the stream does not give them after all: one
+	 *   that is shorter than it said, or that fails.
+	 */
+	protected function scanBytes(BinaryReader $binary, int $position, int $length): ?string
+	{
+		try {
+			$binary->seek($position);
+			return $binary->readBytes($length);
+		} catch (\RuntimeException $e) {
+			return null;
+		}
 	}
 
 	/**
@@ -497,7 +669,8 @@ class TIFFDocument
 		$this->_readIfds = [];
 		$this->startCounts(strlen($bytes), strlen($bytes));
 		$this->_owned = [0 => 8];   // the header
-		while ($offset > 0 && count($this->_ifds) < static::MaxIfds) {
+		while ($offset > 0) {
+			$this->countEntries(1);   // a directory is a part, whatever it holds
 			if (!$this->claimIfd($offset)) {
 				$this->addWarning("IFD chain loops back to offset $offset");
 				break;
@@ -595,10 +768,13 @@ class TIFFDocument
 	 * Reads the directories a field points at, where it is a pointer: the one a field
 	 * the caller named points at, and every one the {@see SubIfdsTag SubIFDs} field does.
 	 * A directory is read once ({@see claimIfd()}), and one that cannot be read is left
-	 * out.
+	 * out.  Each offset followed is counted against the
+	 * {@see ImageFile::getMaxParts() part ceiling}, read or not.
 	 * @param TIFFTag $tag The field.
 	 * @param int $depth The sub-IFD recursion depth of the directory holding it.
 	 * @param \Closure $read Reads the directory at an offset, or gives null.
+	 * @throws \UnexpectedValueException When the document holds more directories and
+	 *   entries than its ceiling and length allow.
 	 */
 	protected function readSubIfds(TIFFTag $tag, int $depth, \Closure $read): void
 	{
@@ -610,6 +786,11 @@ class TIFFDocument
 		$offsets = $tag->getIntegers();
 		$children = [];
 		foreach ($every ? $offsets : [$offsets[0] ?? 0] as $subOffset) {
+			// Each directory a field points at is a part, whatever it holds: an empty
+			// one costs an object and its place in the lists, and an offset that was
+			// read before costs a line among the warnings.  Five bytes of file bought
+			// either, uncounted.
+			$this->countEntries(1);
 			if (!$this->claimIfd($subOffset)) {
 				$this->addWarning("tag $id points at the IFD at offset $subOffset, which was already read");
 				continue;
@@ -646,6 +827,8 @@ class TIFFDocument
 	/**
 	 * Captures the strip/tile/free data an IFD's offset-pair tags reference, so the
 	 * blocks travel with the structure and are re-emitted (offsets rewritten) on compose.
+	 * {@see pairBlocks()} says which bytes each block is, and which fields cannot be
+	 * captured at all.
 	 * @param TIFFIfd $ifd The IFD: one of the chain, or one a field of another points at.
 	 * @param string $bytes The TIFF bytes.
 	 * @param bool $second Whether the IFD is the second of the chain, whose
@@ -655,37 +838,25 @@ class TIFFDocument
 	{
 		$len = strlen($bytes);
 		foreach (self::OffsetPairs as $offsetsId => $countsId) {
-			$offsetsTag = $ifd->getTag($offsetsId);
-			$countsTag = $ifd->getTag($countsId);
-			if ($offsetsTag === null || $countsTag === null) {
-				continue;
-			}
 			if ($second && $offsetsId === self::ThumbnailOffsetsTag) {
 				// The thumbnail of an Exif block is the block's to read, and its bytes are
 				// spoken for where they are all there to be read.
-				$at = (int) current($offsetsTag->getIntegers());
-				$size = (int) current($countsTag->getIntegers());
+				$at = (int) current($ifd->getTag($offsetsId)?->getIntegers() ?? []);
+				$size = (int) current($ifd->getTag($countsId)?->getIntegers() ?? []);
 				$this->own($at, $at + $size <= $len ? $size : 0);
 				continue;
 			}
-			$offsets = $offsetsTag->getIntegers();
-			$counts = $countsTag->getIntegers();
-			if (count($offsets) !== count($counts)) {
-				$this->addWarning("tag $offsetsId has " . count($offsets) . ' offsets but ' . count($counts) . ' byte counts');
+			$spans = $this->pairBlocks($ifd, $offsetsId, $countsId, $len);
+			if ($spans === null) {
 				continue;
 			}
 			$blocks = [];
-			foreach ($offsets as $i => $blockOffset) {
-				$size = $counts[$i];
-				if ($blockOffset < 0 || $size < 0 || $blockOffset + $size > $len) {
-					$this->addWarning("tag $offsetsId block $i at $blockOffset runs past the data");
-					continue 2;
-				}
+			foreach ($spans as [$blockOffset, $size]) {
 				$this->claimBytes($size);
 				$this->own($blockOffset, $size);
 				$blocks[] = substr($bytes, $blockOffset, $size);
 			}
-			$offsetsTag->setExternalData($blocks);
+			$ifd->getTag($offsetsId)->setExternalData($blocks);
 		}
 	}
 
@@ -717,14 +888,29 @@ class TIFFDocument
 	protected function countEntries(int $count): void
 	{
 		$this->_entryCount += $count;
-		ImageFile::assertPartCount($this->_entryCount, $this->_entryBytes);
+		$this->assertCounts();
+	}
+
+	/**
+	 * Holds the entries and the unpacked values together to the
+	 * {@see ImageFile::getPartAllowance() part allowance} of what is held: all of the data
+	 * for a read of the whole, and for a scan the values it has read, the strips and tiles
+	 * it leaves in the source being claimed and not held.  They are counted
+	 * as one, since a document may spend its allowance on either and the memory is the same.
+	 * @throws \UnexpectedValueException When the document holds more than is allowed.
+	 */
+	private function assertCounts(): void
+	{
+		$values = intdiv($this->_valueBytes, ImageFile::BudgetBytesPerPart);
+		ImageFile::assertPartCount($values);   // no length: see countValues()
+		ImageFile::assertPartCount($this->_entryCount + $values, $this->_scanned ? $this->_heldBytes : $this->_dataBytes, $this->_entryBytes);
 	}
 
 	/**
 	 * Starts the counts of a read: the entries, the bytes claimed and the memory of the
 	 * unpacked values.
-	 * @param int $entryBytes The length that adds to the part ceiling; zero for a scan,
-	 *   which holds structure only.
+	 * @param int $entryBytes The length that adds to the part ceiling: that of the data, or
+	 *   for a scan of a longer file the longest a file read whole may be.
 	 * @param int $dataBytes The length of the data being read.
 	 */
 	protected function startCounts(int $entryBytes, int $dataBytes): void
@@ -733,6 +919,7 @@ class TIFFDocument
 		$this->_entryBytes = $entryBytes;
 		$this->_dataBytes = $dataBytes;
 		$this->_claimedBytes = 0;
+		$this->_heldBytes = 0;
 		$this->_valueBytes = 0;
 	}
 
@@ -758,17 +945,21 @@ class TIFFDocument
 
 	/**
 	 * Counts the values a field unpacks into an array.  A number takes far more memory
-	 * unpacked than in the file ({@see TIFFDataType::getUnpackedSize()}), so the values
-	 * are counted against the {@see ImageFile::getMaxParts() part ceiling} with the
-	 * entries: one part for every {@see ImageFile::BudgetBytesPerPart} bytes they take.
+	 * unpacked than in the file ({@see TIFFDataType::getUnpackedSize()}): one part's worth
+	 * for every {@see ImageFile::BudgetBytesPerPart} bytes, held to the
+	 * {@see ImageFile::getMaxParts() part ceiling} itself.  The ceiling's allowance for the
+	 * length of a file is not theirs: it is there so that a long file of ordinary records
+	 * is not refused for being long, and an unpacked number costs what it costs whatever
+	 * the length of the file it came from -- allowed that, every 256 bytes of a block
+	 * bought 2,048 bytes of arrays.
 	 * @param int $type The data type.
 	 * @param int $count The number of values.
-	 * @throws \UnexpectedValueException When the entries and values exceed the ceiling.
+	 * @throws \UnexpectedValueException When the values take more than the ceiling allows.
 	 */
 	protected function countValues(int $type, int $count): void
 	{
 		$this->_valueBytes += $count * TIFFDataType::getUnpackedSize($type, $count);
-		ImageFile::assertPartCount($this->_entryCount + intdiv($this->_valueBytes, ImageFile::BudgetBytesPerPart), $this->_entryBytes);
+		$this->assertCounts();
 	}
 
 	/**
@@ -837,22 +1028,32 @@ class TIFFDocument
 
 	/**
 	 * Reads one IFD table anywhere in a byte block, without following sub-IFD pointers —
-	 * the building block for the non-standard IFDs makernotes carry.
+	 * the building block for the non-standard IFDs makernotes carry.  What it reads is
+	 * metadata inside metadata, so a directory over a ceiling is not a file to refuse: it
+	 * reads as absent, with a warning that says which ceiling.
 	 * @param string $bytes The bytes containing the IFD.
 	 * @param int $offset The IFD table offset.
 	 * @param int $valueBase The base added to out-of-line value offsets. Default 0.
 	 * @param bool $readNext Whether a next-IFD pointer follows the entries. Default true.
-	 * @return array The [?TIFFIfd, int nextOffset] pair.
+	 * @return array The [?TIFFIfd, int nextOffset] pair: no directory where the bytes
+	 *   hold none, or one with more entries, values or bytes claimed than may be held.
 	 */
 	public function readIfdAt(string $bytes, int $offset, int $valueBase = 0, bool $readNext = true): array
 	{
 		$this->startCounts(strlen($bytes), strlen($bytes));   // a read of its own, over bytes of its own
-		return $this->readIfd($bytes, $offset, static::MaxIfds, $valueBase, $readNext);
+		try {
+			return $this->readIfd($bytes, $offset, static::MaxIfds, $valueBase, $readNext);
+		} catch (\UnexpectedValueException $e) {
+			$this->addWarning("IFD at $offset was not read: " . $e->getMessage());
+			return [null, 0];
+		}
 	}
 
 	/**
 	 * Composes the document back to TIFF bytes, recomputing every offset while pinning
 	 * fields flagged {@see TIFFTag::getPreserveOffset()} at their original positions.
+	 * @throws \UnexpectedValueException When a field names blocks the read could not tell
+	 *   apart ({@see getUnplacedBlocks()}), which a write would lose.
 	 * @return string The TIFF bytes.
 	 */
 	public function toBinary(): string
@@ -882,19 +1083,23 @@ class TIFFDocument
 	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
 	 * @throws \InvalidArgumentException When the target is neither.
 	 * @throws \RuntimeException When the target stops accepting bytes.
+	 * @throws \UnexpectedValueException When a field names blocks the read could not tell
+	 *   apart ({@see getUnplacedBlocks()}), which a write would lose; nothing is written.
 	 * @return int The number of bytes written.
 	 */
 	public function streamTo(mixed $target): int
 	{
-		[$writes, $total] = $this->layoutWrites();
+		[$writes] = $this->layoutWrites();
 		usort($writes, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
 		$written = 0;
 		$position = 0;
 		foreach ($writes as [$offset, $block]) {
-			if ($offset > $position) {
-				$written += StreamIO::writeAll($target, str_repeat("\0", $offset - $position));   // zero-fill the gap
-				$position = $offset;
+			// Zero-fill the gap, a piece at a time: before a value pinned far into a long
+			// file it is as long as the strip that did not fit ahead of it.
+			for ($gap = $offset - $position; $gap > 0; $gap -= $piece) {
+				$written += StreamIO::writeAll($target, str_repeat("\0", $piece = min($gap, static::GapPiece)));
 			}
+			$position = max($position, $offset);
 			if (is_string($block)) {
 				$written += StreamIO::writeAll($target, $block);
 				$position += strlen($block);
@@ -907,13 +1112,58 @@ class TIFFDocument
 	}
 
 	/**
+	 * Returns the length of the bytes {@see toBinary()} and {@see streamTo()} write, without
+	 * writing them: nothing a lazy read left in its source is read for it.
+	 * @throws \UnexpectedValueException When a field names blocks the read could not tell
+	 *   apart ({@see getUnplacedBlocks()}).
+	 * @return int The length in bytes.
+	 */
+	public function getComposedLength(): int
+	{
+		[$writes] = $this->layoutWrites();
+		usort($writes, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+		$position = 0;
+		foreach ($writes as [$offset, $block]) {
+			$position = max($position, $offset) + $this->blockLength($block);
+		}
+		return $position;
+	}
+
+	/**
+	 * Returns how many bytes of the document a lazy read left in its source: the strips
+	 * and tiles held as {@see SourceRange} windows, which {@see toBinary()} reads whole and
+	 * {@see streamTo()} copies through.
+	 * @return int The bytes left in the source: none for a document read whole or built.
+	 */
+	public function getDeferredLength(): int
+	{
+		$length = 0;
+		foreach ($this->getAllIfds() as $ifd) {
+			foreach (array_keys(self::OffsetPairs) as $offsetsId) {
+				foreach ($ifd->getTag($offsetsId)?->getExternalData() ?? [] as $block) {
+					$length += is_string($block) ? 0 : $block->getLength();
+				}
+			}
+		}
+		return $length;
+	}
+
+	/**
 	 * Lays the document out and returns the ordered `[offset, block]` writes and the total
 	 * size, where each block is either a byte string or a deferred {@see SourceRange}.  Both
 	 * {@see toBinary()} and {@see streamTo()} render from this, so their bytes match.
+	 * @throws \UnexpectedValueException When a field names blocks the read could not tell
+	 *   apart, before anything of the document is changed.
 	 * @return array{0: array<int, array{0: int, 1: SourceRange|string}>, 1: int}
 	 */
 	protected function layoutWrites(): array
 	{
+		// Every field moves in a fresh layout.  One whose blocks are not held would be
+		// left naming the place they were, in a file that no longer has them there.
+		foreach ($this->getUnplacedBlocks() as [, , $why]) {
+			throw new \UnexpectedValueException(sprintf('TIFF data is invalid: %s.', "$why, so the blocks it names cannot be told apart and a write would lose them"));
+		}
+
 		// Normalize the offset-pair tags: byte counts from the captured blocks, and
 		// ULong placeholder offsets (patched after allocation).
 		$all = $this->getAllIfds();

@@ -1,5 +1,7 @@
 <?php
 
+use Belisoful\Image\ImageFile;
+use Belisoful\Image\ImageGraphics;
 use Belisoful\Image\TIFF\TIFFDataType;
 use Belisoful\Image\TIFFImage;
 
@@ -117,5 +119,81 @@ class TIFFStreamingTest extends PHPUnit\Framework\TestCase
 	{
 		self::expectException(\UnexpectedValueException::class);
 		TIFFImage::fromStreamLazy(TestIOHelper::dataResource('this is not a TIFF file at all'));
+	}
+
+	public function testALazilyOpenedFileIsStillTheFile()
+	{
+		// The picture of a lazily opened file is decoded from the source, and the strips
+		// stay where they are: the file is written afterwards as it would have been.
+		$bytes = (string) TIFFImage::fromImage($this->gd(), TIFFImage::CompressionNone)->toBinary();
+		$source = TestIOHelper::dataResource($bytes);
+		$lazy = TIFFImage::fromStreamLazy($source);
+		$image = $lazy->getImage();
+		self::assertNotFalse($image);
+		self::assertSame(
+			ImageGraphics::rgbPixels(TIFFImage::fromString($bytes)->getImage()),
+			ImageGraphics::rgbPixels($image),
+		);
+		$target = TestIOHelper::memoryResource();
+		$lazy->streamTo($target);
+		rewind($target);
+		self::assertSame(bin2hex((string) TIFFImage::fromString($bytes)->toBinary()), bin2hex((string) stream_get_contents($target)));
+		fclose($target);
+		fclose($source);
+	}
+
+	public function testWhatALazyReadLeftInItsSourceIsHeldToTheFileCeilingWhenItIsReadWhole()
+	{
+		// 1,152 bytes of strips are left in the source.  A string of the whole file reads
+		// them all, so it is refused where a file of that length read whole would be, with
+		// the exception a caller is told of; streaming writes the file without holding it.
+		$limit = (string) ini_set('memory_limit', '-1');
+		$bytes = (string) TIFFImage::fromImage($this->gd(), TIFFImage::CompressionNone)->toBinary();
+		$whole = (string) TIFFImage::fromString($bytes)->toBinary();
+		$source = TestIOHelper::dataResource($bytes);
+		try {
+			ImageFile::setMaxFileSize(1000);
+			$lazy = TIFFImage::fromStreamLazy($source);
+			self::assertSame(1152, $lazy->getTiff()->getDeferredLength());
+			$strings = [
+				'toBinary' => static fn () => $lazy->toBinary(),
+				'a cast to string' => static fn () => (string) $lazy,
+				'toStream' => static fn () => $lazy->toStream(),
+			];
+			foreach ($strings as $name => $string) {
+				try {
+					$string();
+					self::fail("$name read 1,152 bytes whole under a ceiling of 1,000");
+				} catch (\UnexpectedValueException $e) {
+					self::assertStringContainsString('left 1152 bytes in its source', $e->getMessage(), $name);
+				}
+			}
+			$target = TestIOHelper::memoryResource();
+			self::assertSame(strlen($whole), $lazy->streamTo($target));
+			rewind($target);
+			self::assertSame(bin2hex($whole), bin2hex((string) stream_get_contents($target)));
+			fclose($target);
+
+			// The picture is decoded a strip at a time, each within the ceiling or not at
+			// all: this one is a single strip of all 1,152 bytes.
+			try {
+				$lazy->getImage();
+				self::fail('a strip longer than the ceiling was read whole');
+			} catch (\UnexpectedValueException $e) {
+				self::assertStringContainsString('may be read whole', $e->getMessage());
+			}
+			ImageFile::setMaxFileSize(4096);
+			self::assertSame(bin2hex($whole), bin2hex($lazy->toBinary()));
+			self::assertNotFalse($lazy->getImage());
+
+			// A file that was read whole left nothing anywhere.
+			ImageFile::setMaxFileSize(strlen($bytes));
+			self::assertSame($whole, TIFFImage::fromString($bytes)->toBinary());
+			self::assertSame('', (new TIFFImage())->toBinary());
+		} finally {
+			ImageFile::setMaxFileSize(null);
+			ini_set('memory_limit', $limit);
+			fclose($source);
+		}
 	}
 }

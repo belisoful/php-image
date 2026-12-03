@@ -36,12 +36,13 @@ abstract class HorizontalPredictorCodec implements StreamCodec
 	/**
 	 * @param int $columns The pixels per row.
 	 * @param int $samples The interleaved channels per pixel. Default 1.
-	 * @throws \RuntimeException When either is not positive.
+	 * @throws \RuntimeException When either is not positive, or a row of them is longer than a length can be.
 	 */
 	public function __construct(int $columns, int $samples = 1)
 	{
-		if ($columns < 1 || $samples < 1) {
-			throw new \RuntimeException(sprintf('The horizontal predictor requires positive columns and samples; columns \'%s\' and samples \'%s\' were given.', $columns, $samples));
+		// A row is that many bytes: more of them than a length can state is no geometry.
+		if ($columns < 1 || $samples < 1 || $columns > intdiv(PHP_INT_MAX, $samples)) {
+			throw new \RuntimeException(sprintf('The horizontal predictor requires positive columns and samples, and a row no longer than a length can be; columns \'%s\' and samples \'%s\' were given.', $columns, $samples));
 		}
 		$this->_columns = $columns;
 		$this->_samples = $samples;

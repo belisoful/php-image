@@ -64,6 +64,30 @@ class HorizontalPredictorTest extends PHPUnit\Framework\TestCase
 		HorizontalPredictor::encode('data', 0);
 	}
 
+	public function testARowLongerThanALengthCanBeIsNoGeometry()
+	{
+		// Columns and samples that are each a number and together are none: the row was
+		// measured as a float, and the engine failed on it with an error of PHP's.
+		$calls = [
+			static fn () => HorizontalPredictor::encode('abcdefgh', 1 << 62, 4),
+			static fn () => HorizontalPredictor::decode('abcdefgh', PHP_INT_MAX, 2),
+			static fn () => HorizontalPredictor::encoder(1 << 62, 4),
+			static fn () => HorizontalPredictor::decoder(PHP_INT_MAX, 2),
+		];
+		foreach ($calls as $index => $call) {
+			try {
+				$call();
+				self::fail("call $index took the geometry");
+			} catch (\RuntimeException $e) {
+				self::assertStringContainsString('no longer than a length can be', $e->getMessage(), "call $index");
+			}
+		}
+		// The longest row there can be is still one.
+		self::assertSame('abcdefgh', HorizontalPredictor::decode(HorizontalPredictor::encode('abcdefgh', intdiv(PHP_INT_MAX, 4), 4), intdiv(PHP_INT_MAX, 4), 4));
+		$engine = HorizontalPredictor::decoder(intdiv(PHP_INT_MAX, 4), 4);
+		self::assertSame('abcdefgh', $engine->add(HorizontalPredictor::encode('abcdefgh', intdiv(PHP_INT_MAX, 4), 4)) . $engine->finish());
+	}
+
 	public function testPredictionImprovesLzwCompression()
 	{
 		// A smooth gradient with a per-row shift: raw rows never repeat, while the differenced

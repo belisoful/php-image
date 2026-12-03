@@ -387,20 +387,44 @@ class ImageGraphics
 	 */
 	public static function fromRgbPixels(string $rgb, int $width, int $height, ?string $mode = null): false|\GdImage|\Imagick
 	{
-		if (strlen($rgb) < 3 * $width * $height) {
-			return false;   // fewer pixels than the dimensions state
+		if ($width < 1 || $height < 1 || strlen($rgb) < 3 * $width * $height) {
+			return false;   // no picture, or fewer pixels than the dimensions state
 		}
 		return static::getLibrary($mode)->fromRgbPixels($rgb, $width, $height);
 	}
 
 	/**
-	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.  The dimensions the
-	 * bytes state are read first, and a picture of more pixels than the
-	 * {@see getMaxDecodedPixels() ceiling} is not given to the library at all.
+	 * Returns the size of the picture encoded image bytes state, as the library that
+	 * would decode them reads it and without decoding a pixel.  It is what
+	 * {@see decode()} asks of the library before it decodes, so it tells a caller
+	 * beforehand what that will do: a size over the
+	 * {@see getMaxDecodedPixels() ceiling} is refused there, and bytes that state none
+	 * are not decoded.
+	 * @param string $bytes The encoded image bytes.
+	 * @param ?string $mode The {@see ImageGraphicsMode} that would decode; null for the default.
+	 * @return ?array The [width, height] in pixels, or null when the library cannot tell
+	 *   before it decodes.  ImageMagick decodes every frame of a picture that has several
+	 *   and answers for them together: the width of the widest and the heights added up.
+	 */
+	public static function getEncodedSize(string $bytes, ?string $mode = null): ?array
+	{
+		return static::getLibrary($mode)->getEncodedSize($bytes);
+	}
+
+	/**
+	 * Decodes encoded image bytes (JPEG, PNG, ...) into an image.  The size the bytes
+	 * state is asked first, twice over, and a picture of more pixels than the
+	 * {@see getMaxDecodedPixels() ceiling} is not given to a library to decode at all.
+	 * PHP's own reading of the header needs no library, so what it reads as too large is
+	 * refused the same on every installation.  Then the library that would decode is
+	 * asked ({@see getEncodedSize()}), because it sizes the picture it holds from the
+	 * header as it reads it, which is not always as PHP does; and bytes whose size it
+	 * cannot tell beforehand are not decoded, since what cannot be asked cannot be refused.
 	 * @param string $bytes The encoded image bytes.
 	 * @param ?string $mode The {@see ImageGraphicsMode} to decode in; null for the default.
 	 * @throws \UnexpectedValueException When the picture states more pixels than the ceiling.
-	 * @return false|\GdImage|\Imagick The decoded image, or false when undecodable.
+	 * @return false|\GdImage|\Imagick The decoded image, or false when undecodable or of
+	 *   no size the library can tell before decoding.
 	 */
 	public static function decode(string $bytes, ?string $mode = null): false|\GdImage|\Imagick
 	{
@@ -408,7 +432,13 @@ class ImageGraphics
 		if ($size !== false) {
 			self::assertDecodedPixelCount($size[0], $size[1]);
 		}
-		return static::getLibrary($mode)->decode($bytes);
+		$library = static::getLibrary($mode);
+		$size = $library->getEncodedSize($bytes);
+		if ($size === null) {
+			return false;
+		}
+		self::assertDecodedPixelCount($size[0], $size[1]);
+		return $library->decode($bytes);
 	}
 
 	/**
@@ -457,6 +487,9 @@ class ImageGraphics
 	 */
 	public static function fromCmykPixels(string $cmyk, int $width, int $height, ?string $mode = null): false|\GdImage|\Imagick
 	{
+		if ($width < 1 || $height < 1 || strlen($cmyk) < 4 * $width * $height) {
+			return false;   // no picture, or fewer pixels than the dimensions state
+		}
 		return static::getLibrary($mode)->fromCmykPixels($cmyk, $width, $height);
 	}
 
@@ -510,6 +543,9 @@ class ImageGraphics
 	 */
 	public static function resampled(\GdImage|\Imagick $image, int $width, int $height): false|\GdImage|\Imagick
 	{
+		if ($width < 1 || $height < 1) {
+			return false;   // no picture of that size exists
+		}
 		return static::getLibraryOf($image)->resampled($image, $width, $height);
 	}
 

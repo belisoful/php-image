@@ -1537,29 +1537,42 @@ class EXIFTags
 	/**
 	 * Encodes text as a character-coded string: the 8-byte charset signature then the
 	 * text, the form EXIF uses for UserComment and Exif audio for its user comment.
-	 * @param string $text The text.
-	 * @param ?string $charset The charset to force ('ASCII', 'UNICODE', 'JIS'), or null
-	 *   to choose ASCII for plain text and UNICODE (UTF-16BE) otherwise.
+	 *
+	 * The text is written whole or not at all.  What the character code has no way to
+	 * write -- a letter with an accent as ASCII, an emoji as JIS, bytes that are not UTF-8
+	 * as anything -- is refused: converted as far as it would go, the comment was stored
+	 * with those characters missing, or empty, and nothing said so.  The test is the one
+	 * that does not depend on how an iconv reports what it cannot convert (one fails, one
+	 * leaves it out, one writes an asterisk in its place): the bytes written must read
+	 * back as the text.
+	 * @param string $text The text, in UTF-8.
+	 * @param ?string $charset The charset to force ('ASCII', 'UNICODE', 'JIS'; any other
+	 *   name is taken as ASCII), or null to choose ASCII for plain text and UNICODE
+	 *   (UTF-16BE) otherwise.
+	 * @throws \InvalidArgumentException When the character code cannot hold the text.
 	 * @throws \RuntimeException When the charset needs a conversion and ext-iconv is not
 	 *   loaded: the text would otherwise be written empty.
 	 * @return string The coded bytes.
 	 */
 	public static function encodeCodedString(string $text, ?string $charset = null): string
 	{
-		$charset ??= preg_match('/[\x80-\xFF]/', $text) ? 'UNICODE' : 'ASCII';
-		$charset = strtoupper($charset);
+		$plain = !preg_match('/[\x80-\xFF]/', $text);
+		$charset = strtoupper($charset ?? ($plain ? 'ASCII' : 'UNICODE'));
 		if ($charset !== 'UNICODE' && $charset !== 'JIS') {
+			if (!$plain) {
+				throw new \InvalidArgumentException('The text cannot be written as ASCII: it holds bytes that are not ASCII. Name UNICODE, or no character code, to have it written as UTF-16.');
+			}
 			return "ASCII\0\0\0" . $text;
 		}
 		if (!static::hasIconv()) {
 			throw new \RuntimeException(sprintf('Encoding %s text requires the iconv extension.', $charset));
 		}
-		if ($charset === 'UNICODE') {
-			$encoded = static::convertCharset('UTF-8', 'UTF-16BE', $text);
-			return "UNICODE\0" . ($encoded === false ? '' : $encoded);
+		[$signature, $stored] = $charset === 'UNICODE' ? ["UNICODE\0", 'UTF-16BE'] : ["JIS\0\0\0\0\0", 'ISO-2022-JP'];
+		$encoded = static::convertCharset('UTF-8', $stored, $text);
+		if ($encoded === false || static::convertCharset($stored, 'UTF-8', $encoded) !== $text) {
+			throw new \InvalidArgumentException(sprintf('The text cannot be written as %s: it holds what that character code has no way to write, or is not UTF-8.', $charset));
 		}
-		$encoded = static::convertCharset('UTF-8', 'ISO-2022-JP', $text);
-		return "JIS\0\0\0\0\0" . ($encoded === false ? '' : $encoded);
+		return $signature . $encoded;
 	}
 
 	/**
