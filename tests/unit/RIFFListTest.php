@@ -267,4 +267,17 @@ class RIFFListTest extends PHPUnit\Framework\TestCase
 		self::assertNotInstanceOf(RIFFList::class, $riff->getChunk(RIFFChunkType::RiffList));
 		self::assertSame('ok', $riff->getChunk('data')?->getData());
 	}
+
+	public function testTheBytesAListEndsWithCanBeReadAndSet(): void
+	{
+		$inner = 'INFO' . 'INAM' . pack('V', 4) . 'name' . "\x01\x02\x03";
+		$bytes = 'RIFF' . pack('V', 4 + 8 + strlen($inner) + 1) . 'WAVE' . 'LIST' . pack('V', strlen($inner)) . $inner . "\0";
+		$riff = RIFFContainer::fromString($bytes);
+		$list = $riff->getList('INFO');
+		self::assertSame("\x01\x02\x03", $list->getRemainder());
+		$list->setRemainder("\0\0\0");
+		self::assertSame("\0\0\0", $list->getRemainder());
+		self::assertSame(strlen($bytes), strlen($riff->toBinary()));
+		self::assertStringNotContainsString("\x01\x02\x03", $riff->toBinary());
+	}
 }

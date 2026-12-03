@@ -59,6 +59,12 @@ class WebPImage extends ImageFile
 	/** The VP8X flag bit marking an ICC profile chunk present. */
 	public const Vp8xICCFlag = 0x20;
 
+	/** The `VP8X` flag saying the picture has transparency. */
+	public const Vp8xAlphaFlag = 0x10;
+
+	/** The `VP8X` flag saying the file is an animation: its picture is its frames. */
+	public const Vp8xAnimationFlag = 0x02;
+
 	/** The length of what an animation frame opens with: its place, its size, how long it is shown and how it is drawn. */
 	public const FrameHeaderLength = 16;
 
@@ -72,8 +78,15 @@ class WebPImage extends ImageFile
 	 */
 	public const ChunkOrder = [RIFFChunkType::Vp8Extended, RIFFChunkType::ICCProfile, RIFFChunkType::Animation, RIFFChunkType::AnimationFrame, RIFFChunkType::Alpha, RIFFChunkType::Vp8, RIFFChunkType::Vp8Lossless, RIFFChunkType::Exif, RIFFChunkType::Xmp];
 
-	/** @var string[] The chunks this class knows: the ones it orders, and the size table of a 64-bit container. */
-	public const KnownChunks = [...self::ChunkOrder, RIFFChunkType::DataSize64];
+	/**
+	 * @var string[] The chunks this class knows, each in the place the format gives it and
+	 *   nowhere else ({@see classifyUnreadChunks()}).  The size table of a 64-bit container
+	 *   is not among them: a WebP is a plain `RIFF` file, in which `ds64` means nothing.
+	 */
+	public const KnownChunks = self::ChunkOrder;
+
+	/** The name a scrub's report gives the chunks of a picture that lie where no decoder reads them. */
+	public const StrayChunks = 'chunks of the picture where no decoder reads them';
 
 	/** @var array<string, int> The metadata chunk ids and the `VP8X` flag each one sets. */
 	public const MetaChunkFlags = [
@@ -262,11 +275,16 @@ class WebPImage extends ImageFile
 	/**
 	 * Decodes the WebP bitstream into a graphics-library image.
 	 * @param ?string $mode The {@see ImageGraphicsMode} to decode in; null for the default.
+	 * @throws \UnexpectedValueException When the file was opened lazily and its picture is
+	 *   more than may be read whole.
 	 * @return false|\GdImage|\Imagick The image, or false when the build cannot read WebP.
 	 */
 	public function getImage(?string $mode = null): false|\GdImage|\Imagick
 	{
-		return static::GraphicsClass::decode($this->getBytesDirect(), $mode);
+		// A file opened lazily holds no bytes of its own: the picture is in its source, and
+		// is read from there where the file may be read whole.
+		$bytes = $this->getBytesDirect();
+		return static::GraphicsClass::decode($bytes === '' && $this->_riff !== null ? $this->toBinary() : $bytes, $mode);
 	}
 
 	/**
@@ -314,7 +332,7 @@ class WebPImage extends ImageFile
 
 	/**
 	 * Adds the extended-format `VP8X` header when the file lacks one, carrying the
-	 * canvas size the simple bitstream declares.
+	 * canvas size the simple bitstream declares and the transparency a lossless one has.
 	 */
 	protected function ensureVp8x(): void
 	{
@@ -323,7 +341,12 @@ class WebPImage extends ImageFile
 		}
 		$width = max(1, (int) $this->getWidth());
 		$height = max(1, (int) $this->getHeight());
-		$payload = "\x00\x00\x00\x00"
+		// A lossless picture says in its own header whether it has transparency, and the
+		// extended header has to say so too: libwebp refuses a file whose two disagree.
+		$lossless = $this->_riff->getChunk(RIFFChunkType::Vp8Lossless);
+		$head = $lossless === null ? '' : self::readHead($lossless, 5);
+		$alpha = strlen($head) === 5 && $head[0] === "\x2f" && (ord($head[4]) & 0x10) !== 0;
+		$payload = chr($alpha ? self::Vp8xAlphaFlag : 0) . "\x00\x00\x00"
 			. substr(pack('V', $width - 1), 0, 3)
 			. substr(pack('V', $height - 1), 0, 3);
 		$this->_riff->prependChunk(new (static::ChunkClass)(RIFFChunkType::Vp8Extended, strlen($payload), 0, $payload));
@@ -379,23 +402,33 @@ class WebPImage extends ImageFile
 		if (($vp8x = $riff->getChunk(RIFFChunkType::Vp8Extended)) !== null) {
 			$image->readVp8x($vp8x->getData());   // VP8X is small and loaded
 		} elseif (($vp8l = $riff->getChunk(RIFFChunkType::Vp8Lossless)) !== null) {
-			$image->readVp8l($image->peekDeferred($vp8l, $stream));
+			$image->readVp8l(self::readHead($vp8l, 10));
 		} elseif (($vp8 = $riff->getChunk(RIFFChunkType::Vp8)) !== null) {
-			$image->readVp8($image->peekDeferred($vp8, $stream));
+			$image->readVp8(self::readHead($vp8, 10));
 		}
 		return $image;
 	}
 
 	/**
-	 * Reads the leading dimension-header bytes of a deferred pixel chunk from its source,
-	 * without materializing the payload.
-	 * @param ImageChunk $chunk The deferred dimension-bearing chunk.
-	 * @param mixed $stream The still-open source.
-	 * @return string The first bytes of the payload (up to 10).
+	 * Reads the first bytes of a chunk's payload -- the header a picture opens with --
+	 * from its source where the chunk was left there, without reading the rest of it.
+	 * @param ImageChunk $chunk The chunk.
+	 * @param int $length How many bytes are wanted.
+	 * @return string The first bytes of the payload, fewer where it is shorter.
 	 */
-	private function peekDeferred(ImageChunk $chunk, mixed $stream): string
+	private static function readHead(ImageChunk $chunk, int $length): string
 	{
-		return (new SourceRange($stream, $chunk->getOffset(), min(10, $chunk->getSize())))->read();
+		$range = $chunk->getDeferredRange();
+		return $range === null ? substr($chunk->getData(), 0, $length) : $range->slice(8, min($length, $chunk->getHeldSize()))->read();
+	}
+
+	/**
+	 * Tells how many bytes of the file a lazy read left in its source.
+	 * @return int The bytes of the chunks that were not read.
+	 */
+	protected function getDeferredSize(): int
+	{
+		return (int) $this->_riff?->getDeferredSize();
 	}
 
 	/**
@@ -487,23 +520,36 @@ class WebPImage extends ImageFile
 		}
 		$found = [];
 		// A frame of an animation is its place, its picture and nothing more: a chunk of
-		// any other kind inside one is read by no decoder, whatever it is named.
+		// any other kind inside one is read by no decoder, whatever it is named.  A frame
+		// left in its source by a lazy read is gone through there, a chunk header at a
+		// time, so that the two readers say the same of a file.
 		$inFrames = [0, 0];
-		foreach ($chunks as $chunk) {
-			if ($chunk->getType() === RIFFChunkType::AnimationFrame && $chunk->getDeferredRange() === null) {
-				[$count, $bytes] = static::sortFrame($chunk->getData());
+		$frames = [];
+		foreach ($chunks as $index => $chunk) {
+			if ($chunk->getType() !== RIFFChunkType::AnimationFrame) {
+				continue;
+			}
+			$range = $chunk->getDeferredRange();
+			[$count, $bytes] = $range === null ? static::sortFrame($chunk->getData()) : static::measureFrame($range->slice(8, $chunk->getHeldSize()));
+			if ($count > 0) {
 				$inFrames = [$inFrames[0] + $count, $inFrames[1] + $bytes];
+				$frames[] = $index;
 			}
 		}
 		if ($inFrames[0] > 0) {
 			$found['chunks of unknown purpose in animation frames'] = [
 				PrivacyCategory::UnknownBlock,
 				self::describeUnread($inFrames[0], 'chunk', $inFrames[1], 'not a chunk a frame is made of'),
-				function (): void {
-					foreach ($this->_riff->getChunks() as $chunk) {
-						if ($chunk->getType() === RIFFChunkType::AnimationFrame && $chunk->getDeferredRange() === null) {
-							$chunk->setData(static::sortFrame($chunk->getData())[2]);
+				function () use ($frames): void {
+					$all = $this->_riff->getChunks();
+					$held = 0;
+					foreach ($frames as $index) {
+						// Only a frame that holds such a chunk is read, and no more of
+						// them than may be held beside the picture.
+						if ($all[$index]->getDeferredRange() !== null) {
+							self::assertHeldSize($held += $all[$index]->getHeldSize());
 						}
+						$all[$index]->setData(static::sortFrame($all[$index]->getData())[2]);
 					}
 				},
 			];
@@ -569,7 +615,45 @@ class WebPImage extends ImageFile
 	}
 
 	/**
-	 * Lists the copies of the Exif block and the XMP packet after the first of each.
+	 * Counts what {@see sortFrame()} would take out of a frame that was left in its source,
+	 * reading no more of it than the eight bytes each of its chunks opens with -- a window
+	 * of the frame at a time, so a frame of very many small chunks is not a read apiece.
+	 * @param SourceRange $frame The frame chunk's payload, in its source.
+	 * @return array{0: int, 1: int} The chunks that are no part of the picture, bytes that
+	 *   are no chunk counted as one; and their length.
+	 */
+	protected static function measureFrame(SourceRange $frame): array
+	{
+		$length = $frame->getLength();
+		$count = 0;
+		$bytes = 0;
+		$at = self::FrameHeaderLength;
+		$window = '';
+		$from = 0;
+		while ($at + 8 <= $length) {
+			if ($at + 8 > $from + strlen($window)) {
+				$window = $frame->slice($from = $at, 65536)->read();
+			}
+			$size = unpack('V', substr($window, $at - $from + 4, 4))[1];
+			$whole = min($length - $at, 8 + $size + ($size & 1));
+			if (!in_array(substr($window, $at - $from, 4), self::FramePictureChunks, true)) {
+				$count++;
+				$bytes += $whole;
+			}
+			$at += $whole;
+		}
+		if ($at < $length && trim($frame->slice($at, $length - $at)->read(), "\0") !== '') {
+			$count++;   // what is left is no chunk, and is not padding either
+			$bytes += $length - $at;
+		}
+		return [$count, $bytes];
+	}
+
+	/**
+	 * Lists the copies of the Exif block and the XMP packet after the first of each, as
+	 * many as a scrub reads ({@see ImageFile::MaxFurtherCopies}): a copy past those is an
+	 * unread carrier whatever it holds, and listing it would cost what reading it is
+	 * spared.
 	 * @return array<int, array{0: string, 1: string, 2: \Closure}> The copies by the place
 	 *   of each, as {@see ImageFile::findFurtherCopies()} gives them.
 	 */
@@ -584,6 +668,9 @@ class WebPImage extends ImageFile
 			}
 			if (isset($seen[$type])) {
 				$copies[$index] = [$type === RIFFChunkType::Exif ? 'Exif' : 'XMP', $chunk->getData(), fn (string $bytes) => $chunk->setData($bytes)];
+				if (count($copies) >= static::MaxFurtherCopies) {
+					break;
+				}
 			}
 			$seen[$type] = true;
 		}
@@ -592,9 +679,14 @@ class WebPImage extends ImageFile
 
 	/**
 	 * Says which chunks a scrub should know of.  An `EXIF` or `XMP ` chunk after the
-	 * first, and an `EXIF` chunk that does not parse, are unread carriers; a chunk that is
-	 * neither the picture, its animation, its color profile nor one of those is a block
-	 * of unknown purpose.
+	 * first, and an `EXIF` chunk that does not parse, are unread carriers, and so is a
+	 * second color profile.  A chunk of the picture is the picture's in its own place only:
+	 * the extended header where a file opens with it; one `ANIM` chunk and the frames in a
+	 * file whose header says it is an animation; in any other, the first `VP8 ` or `VP8L`
+	 * chunk, and one `ALPH` chunk before it under an extended header.  A decoder reads no
+	 * other -- a second header, a frame in a still, a picture after the picture -- so
+	 * whatever such a chunk holds is not the picture, and it is a block of unknown purpose
+	 * like a chunk of any other name.
 	 * @return array<int, array{0: string, 1: int, 2: string}> By the chunk's place in the
 	 *   file: the name of its kind, the {@see PrivacyCategory::Unread} flag, and what it is.
 	 */
@@ -604,16 +696,42 @@ class WebPImage extends ImageFile
 		$seen = [];
 		// The second copies that are read are cleaned by category, and are not unread.
 		$further = $this->findReadCopies();
-		foreach ($this->_riff?->getChunks() ?? [] as $index => $chunk) {
+		$chunks = $this->_riff?->getChunks() ?? [];
+		$extended = isset($chunks[0]) && $chunks[0]->getType() === RIFFChunkType::Vp8Extended;
+		$animated = $extended && (ord($chunks[0]->getData()[0] ?? "\0") & self::Vp8xAnimationFlag) !== 0;
+		$picture = false;
+		foreach ($chunks as $index => $chunk) {
 			$type = $chunk->getType();
+			$again = isset($seen[$type]);
+			$seen[$type] = true;
 			if ($type === RIFFChunkType::Exif || $type === RIFFChunkType::Xmp) {
-				$second = isset($seen[$type]) && !isset($further[$index]);
+				$second = $again && !isset($further[$index]);
 				if ($second || ($type === RIFFChunkType::Exif && $chunk->getSize() > 0 && $this->getEXIF() === null)) {
 					$unread[$index] = ['metadata chunks not read', PrivacyCategory::UnreadCarrier, 'a second copy, or one that did not parse'];
 				}
-				$seen[$type] = true;
-			} elseif (!in_array($type, self::KnownChunks, true)) {
+				continue;
+			}
+			if (!in_array($type, self::KnownChunks, true)) {
 				$unread[$index] = ['chunks of unknown purpose', PrivacyCategory::UnknownBlock, 'not a chunk this library knows'];
+				continue;
+			}
+			if ($type === RIFFChunkType::ICCProfile) {
+				if ($again) {
+					$unread[$index] = ['metadata chunks not read', PrivacyCategory::UnreadCarrier, 'a second copy, or one that did not parse'];
+				}
+				continue;
+			}
+			$isPicture = $type === RIFFChunkType::Vp8 || $type === RIFFChunkType::Vp8Lossless;
+			$inPlace = match ($type) {
+				RIFFChunkType::Vp8Extended => $index === 0,
+				RIFFChunkType::Animation => $animated && !$again,
+				RIFFChunkType::AnimationFrame => $animated,
+				RIFFChunkType::Alpha => $extended && !$animated && !$again && !$picture,
+				default => !$animated && !$picture,
+			};
+			$picture = $picture || $isPicture;
+			if (!$inPlace) {
+				$unread[$index] = [self::StrayChunks, PrivacyCategory::UnknownBlock, 'a second one, or one in a file of another kind'];
 			}
 		}
 		return $unread;
