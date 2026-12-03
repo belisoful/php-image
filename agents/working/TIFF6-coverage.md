@@ -5,7 +5,10 @@ byte-faithfully, but no decoded semantics) · ❌ not implemented.
 
 An important global property: the container engine **preserves everything on rewrite** — unknown
 tags, every IFD, and all strip/tile data are relocated intact — so even ❌ raster forms survive
-metadata editing losslessly. "Raster" below means `TIFFImage::getImage()`/`setImage()`; the read side
+metadata editing losslessly. Two cases are stated rather than silent: a strip or tile that
+runs past the data is what the data holds of it, and offsets that cannot be paired with byte
+counts name blocks nothing can tell apart, so the write is refused until the caller removes
+them (`TIFFDocument::getUnplacedBlocks()`, `removeUnplacedBlocks()`). "Raster" below means `TIFFImage::getImage()`/`setImage()`; the read side
 is `Belisoful\Image\TIFF\TIFFRaster`, which normalizes any supported form to 8-bit RGB.
 
 ## Part 1 — Baseline TIFF
@@ -50,4 +53,4 @@ is `Belisoful\Image\TIFF\TIFFRaster`, which normalizes any supported form to 8-b
   decode/encode cycle normalizes the raster form even though metadata is preserved exactly.
 - The G3 decoder tolerates fill bits before EOL; the byte-aligned-EOL T4Options variant is
   handled by that tolerance rather than modeled explicitly.
-- Private spaces bridge to the framework reserved-space stream decorators via `EXIF`/`TIFFImage` `getReservedSpaces()` + `toReservedSpaceStream()`/`toFreeSpaceStream()` (pinned maker-note/private-IFD ranges protected on write).
+- Private spaces are offsets: `EXIF`/`TIFFImage` `getReservedSpaces()` + `getFreeSpaces()` (the pinned maker-note/private-IFD ranges and their complement; the caller windows the bytes — the sibling repository bridges the same ranges to its framework's reserved-space stream decorators).

@@ -100,11 +100,12 @@
   100% can hide a branch no test drives. The gate in CI is the authority; when a line is
   reported uncovered there but covered locally, believe CI and write the test that actually
   exercises the branch. Do not chase it by weakening the gate.
-- Coverage is gated at two depths and both are expected to hold. **Lines: 99.93%** —
-  `tests/test_tools/coverage-gate.php`, run on every CI run. **Branches: 99.79%** —
+- Coverage is gated at two depths and both are expected to hold. **Lines: 99.95%** —
+  `tests/test_tools/coverage-gate.php`, run on every CI run. **Branches: 99.89%** —
   `tests/test_tools/branch-gate.php`, run by the `branches` job of
-  `.github/workflows/php-image.yml` beside it, a job of its own because a `--path-coverage` run
-  takes far longer than the suite itself. Branch coverage is the stronger measure: it catches a
+  `.github/workflows/php-image.yml` beside it, a job of its own because measuring every branch takes minutes where the suite takes
+  seconds. It is run as many short processes (`tests/test_tools/branch-run.php`) for the reason
+  CLAUDE.md gives under Checks. Branch coverage is the stronger measure: it catches a
   decision that only ever goes one way, which a covered line hides. The branch job runs against
   **`phpunit-branch.xml`**, which holds `src/Stream` and `src/Util` out of the path-coverage
   scope — path coverage records every distinct path through a function, and the codecs call
@@ -115,27 +116,21 @@
   the equivalent run takes on the pre-port repository, where these classes were framework code
   and never in `src` at all. They remain in the line gate and under PHPStan level 4, which
   reports the never-flipping condition branch coverage is for. Do not widen that scope without
-  re-measuring the runtime first. Every one of the remaining untaken branches — 22 at last
-  measure, capped at 24 — is unreachable by construction, and most are not code anyone wrote —
+  re-measuring the runtime first. Every one of the remaining untaken branches — 15 at last measure, capped at 24 — is unreachable by construction, and most are not code anyone wrote —
   PHP emits an implicit `UnhandledMatchError` edge for a `match` behind a range guard, an
   implicit `return null` after a `while (true)` that only exits by return or throw, an implicit
   `default` for a `switch` over a validated private field, and an implicit rethrow for a
   multi-catch whose `try` can only raise the listed types. The rest are guards made redundant
-  by an identical earlier check. Do not chase them. Four are worth naming, because they look
-  testable and are not. `BMFFFile::rewriteMovie()` and `BMFFFile::resizeMeta()` each recompute
-  a box after running an edit, and the `null` arm of that recomputation cannot be taken: no
-  edit either of them runs removes the `moov` or `meta` box it just measured, but the accessor
-  returns a nullable box, so the arm has to be written. `BMFFFile::removeColourInPlace()` falls
+  by an identical earlier check. Do not chase them. Two are worth naming, because they look testable and are
+  not. `BMFFFile::removeColourInPlace()` falls
   out of its loop without finding the property, which its one caller found in that same list a
   moment earlier. `JXLSizeHeader::readSmallDimension()` returns null when the bits run out,
   which they cannot: the codestream buffer is always a whole number of bytes, so any prefix
   short enough to starve that five-bit read fails at the one-bit `small` flag or the three-bit
   ratio first. The gate's per-file figures are **maximums with a total cap**, not exact counts:
-  the compiler emits these edges, so which site carries one moves between PHP versions — PHP
-  8.1 reports the dead multi-catch rethrow in `TIFFDocument::scanIfd()` and PHP 8.3 the
-  identical one in `EXIF::scanStream()`. A file under its maximum is reported, not failed. When
-  you do have to chase one, the filtered `--path-coverage` recipe in CLAUDE.md finds them in
-  seconds rather than the hour the full run takes. One branch can have two records in a
+  the compiler emits these edges, so which site carries one moves between PHP versions: two identical multi-catches can
+  swap which of them carries the dead rethrow. A file under its maximum is reported, not failed. When
+  you do have to chase one, the `--only` recipe in CLAUDE.md runs just the test classes that touch the file. One branch can have two records in a
   report: Xdebug files a method called through a first-class callable (`$this->method(...)`)
   under its bare name, beside the record its direct calls have, and each holds only the calls
   made that way. The gate counts the branch taken when either record has it. And the closures
