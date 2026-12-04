@@ -268,7 +268,8 @@ class JFXX
 	 * when asked.
 	 * @param null|\GdImage|\Imagick $image The image, or null to clear the thumbnail.
 	 * @param int $format A *_THUMB constant; EFFICIENCY_THUMB picks the smallest encoding.
-	 * @param int $quality The JPEG quality for JPEG/efficiency encoding. Default 75.
+	 * @param int $quality The JPEG quality for JPEG/efficiency encoding, from 0 to 100; one
+	 *   outside that is taken as the nearer of the two. Default 75.
 	 * @throws \InvalidArgumentException When a palette/color dimension exceeds 255 pixels.
 	 * @return bool Whether the thumbnail was set.
 	 */
