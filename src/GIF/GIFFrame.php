@@ -321,7 +321,8 @@ class GIFFrame
 	 * which is how the bytes past the four it defines ({@see getGraphicControlExcess()})
 	 * are removed.
 	 * @param ?array<int, string> $value The sub-blocks, or null.
-	 * @throws \InvalidArgumentException When the sub-blocks hold fewer than four bytes.
+	 * @throws \InvalidArgumentException When a value is not a string, or the sub-blocks
+	 *   hold fewer than four bytes; the frame is left as it was.
 	 */
 	public function setGraphicControlSubBlocks(?array $value): void
 	{
@@ -331,6 +332,9 @@ class GIFFrame
 		}
 		$blocks = [];
 		foreach ($value as $block) {
+			if (!is_string($block)) {
+				throw new \InvalidArgumentException(sprintf('A GIF sub-block list holds a %s; every entry must be a string of bytes.', get_debug_type($block)));
+			}
 			foreach ($block === '' ? [] : str_split($block, self::MaxSubBlock) as $piece) {
 				$blocks[] = $piece;
 			}
@@ -558,9 +562,16 @@ class GIFFrame
 	 * Replaces the LZW data sub-blocks, keeping the given framing and loading the frame (a
 	 * deferred range is dropped, since the data is now held directly).
 	 * @param array<int, string> $value The sub-blocks, each at most 255 bytes.
+	 * @throws \InvalidArgumentException When a value is not a string; the frame keeps the
+	 *   data it had.
 	 */
 	public function setDataSubBlocks(array $value): void
 	{
+		foreach ($value as $block) {
+			if (!is_string($block)) {
+				throw new \InvalidArgumentException(sprintf('A GIF sub-block list holds a %s; every entry must be a string of bytes.', get_debug_type($block)));
+			}
+		}
 		// A sub-block of no bytes is the terminator, so it is never one of the data's.
 		$this->_dataSubBlocks = array_values(array_filter($value, static fn (string $block): bool => $block !== ''));
 		$this->_dataRange = null;

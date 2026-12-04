@@ -44,6 +44,9 @@ class APNGFrame
 	/** @var int Blend: composite the frame over the region using its alpha. */
 	public const BlendOver = 1;
 
+	/** @var float The longest delay {@see setDelaySeconds()} can state: 65,535 hundredths of a second. */
+	public const MaxDelaySeconds = 655.35;
+
 	/** @var int The frame width in pixels. */
 	private int $_width = 0;
 
@@ -158,12 +161,19 @@ class APNGFrame
 	}
 
 	/**
-	 * Sets the display delay from a seconds value, storing it as hundredths.
+	 * Sets the display delay from a seconds value, storing it as hundredths.  The delay
+	 * is held to what its two bytes can say: one below zero is none, and one past
+	 * {@see MaxDelaySeconds} is that long.
 	 * @param float $seconds The delay in seconds.
+	 * @throws \InvalidArgumentException When the delay is not a finite number; the frame
+	 *   keeps the delay it had.
 	 */
 	public function setDelaySeconds(float $seconds): void
 	{
-		$this->_delayNum = max(0, (int) round($seconds * 100)) & 0xFFFF;
+		if (!is_finite($seconds)) {
+			throw new \InvalidArgumentException('The delay of an animated PNG frame is a finite number of seconds.');
+		}
+		$this->_delayNum = (int) round(max(0.0, min(self::MaxDelaySeconds, $seconds)) * 100);
 		$this->_delayDen = 100;
 	}
 

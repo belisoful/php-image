@@ -234,6 +234,7 @@ class GIFLZWCompressor implements CompressorInterface
 	 *   width, which it only does at a minimum code size of 1.  Default false, the reading
 	 *   of GD, ImageMagick and {@see decompress()}.
 	 * @throws \UnexpectedValueException When the minimum code size is out of range.
+	 * @throws \InvalidArgumentException When a piece of the data is not a string.
 	 * @return array{0: int, 1: string, 2: int, 3: int} How many leading bytes of the data
 	 *   are the picture's, the bytes that end the data when written after them ('' where
 	 *   it ends itself there, or simply runs out), the length of all the data, and how
@@ -259,6 +260,9 @@ class GIFLZWCompressor implements CompressorInterface
 		$past = $limit <= 0;   // whether every pixel is decoded, and only an end code may follow
 
 		foreach (is_string($data) ? [$data] : $data as $piece) {
+			if (!is_string($piece)) {
+				throw new \InvalidArgumentException(sprintf('LZW data is held in strings of bytes; one piece of it is a %s.', get_debug_type($piece)));
+			}
 			$n = strlen($piece);
 			for ($i = 0; $keep === null && $i < $n; $i++) {
 				$buf |= ord($piece[$i]) << $cnt;   // least-significant-bit first
