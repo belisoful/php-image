@@ -7,6 +7,30 @@ use Belisoful\Image\JPEGImage;
 
 class PrintIMPictureInfoTest extends PHPUnit\Framework\TestCase
 {
+	public function testWhatAPrintImBlockHoldsBesideItsEntriesIsCounted()
+	{
+		// A block is its signature, its version, a count and that many entries: the field
+		// is kept for the picture, and held whatever else was put in it.
+		$pim = new PrintIM();
+		$pim->setEntry(1, 2);
+		$pim->setEntry(9, 'abcd');
+		$block = $pim->toBinary();
+		self::assertSame(0, $pim->getLooseLength(), 'a block that was built');
+		$lengths = [
+			'as written' => $block,
+			'padded with zeros' => $block . "\0\0\0\0",
+			'with more after the entries' => $block . "SECRET\0\0",
+			'a version that is not four digits' => PrintIM::Signature . 'SECRET-version' . substr($block, 12),
+			'no end to the version' => PrintIM::Signature . 'SECRET',
+			'no count where one should be' => PrintIM::Signature . "0300\0\xFF",
+			'entries past the end of the block' => PrintIM::Signature . "0300\0" . pack('n', 9) . 'SECRET',
+		];
+		self::assertSame(
+			[0, 0, 6, 14, 6, 1, 7],
+			array_values(array_map(static fn (string $bytes): int => PrintIM::parse($bytes)->getLooseLength(), $lengths)),
+		);
+	}
+
 	public function testPimRoundTripBothOrders()
 	{
 		foreach ([true, false] as $bigEndian) {

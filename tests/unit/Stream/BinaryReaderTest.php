@@ -43,6 +43,22 @@ class BinaryReaderTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testTheSizeIsWhatTheSourceStates()
+	{
+		foreach (self::bothKinds('abcdef') as $kind => $source) {
+			self::assertSame(6, (new BinaryReader($source))->getSize(), $kind);
+		}
+		self::assertNull((new BinaryReader(new TestWindowStream('abcdef', false)))->getSize(), 'a stream that states none');
+
+		// A resource PHP can say nothing of: a stream wrapper that does not answer for its size.
+		stream_wrapper_register('unsized', TUnsizedWrapper::class);
+		try {
+			self::assertNull((new BinaryReader(fopen('unsized://x', 'r')))->getSize());
+		} finally {
+			stream_wrapper_unregister('unsized');
+		}
+	}
+
 	public function testNonSeekableSourceReportsSo()
 	{
 		self::assertFalse((new BinaryReader(new TestNonSeekableStream('abc')))->isSeekable());
@@ -102,5 +118,19 @@ class BinaryReaderTest extends PHPUnit\Framework\TestCase
 			self::assertSame(0x0201, $reader->readUInt16(), $kind);
 			self::assertSame(0x06050403, $reader->readUInt32(), $kind);
 		}
+	}
+}
+
+/**
+ * A stream wrapper with no `stream_stat()`: PHP then has no size to give for its resource.
+ */
+class TUnsizedWrapper
+{
+	/** @var mixed The context PHP sets on a wrapper. */
+	public $context;
+
+	public function stream_open(string $path, string $mode): bool
+	{
+		return true;
 	}
 }

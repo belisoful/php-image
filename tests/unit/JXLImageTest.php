@@ -274,7 +274,7 @@ class JXLImageTest extends PHPUnit\Framework\TestCase
 		self::assertNull($jxl->getJumbfBoxes()[0]->getLabel());
 
 		// Content that is not a whole child box is kept as the superbox's remainder.
-		$jxl->setBoxes([new BMFFBox(JXLImage::JumbfBox, 'x')]);
+		$jxl->setBoxes([$jxl->getBoxes()[0], new BMFFBox(JXLImage::JumbfBox, 'x')]);
 		self::assertCount(1, $jxl->getJumbfBoxes());
 		self::assertSame('x', $jxl->getJumbfBoxes()[0]->getRemainder());
 	}
@@ -476,8 +476,8 @@ class JXLImageTest extends PHPUnit\Framework\TestCase
 			// Boxes not opened for different reasons are one kind, each reason said once.
 			$mixed = JXLWithStandInBrotli::fromString($this->container(
 				$this->box(JXLImage::BrotliBox, JXLImage::XmlBox . '!'),
-				$this->box(JXLImage::BrotliBox, JXLImage::ExifBox . '*' . $whole),
 				$this->box(JXLImage::BrotliBox, JXLImage::JumbfBox . '!!'),
+				$this->box(JXLImage::BrotliBox, JXLImage::ExifBox . '*' . $whole),
 			));
 			self::assertSame(
 				'3 boxes, ' . (15 + strlen($whole) + 1) . ' bytes: ' . JXLImage::BrotliNotAStream . '; ' . JXLImage::BrotliOverCeiling,
@@ -577,6 +577,127 @@ class JXLImageTest extends PHPUnit\Framework\TestCase
 			self::assertStringEndsWith(JXLImage::BrotliOverCeiling, $report['compressed boxes not opened']);
 		} finally {
 			PNGImage::setMaxInflatedSize(null);
+		}
+	}
+
+	public function testTheCompressedBoxesOfAFileAreMeasuredWithinOneBudget(): void
+	{
+		// Three thousand boxes of 39 bytes, each measured to the ceiling and then refused,
+		// took a reading of the file half a minute: what a box was measured to was taken
+		// from what the next might be only where the box opened.
+		$packet = $this->xmp()->toPacketText();
+		$good = $this->compressed(JXLImage::XmlBox, $packet);
+		$bomb = $this->box(JXLImage::BrotliBox, 'vndr****;');
+		try {
+			PNGImage::setMaxInflatedSize(strlen($good) + 100);
+			self::assertSame($packet, JXLWithStandInBrotli::fromString($this->container($good))->getXmpText(), 'alone, it opens');
+			$file = JXLWithStandInBrotli::fromString($this->container($bomb, $good, $good));
+			self::assertNull($file->getXmpText(), 'what the first was measured to is spent, though it did not open');
+			self::assertSame(
+				['compressed boxes not opened' => '3 boxes, ' . (9 + 2 * (strlen($good) - 8)) . ' bytes: ' . JXLImage::BrotliOverCeiling . '; ' . JXLImage::BrotliOverBudget],
+				$file->getUnreadData(),
+			);
+		} finally {
+			PNGImage::setMaxInflatedSize(null);
+		}
+
+		// And no more than a fixed number are measured, however little each of them holds.
+		$padding = $this->compressed('free', "\0");
+		$file = JXLMeasuringTwoBoxes::fromString($this->container($padding, $padding, $good));
+		self::assertNull($file->getXmpText());
+		self::assertSame(['compressed boxes not opened' => '1 box, ' . (strlen($good) - 8) . ' bytes: ' . JXLImage::BrotliOverBudget], $file->getUnreadData());
+		self::assertSame(1, $file->clearPrivateData(PrivacyCategory::UnreadCarrier));
+		self::assertSame($this->container($padding, $padding), $file->toBinary());
+	}
+
+	public function testWhatACompressedBoxHoldsAfterItsStreamIsCutOff(): void
+	{
+		// A Brotli stream says where it ends and the extension reads no further, so a box
+		// could hold anything after it: read by nothing, reported by nothing, and kept by
+		// a scrub of everything.
+		$xmp = new XMP();
+		$xmp->setProperty(XMP::NS_TIFF, 'Orientation', '1');
+		$packet = $xmp->toPacketText();
+		$brob = fn (string $stream): string => $this->box(JXLImage::BrotliBox, JXLImage::XmlBox . $stream);
+		$forms = [
+			'a stream that ends with the last byte it gives anything for' => bin2hex($packet) . ';',
+			'a stream that closes with bytes that give nothing' => bin2hex($packet) . '~~~|',
+		];
+		$faults = [];
+		foreach ($forms as $what => $stream) {
+			$bytes = $this->container($brob($stream . 'SECRET-after-the-stream'));
+			$jxl = JXLWithStandInBrotli::fromString($bytes);
+			$report = $jxl->getUnreadData();
+			$kept = $jxl->clearPrivateData(PrivacyCategory::All & ~PrivacyCategory::UnknownBlock);
+			$unchanged = $jxl->toBinary() === $bytes;
+			$faults[$what] = [
+				$jxl->getXmpText() === $packet,
+				$report,
+				$kept,
+				$unchanged,
+				$jxl->clearPrivateData(),
+				$jxl->toBinary() === $this->container($brob($stream)),
+				$jxl->getXmpText() === $packet,
+				$jxl->clearPrivateData(),
+			];
+		}
+		$expected = [
+			true,
+			[JXLImage::StreamTails => '1 run, 23 bytes: what a compressed box holds that is no part of the box it opens to'],
+			0,
+			true,
+			1,
+			true,   // the bytes are cut off the box where it lies, and the stream stays as it is
+			true,
+			0,
+		];
+		self::assertSame(array_fill_keys(array_keys($forms), $expected), $faults);
+
+		// Zeros say nothing; and bytes that end no stream are no stream, whatever they gave.
+		$stream = $forms['a stream that ends with the last byte it gives anything for'];
+		self::assertSame([], JXLWithStandInBrotli::fromString($this->container($brob($stream . "\0\0\0")))->getUnreadData());
+		// One byte that holds no more than the two bits a stream may close with is the
+		// stream's, or says as little; one that holds more is found.
+		self::assertSame([], JXLWithStandInBrotli::fromString($this->container($brob($stream . "\x03")))->getUnreadData());
+		self::assertStringStartsWith('1 run, 1 bytes: ', JXLWithStandInBrotli::fromString($this->container($brob($stream . 'X')))->getUnreadData()[JXLImage::StreamTails]);
+		$open = JXLWithStandInBrotli::fromString($this->container($brob(bin2hex($packet) . '~~')));
+		self::assertNull($open->getXmpText());
+		self::assertStringEndsWith(': ' . JXLImage::BrotliNotAStream, $open->getUnreadData()['compressed boxes not opened']);
+
+		// The bytes after the stream of a box that goes for another reason go with it.
+		$vendor = JXLWithStandInBrotli::fromString($this->container($this->box(JXLImage::BrotliBox, 'vndr' . $stream . 'SECRET-tail')));
+		self::assertSame(['boxes of unknown purpose', JXLImage::StreamTails], array_keys($vendor->getUnreadData()));
+		self::assertSame(2, $vendor->clearPrivateData());
+		self::assertSame($this->container(), $vendor->toBinary());
+	}
+
+	public function testTheBrotliExtensionEndsAStreamWhereItEnds(): void
+	{
+		if (!extension_loaded('brotli')) {
+			self::markTestSkipped('The brotli extension is not loaded.');
+		}
+		$limit = (string) ini_set('memory_limit', '-1');
+		try {
+			$xmp = new XMP();
+			$xmp->setProperty(XMP::NS_TIFF, 'Orientation', '1');
+			$packet = $xmp->toPacketText();
+			$brob = fn (string $rest): string => $this->box(JXLImage::BrotliBox, JXLImage::XmlBox . brotli_compress($packet) . $rest);
+			$jxl = JXLImage::fromString($this->container($brob('SECRET-after-the-stream')));
+			self::assertSame($packet, $jxl->getXmpText());
+			self::assertSame([JXLImage::StreamTails], array_keys($jxl->getUnreadData()));
+			self::assertStringStartsWith('1 run, 23 bytes: ', $jxl->getUnreadData()[JXLImage::StreamTails]);
+			self::assertSame(1, $jxl->clearPrivateData());
+			self::assertSame($this->container($brob('')), $jxl->toBinary());
+			self::assertSame($packet, JXLImage::fromString($jxl->toBinary())->getXmpText());
+
+			// Many boxes that each open to more than the ceiling: one is measured.
+			$bomb = $this->box(JXLImage::BrotliBox, 'vndr' . brotli_compress(str_repeat("\0", 1 << 20)));
+			PNGImage::setMaxInflatedSize(1 << 16);
+			$many = JXLImage::fromString($this->container(...array_fill(0, 200, $bomb)));
+			self::assertStringEndsWith(' bytes: ' . JXLImage::BrotliOverCeiling . '; ' . JXLImage::BrotliOverBudget, $many->getUnreadData()['compressed boxes not opened']);
+		} finally {
+			PNGImage::setMaxInflatedSize(null);
+			ini_set('memory_limit', $limit);
 		}
 	}
 
@@ -751,6 +872,79 @@ class JXLImageTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], JXLOfTwoCopies::fromString($jxl->toBinary())->getUnreadData());
 	}
 
+	public function testEveryPairingOfCopiesThatReadAndCopiesThatDoNotIsScrubbedInOnePass(): void
+	{
+		// A removal names the boxes it removes.  One that looked again for boxes of its
+		// kind found, after another had run, that a second copy was no longer a second:
+		// so the order of what a scrub removed decided what it left.
+		$exif = fn (bool $reads, int $n): string => $this->box(JXLImage::ExifBox, pack('N', 0) . ($reads ? $this->exif("SECRET-$n")->toBinary() : "SECRET-$n that is no block"));
+		$packet = function (bool $reads, int $n): string {
+			$xmp = new XMP();
+			$xmp->setProperty(XMP::NS_DC, 'creator', "SECRET-$n");
+			return $this->box(JXLImage::XmlBox, $reads ? $xmp->toPacketText() : "SECRET-$n that is no packet");
+		};
+		$faults = [];
+		foreach (['gg', 'gb', 'bg', 'bb', 'bgb', 'bbb', 'gbg'] as $pairing) {
+			foreach (['Exif' => $exif, 'XMP' => $packet] as $carrier => $make) {
+				$boxes = [];
+				foreach (str_split($pairing) as $n => $form) {
+					$boxes[] = $make($form === 'g', $n);
+				}
+				$jxl = JXLImage::fromString($this->container(...$boxes));
+				$jxl->clearPrivateData();
+				$out = $jxl->toBinary();
+				$again = JXLImage::fromString($out);
+				if (str_contains($out, 'SECRET') || $again->getUnreadData() !== [] || $again->clearPrivateData() !== 0) {
+					$faults[] = "$carrier $pairing";
+				}
+			}
+		}
+		self::assertSame([], $faults);
+
+		// A packet that does not read is removed, and the one after it that does is kept.
+		$jxl = JXLImage::fromString($this->container($packet(false, 1), $this->box(JXLImage::XmlBox, $this->xmp('kept')->toPacketText())));
+		self::assertSame(1, $jxl->clearPrivateData(PrivacyCategory::UnreadCarrier));
+		self::assertStringContainsString('kept', (string) $jxl->getXMP()?->toPacketText());
+	}
+
+	public function testAListSetterRefusesWhatItCannotWrite(): void
+	{
+		// A list was taken as it came: a value that is no box stopped the next write with
+		// an Error, and boxes without the signature were written as a file that is no
+		// JPEG XL to any reader.
+		$jxl = JXLImage::fromString($bytes = $this->container());
+		$refused = [
+			'a value that is no box' => fn () => $jxl->setBoxes(['x']),
+			'boxes without the signature box' => fn () => $jxl->setBoxes([new BMFFBox(JXLImage::JumbfBox, 'x')]),
+			'no boxes at all' => fn () => $jxl->setBoxes([]),
+			'a value that is no box, after the signature' => fn () => $jxl->setBoxes([$jxl->getBoxes()[0], 1]),
+			'a number given as a JUMBF box' => fn () => $jxl->setJumbfBoxes([1]),
+			'a plain box given as a JUMBF box' => fn () => $jxl->setJumbfBoxes([new BMFFBox(JXLImage::JumbfBox)]),
+		];
+		$faults = [];
+		foreach ($refused as $what => $set) {
+			try {
+				$set();
+				$faults[] = "$what: taken";
+			} catch (\InvalidArgumentException) {
+				if ($jxl->toBinary() !== $bytes) {
+					$faults[] = "$what: the file was changed";
+				}
+			}
+		}
+		self::assertSame([], $faults);
+
+		// A bare codestream that is refused a list is still a bare codestream.
+		$bare = JXLImage::fromString($this->bare());
+		try {
+			$bare->setJumbfBoxes(['x']);
+			self::fail('a string was taken as a JUMBF box');
+		} catch (\InvalidArgumentException $e) {
+			self::assertSame('A JUMBF box list holds a string; every entry must be a JUMBFBox.', $e->getMessage());
+		}
+		self::assertTrue($bare->getIsBareCodestream());
+	}
+
 	public function testABoxIsHeldToTheFormTheFormatGivesIt(): void
 	{
 		// A box of a known type is not thereby a box the format has there: a second level
@@ -878,20 +1072,38 @@ function jxl_stand_in_refuse(): \stdClass|false
 	return false;
 }
 
-/** One byte of a stand-in stream: `!` is refused, `*` releases a burst, any other is itself. */
+/**
+ * One byte of a stand-in stream: `!` is refused, `*` releases a burst, `~` gives nothing,
+ * `;` ends the stream and is itself, `|` ends it and gives nothing, any other is itself.
+ * A stream that has ended gives nothing more, as the extension's does.
+ * @param \stdClass $stream
+ * @param string $byte
+ */
 function jxl_stand_in_add(\stdClass $stream, string $byte): string|false
 {
+	if (isset($stream->ended)) {
+		return '';
+	}
+	if ($byte === ';' || $byte === '|') {
+		$stream->ended = true;
+	}
 	return match ($byte) {
 		'!' => false,
 		'*' => str_repeat('x', 4096),
+		'~', '|' => '',
 		default => $byte,
 	};
 }
 
-/** A whole stand-in stream: the payload in hexadecimal, ended by a semicolon. */
+/**
+ * A whole stand-in stream: the payload in hexadecimal, up to the byte that ends it.  What
+ * follows that byte is not read, and bytes without one are no whole stream.
+ * @param string $data
+ */
 function jxl_stand_in_whole(string $data): string|false
 {
-	return str_ends_with($data, ';') ? hex2bin(strtr(substr($data, 0, -1), ['*' => ''])) : false;
+	$end = strcspn($data, ';|');
+	return $end < strlen($data) ? hex2bin(strtr(substr($data, 0, $end), ['*' => '', '~' => ''])) : false;
 }
 
 /**
@@ -928,6 +1140,12 @@ class JXLCountingJudgements extends JXLWithStandInBrotli
 		self::$judgements++;
 		return parent::judgeBoxes();
 	}
+}
+
+/** The class where no more than two compressed boxes of a file are measured. */
+class JXLMeasuringTwoBoxes extends JXLWithStandInBrotli
+{
+	public const MaxOpenedBoxes = 2;
 }
 
 /** The class where a scrub reads two second copies of a carrier and no more. */

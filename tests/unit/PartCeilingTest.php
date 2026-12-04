@@ -480,8 +480,8 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 			'GIF data sub-blocks' => [GIFImage::class, $this->gif("\x21\xFE" . str_repeat("\x01x", 40 * GIFImage::SubBlocksPerPart) . "\x00"), true],
 			'WebP chunks' => [WebPImage::class, $this->riff('WEBP', str_repeat($this->chunk('JUNK'), 40)), true],
 			'AVI chunks' => [AVIImage::class, $this->riff('AVI ', str_repeat($this->chunk('JUNK'), 40)), true],
-			'HEIF boxes' => [BMFFFile::class, ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1heic') . str_repeat(ContainerFixtures::box('free'), 40), false],
-			'JPEG XL boxes' => [JXLImage::class, ContainerFixtures::jxl(...array_fill(0, 40, ContainerFixtures::box('free'))), false],
+			'HEIF boxes' => [BMFFFile::class, ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1heic') . str_repeat(ContainerFixtures::box('free'), 40), true],
+			'JPEG XL boxes' => [JXLImage::class, ContainerFixtures::jxl(...array_fill(0, 40, ContainerFixtures::box('free'))), true],
 			'TIFF directory entries' => [TIFFImage::class, "MM\x00\x2A\x00\x00\x00\x08" . pack('n', 40) . str_repeat(pack('nnNN', 0x0100, 4, 1, 1), 40) . pack('N', 0), true],
 		];
 	}
@@ -582,10 +582,79 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 			'GIF' => [GIFImage::class, $this->gif($gif), $this->gif($gif . $frame), true],
 			'WebP' => [WebPImage::class, $this->riff('WEBP', $junk), $this->riff('WEBP', $junk . $this->chunk('VP8 ', $fill)), true],
 			'AVI' => [AVIImage::class, $this->riff('AVI ', $junk), $this->riff('AVI ', $junk . $this->chunk('LIST', 'movi' . $fill)), true],
-			'HEIF' => [BMFFFile::class, $heif, $heif . ContainerFixtures::box('mdat', $fill), false],
-			'JPEG XL' => [JXLImage::class, ContainerFixtures::jxl(...$boxes), ContainerFixtures::jxl(...$boxes, ...[ContainerFixtures::box('free', $fill)]), false],
+			'HEIF' => [BMFFFile::class, $heif, $heif . ContainerFixtures::box('mdat', $fill), true],
+			'JPEG XL' => [JXLImage::class, ContainerFixtures::jxl(...$boxes), ContainerFixtures::jxl(...$boxes, ...[ContainerFixtures::box('jxlp', $fill)]), true],
 			'TIFF' => [TIFFImage::class, $tiff, $strip, true],
 		];
+	}
+
+	public function testAPartCeilingOfTheLargestIntegerIsNoCeiling(): void
+	{
+		// The largest integer is how a caller says "no ceiling".  The allowance for the
+		// length is added to it without overflow: the sum is no integer, and returned as
+		// one it was a TypeError from every reader of a file of 256 bytes or more.
+		ImageFile::setMaxParts(PHP_INT_MAX);
+		self::assertSame(PHP_INT_MAX, ImageFile::getPartAllowance());
+		self::assertSame(PHP_INT_MAX, ImageFile::getPartAllowance(1 << 20));
+		self::assertSame(PHP_INT_MAX, ImageFile::getPartAllowance(0, PHP_INT_MAX));
+		ImageFile::setMaxParts(PHP_INT_MAX - 2);
+		self::assertSame(PHP_INT_MAX - 1, ImageFile::getPartAllowance(ImageFile::BytesPerExtraPart), 'under the largest integer the sum is exact');
+		self::assertSame(PHP_INT_MAX, ImageFile::getPartAllowance(2 * ImageFile::BytesPerExtraPart), 'exactly the largest integer');
+		self::assertSame(PHP_INT_MAX, ImageFile::getPartAllowance(3 * ImageFile::BytesPerExtraPart), 'and no further');
+
+		ImageFile::setMaxParts(PHP_INT_MAX);
+		foreach ($this->filesOfPartsAndPicture() as $what => [$class, , $long, $hasLazy]) {
+			self::assertInstanceOf($class, $class::fromString($long), "$what: read whole");
+			if ($hasLazy) {
+				self::assertInstanceOf($class, $class::fromStreamLazy(TestIOHelper::dataResource($long)), "$what, read lazily");
+			}
+		}
+	}
+
+	public function testANumberNoCeilingCanBeReckonedFromIsTakenAsTheLeastThereIs(): void
+	{
+		// A length under zero is no length and a ratio under one no ratio.  Taken as they
+		// came, the first carried a sum past what an integer holds, a TypeError, and the
+		// second was a division by zero.
+		ImageFile::setMemoryBudget(1 << 20);
+		self::assertSame(ImageFile::getPartAllowance(), ImageFile::getPartAllowance(PHP_INT_MIN));
+		self::assertSame(ImageFile::getPartAllowance(), ImageFile::getPartAllowance(-1, PHP_INT_MIN));
+		self::assertTrue(ImageFile::allowsPartCount(1, PHP_INT_MIN, PHP_INT_MIN));
+		self::assertSame(1 << 20, ImageFile::getBudgetCeiling(0));
+		self::assertSame(1 << 20, ImageFile::getBudgetCeiling(PHP_INT_MIN));
+		self::assertSame(1 << 19, ImageFile::getBudgetCeiling(2));
+
+		ImageFile::setMemoryBudget(null);
+		ImageFile::setMaxParts(100);
+		self::assertSame(100, ImageFile::getPartAllowance(PHP_INT_MIN));
+		self::assertSame(100, ImageFile::getPartAllowance(0, PHP_INT_MIN));
+		self::assertSame(101, ImageFile::getPartAllowance(PHP_INT_MIN, ImageFile::BytesPerExtraPart), 'the length of the source is what counts');
+	}
+
+	public function testALazyReadMeasuresASourceThatDoesNotSeekFromItsEnd(): void
+	{
+		// A window over part of a longer stream seeks from its start and refuses a seek
+		// from its end; a lazy reader that measured its source by seeking there refused
+		// the stream outright, where the reader of a whole file read it.
+		foreach ($this->filesOfPartsAndPicture() as $what => [$class, , $long, $hasLazy]) {
+			if (!$hasLazy) {
+				continue;
+			}
+			$lazy = $class::fromStreamLazy(new TestWindowStream($long));
+			self::assertSame($class::fromString($long)->toBinary(), $lazy->toBinary(), "$what: written as the reader of the whole file writes it");
+
+			// One that states no size either cannot be measured, and says so itself.
+			try {
+				$class::fromStreamLazy(new TestWindowStream($long, false));
+				self::fail("$what: a source of unknown length was read by offsets");
+			} catch (\RuntimeException $e) {
+				self::assertStringContainsString('does not seek from its end', $e->getMessage(), $what);
+			}
+		}
+
+		// The scan of a TIFF's metadata measures its source the same way, for the thumbnail.
+		$tiff = $this->filesOfPartsAndPicture()['TIFF'][2];
+		self::assertSame(1, EXIF::scanStream(new TestWindowStream($tiff))->getTiff()->getIfd(0)->getTagValue(0x0100));
 	}
 
 	public function testUnderABudgetALongFileHasFewerPartsThanAShortOne(): void

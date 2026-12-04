@@ -227,6 +227,33 @@ class StreamIOTest extends PHPUnit\Framework\TestCase
 		self::assertTrue(true);
 	}
 
+	public function testRewindRefusesASourceThatSaysItSeeksAndDoesNot()
+	{
+		// A stream wrapper PHP calls seekable, whose seek fails.  Read from wherever it
+		// stood it would be taken for a whole file, so it is refused, as a PSR-7 stream
+		// whose own seek throws always was.
+		stream_wrapper_register('unseeking', TUnseekingWrapper::class);
+		$handle = fopen('unseeking://x', 'r');
+		try {
+			self::assertTrue(stream_get_meta_data($handle)['seekable']);
+			StreamIO::rewind($handle);
+			self::fail('A resource that cannot be rewound was taken to be at its start.');
+		} catch (\RuntimeException $e) {
+			self::assertSame('Unable to seek to stream position 0', $e->getMessage());
+		} finally {
+			fclose($handle);
+			stream_wrapper_unregister('unseeking');
+		}
+
+		$stream = new TestRefusingSeekStream('abcdef');
+		try {
+			StreamIO::rewind($stream);
+			self::fail('A stream that cannot be rewound was taken to be at its start.');
+		} catch (\RuntimeException $e) {
+			self::assertSame('Cannot seek to 0', $e->getMessage());
+		}
+	}
+
 	public function testTempReturnsARewoundResource()
 	{
 		$handle = StreamIO::temp('contents');
@@ -316,5 +343,45 @@ class StreamIOTest extends PHPUnit\Framework\TestCase
 		} finally {
 			pclose($pipe);
 		}
+	}
+}
+
+/**
+ * A stream wrapper whose resource PHP reports seekable and whose seek fails.
+ */
+class TUnseekingWrapper
+{
+	/** @var mixed The context PHP sets on a wrapper. */
+	public $context;
+
+	public function stream_open(string $path, string $mode): bool
+	{
+		return true;
+	}
+
+	public function stream_seek(int $offset, int $whence): bool
+	{
+		return false;
+	}
+
+	public function stream_tell(): int
+	{
+		return 0;
+	}
+
+	public function stream_eof(): bool
+	{
+		return true;
+	}
+}
+
+/**
+ * A PSR-7 stream that reports itself seekable and refuses every seek.
+ */
+class TestRefusingSeekStream extends TestPsr7Stream
+{
+	public function seek(int $offset, int $whence = SEEK_SET): void
+	{
+		throw new \RuntimeException("Cannot seek to $offset");
 	}
 }

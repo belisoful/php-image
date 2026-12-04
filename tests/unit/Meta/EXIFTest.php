@@ -8,6 +8,7 @@ use Belisoful\Image\TIFF\TIFFDataType;
 use Belisoful\Image\TIFF\TIFFDocument;
 use Belisoful\Image\TIFF\TIFFIfd;
 use Belisoful\Image\JPEGImage;
+use Belisoful\Image\TIFFImage;
 
 class EXIFTest extends PHPUnit\Framework\TestCase
 {
@@ -170,6 +171,50 @@ class EXIFTest extends PHPUnit\Framework\TestCase
 		$exif = $this->sampleExif();
 		$exif->setXmpText($xml);
 		self::assertSame($xml, EXIF::fromSegment($exif->toBinary())->getXmpText());
+	}
+
+	public function testAPacketInUnitsOfTwoOrFourBytesIsReadWholeFromItsField()
+	{
+		// The padding after a packet is zero bytes, and so is half of every character of a
+		// packet in UTF-16.  Cut at the last byte that is not zero, one that stores the low
+		// byte of a unit first lost the end of its last character, and read as absent.
+		$xml = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:format="image/tiff"/></rdf:RDF></x:xmpmeta>';
+		$units = static fn (string $format): string => pack($format . '*', ...array_map('ord', str_split($xml)));
+		$packets = [
+			'UTF-16, low byte first' => [$units('v'), $units('v')],
+			'UTF-16, high byte first' => [$units('n'), $units('n')],
+			'UTF-16 after a byte order mark' => ["\xFF\xFE" . $units('v'), "\xFF\xFE" . $units('v')],
+			'UTF-32, low byte first' => [$units('V'), $units('V')],
+			'UTF-32, high byte first' => [$units('N'), $units('N')],
+			'UTF-16 and padding' => [$units('v') . "\0\0\0\0", $units('v')],
+			'UTF-16 and an odd number of bytes of padding' => [$units('v') . "\0\0\0", $units('v')],
+			'UTF-8 and padding' => [$xml . "\0\0\0", $xml],
+			'UTF-16 cut short of its last byte' => [substr($units('v'), 0, -1), substr($units('v'), 0, -1)],
+		];
+		$expected = [];
+		$read = [];
+		foreach ($packets as $name => [$stored, $text]) {
+			$exif = $this->sampleExif();
+			$exif->getIfd0()->setTagValues(EXIF::XmpTag, TIFFDataType::UByte, $stored);
+			$block = EXIF::fromSegment($exif->toBinary());
+			$tiff = TIFFImage::fromString(substr($exif->toBinary(), 6));
+			$format = $name === 'UTF-16 cut short of its last byte' ? null : 'image/tiff';
+			$expected[$name] = [$text, $format, $text, $format];
+			$read[$name] = [
+				$block->getXmpText(), $block->getXMP()?->getProperty('http://purl.org/dc/elements/1.1/', 'format'),
+				$tiff->getXmpText(), $tiff->getXMP()?->getProperty('http://purl.org/dc/elements/1.1/', 'format'),
+			];
+		}
+		self::assertSame($expected, $read);
+
+		// The packet of a page after the first is given the same way.
+		$exif = new EXIF();
+		$exif->getIfd0();
+		$page = new TIFFIfd();
+		$exif->getTiff()->addIfd($page);
+		$page->setTagValues(EXIF::XmpTag, TIFFDataType::UByte, $units('v') . "\0\0");
+		self::assertSame($units('v'), $exif->getPageCarriers()[0][1]());
 	}
 
 	public function testMakernotePreservedAtOriginalOffset()

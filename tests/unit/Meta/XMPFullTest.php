@@ -2,6 +2,7 @@
 
 use Belisoful\Image\Meta\XMP;
 use Belisoful\Image\Meta\XMPSchemas;
+use Belisoful\Image\ImageFile;
 use Belisoful\Image\JPEGImage;
 use Belisoful\Image\PNGImage;
 use Belisoful\Image\PrivacyCategory;
@@ -52,6 +53,34 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		 </rdf:RDF>
 		</x:xmpmeta>
 		XML;
+
+	/** @var ?string The memory limit a test changed, to be put back. */
+	private ?string $_memoryLimit = null;
+
+	protected function tearDown(): void
+	{
+		TMisreadXMP::$mode = '';
+		if ($this->_memoryLimit !== null) {
+			ImageFile::setMemoryBudget(null);
+			ImageFile::setMaxParts(null);
+			ImageFile::setMaxFileSize(null);
+			ini_set('memory_limit', $this->_memoryLimit);
+		}
+	}
+
+	/**
+	 * Gives the library a memory budget of its own.  The ceilings follow the memory limit,
+	 * so the test starts from none, whatever limit the suite itself was started with; and
+	 * the parts are given a ceiling of their own, so that a budget of a few kilobytes is
+	 * spent on bytes alone.
+	 * @param int $budget
+	 */
+	private function pinBudget(int $budget): void
+	{
+		$this->_memoryLimit ??= (string) ini_set('memory_limit', '-1');
+		ImageFile::setMemoryBudget($budget);
+		ImageFile::setMaxParts(4096);
+	}
 
 	private function jpegBytes(int $w = 12, int $h = 9): string
 	{
@@ -605,7 +634,7 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		$fresh = XMP::blank();
 		$fresh->setProperty(XMP::NS_DC, 'format', 'image/jpeg');
 		self::assertSame(2048, $fresh->getPacketPadding());
-		foreach ([0, 1, 64, 100, 2048] as $padding) {
+		foreach ([0, 1, 64, 100, 2048, 70000] as $padding) {   // the last is longer than the block it is measured in
 			$fresh->setPacketPadding($padding);
 			$text = $fresh->toPacketText();
 			self::assertSame(strlen($fresh->toPacketText(false)) + $padding, strlen($text), "padding of $padding");
@@ -1344,6 +1373,437 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $xmp->getPacketPadding());
 		self::assertSame('28/10', $xmp->getProperty(XMP::NS_EXIF, 'FNumber'));
 	}
+
+	/** Returns a packet of an exact length in bytes, as it is stored: a prefix, then text that begins with the bytes given. */
+	private static function packetOfLength(int $length, string $prefix = '', string $text = ''): string
+	{
+		$shell = strlen($prefix . self::packetHolding('<dc:source>' . $text . '</dc:source>'));
+		return $prefix . self::packetHolding('<dc:source>' . $text . str_repeat('e', $length - $shell) . '</dc:source>');
+	}
+
+	/** Returns a JPEG of one pixel around the segments given, made by hand. */
+	private static function jpegAround(string ...$payloads): string
+	{
+		$segments = '';
+		foreach ($payloads as $payload) {
+			$segments .= "\xFF\xE1" . pack('n', strlen($payload) + 2) . $payload;
+		}
+		return "\xFF\xD8" . $segments
+			. "\xFF\xDB" . pack('n', 67) . "\0" . str_repeat("\x01", 64)
+			. "\xFF\xC0" . pack('nCnnC', 11, 8, 1, 1, 1) . "\x01\x11\x00"
+			. "\xFF\xDA" . pack('nC', 8, 1) . "\x01\x00\x00\x3F\x00" . "\x00\xFF\xD9";
+	}
+
+	public function testAPacketIsOpenedOnlyWhereTheBudgetHasRoomForWhatItGrowsBy()
+	{
+		// A packet in Latin-1 or UTF-16 is rewritten as UTF-8, and was rewritten uncounted:
+		// a file under the file ceiling ran the process out of memory, which nothing
+		// catches.  What a packet grows by is now paid for out of the one budget, beside
+		// the bytes held, before any of it is rewritten.
+		$this->pinBudget(40000);   // which holds 10,000 bytes of file
+		$latin = '<?xml version="1.0" encoding="ISO-8859-1"?>';
+		$high = static fn (int $bytes): string => str_repeat("\xE9", $bytes);
+
+		// UTF-8 is as long as it is, and is opened wherever a file of its length is.
+		self::assertTrue(XMP::allowsOpening(self::packetOfLength(10000)));
+		self::assertFalse(XMP::allowsOpening(self::packetOfLength(10001)));
+		self::assertFalse(XMP::parse(self::packetOfLength(10001)));
+		self::assertTrue(XMP::allowsOpening(self::packetOfLength(10000, '<?xml version="1.0" encoding="UTF-8"?>', str_repeat("\u{E9}", 3000))), 'bytes over 127 that are UTF-8 already');
+		self::assertTrue(XMP::allowsOpening(self::packetOfLength(10000, '<?xml version="1.0" ', $high(3000))), 'a declaration that is none says nothing of the bytes');
+		self::assertFalse(XMP::parse(self::packetOfLength(10000, '<?xml version="1.0" ', $high(3000))), 'and the text is no packet');
+
+		// Latin-1 grows by a byte for each byte over 127, at four bytes of budget a byte:
+		// 6,000 bytes of file leave room for 4,000 of them.
+		$fits = self::packetOfLength(6000, $latin, $high(4000));
+		$over = self::packetOfLength(6000, $latin, $high(4001));
+		self::assertTrue(XMP::allowsOpening($fits));
+		self::assertFalse(XMP::allowsOpening($over));
+		TOpenXMP::$normalized = 0;
+		self::assertFalse(TOpenXMP::parse($over));
+		self::assertSame(0, TOpenXMP::$normalized, 'refused before any of it is rewritten');
+		$xmp = TOpenXMP::parse($fits);
+		self::assertSame(1, TOpenXMP::$normalized);
+		self::assertSame(4000, substr_count($xmp->getProperty(XMP::NS_DC, 'source'), "\u{E9}"), 'and read as the characters it holds');
+		// The bytes of a byte order mark are bytes over 127 like any others.
+		self::assertTrue(XMP::allowsOpening(self::packetOfLength(6000, "\xEF\xBB\xBF" . $latin, $high(3997))));
+		self::assertFalse(XMP::allowsOpening(self::packetOfLength(6000, "\xEF\xBB\xBF" . $latin, $high(3998))));
+
+		// A packet is opened beside the bytes it was read out of, and never beside fewer
+		// than its own.
+		self::assertTrue(XMP::allowsOpening($fits, 6000));
+		self::assertTrue(XMP::allowsOpening($fits, 100));
+		self::assertFalse(XMP::allowsOpening($fits, 6001));
+		self::assertNotFalse(XMP::parse($fits, 6000));
+		self::assertFalse(XMP::parse($fits, 6001));
+
+		// UTF-16 is taken to be of the characters that grow, a byte for every two it has;
+		// UTF-32 never grows.
+		$sixteen = "\xFE\xFF" . self::encodeUnits(self::packetOfLength(3332), 'n');
+		self::assertSame(6666, strlen($sixteen));
+		self::assertTrue(XMP::allowsOpening($sixteen));
+		self::assertNotFalse(XMP::parse($sixteen));
+		self::assertFalse(XMP::allowsOpening($sixteen . "\0\0"));
+		self::assertFalse(XMP::parse($sixteen . "\0\0"));
+		$thirtyTwo = "\x00\x00\xFE\xFF" . self::encodeUnits(self::packetOfLength(2499), 'N');
+		self::assertTrue(XMP::allowsOpening($thirtyTwo));
+		self::assertFalse(XMP::allowsOpening($thirtyTwo . "\0\0\0\0"), 'longer than a file may be');
+
+		// The reckoning itself: the bytes held are paid for first, and the cost out of
+		// what is left; a length or a cost that no budget pays for overflows nothing.
+		self::assertTrue(ImageFile::allowsCost(0, 10000));
+		self::assertFalse(ImageFile::allowsCost(0, 10001));
+		self::assertFalse(ImageFile::allowsCost(1, 10000));
+		self::assertTrue(ImageFile::allowsCost(40000));
+		self::assertFalse(ImageFile::allowsCost(40001));
+		self::assertFalse(ImageFile::allowsCost(0, PHP_INT_MAX));
+		self::assertFalse(ImageFile::allowsCost(PHP_INT_MAX, 1));
+
+		// A caller who set the file ceiling has answered for the bytes held, and only the
+		// growth is held to the budget.
+		ImageFile::setMaxFileSize(1 << 20);
+		self::assertTrue(XMP::allowsOpening(self::packetOfLength(20000)));
+		self::assertTrue(XMP::allowsOpening(self::packetOfLength(12000, $latin, $high(10000))));
+		self::assertFalse(XMP::allowsOpening(self::packetOfLength(12000, $latin, $high(10001))));
+		ImageFile::setMaxFileSize(null);
+
+		// And a process with no memory limit has no budget: every packet is opened.
+		ImageFile::setMemoryBudget(null);
+		self::assertTrue(XMP::allowsOpening(self::packetOfLength(12000, $latin, $high(10001))));
+		self::assertTrue(ImageFile::allowsCost(PHP_INT_MAX, PHP_INT_MAX));
+	}
+
+	public function testAPacketThatIsNotOpenedIsReportedAndRemovedAsACarrierNotRead()
+	{
+		// The file is under the file ceiling either way: what differs is what its packet
+		// grows by.  One that is not opened is a carrier that was not read -- reported as
+		// that, left by a scrub of a category, removed by one of what is unread.
+		$latin = '<?xml version="1.0" encoding="ISO-8859-1"?>';
+		$grows = self::packetOfLength(3000, $latin, str_repeat("\xE9", 2500));
+		$hardly = self::packetOfLength(3000, $latin, str_repeat("\xE9", 100));
+		$file = ContainerFixtures::jxl(ContainerFixtures::box('xml ', $grows));
+		$this->pinBudget(4 * strlen($file) + 4 * 1000);
+
+		$opened = ImageFile::fromString(ContainerFixtures::jxl(ContainerFixtures::box('xml ', $hardly)));
+		self::assertNotNull($opened->getXMP());
+		self::assertSame([], $opened->getUnreadData());
+
+		$jxl = ImageFile::fromString($file);
+		self::assertNull($jxl->getXMP());
+		self::assertSame($grows, $jxl->getXmpText());
+		self::assertSame(['XMP packet not read' => '3000 bytes of a packet the memory budget has no room to open'], $jxl->getUnreadData());
+		self::assertSame(0, $jxl->clearPrivateData(PrivacyCategory::All & ~PrivacyCategory::UnreadCarrier));
+		self::assertSame($grows, $jxl->getXmpText());
+		self::assertSame(1, $jxl->clearPrivateData(PrivacyCategory::UnreadCarrier));
+		self::assertNull($jxl->getXmpText());
+		self::assertStringNotContainsString("\xE9\xE9", $jxl->toBinary());
+
+		// A JPEG's extension is opened beside the file as well: one that would grow past
+		// the budget is not read, stays the segments it is and is reported as those.
+		$main = JPEGImage::XMP_IDENTIFIER . self::packetHolding('', ' xmlns:xmpNote="http://ns.adobe.com/xmp/note/" xmpNote:HasExtendedXMP="%s"');
+		$jpeg = static function (string $extension) use ($main): string {
+			$digest = strtoupper(md5($extension));
+			return self::jpegAround(sprintf($main, $digest), JPEGImage::XMP_EXTENSION_IDENTIFIER . $digest . pack('N2', strlen($extension), 0) . $extension);
+		};
+		$this->pinBudget(4 * strlen($jpeg($grows)) + 4 * 1000);
+		$merged = ImageFile::fromString($jpeg($hardly));
+		self::assertSame(100, substr_count($merged->getXMP()->getProperty(XMP::NS_DC, 'source'), "\u{E9}"));
+		self::assertSame([], $merged->getUnreadData());
+		$left = ImageFile::fromString($jpeg($grows));
+		self::assertNull($left->getXMP()->getProperty(XMP::NS_DC, 'source'));
+		self::assertSame(['XMP segments not read'], array_keys($left->getUnreadData()));
+		self::assertSame(bin2hex($jpeg($grows)), bin2hex($left->toBinary()), 'written back as it was read');
+		self::assertSame(1, $left->clearPrivateData(PrivacyCategory::UnreadCarrier));
+		self::assertStringNotContainsString("\xE9\xE9", $left->toBinary());
+
+		// The caller who answers for the bytes has the same file opened.
+		ImageFile::setMaxFileSize(1 << 20);
+		self::assertNotNull(ImageFile::fromString($file)->getXMP());
+	}
+
+	public function testThePaddingOfAPacketIsMeasuredWhereverItsTrailerLies()
+	{
+		$body = self::packetHolding('<dc:source>kept</dc:source>');
+		// A trailer with nothing before it, and one with nothing but white space before it.
+		$first = XMP::parse('<?xpacket end="w"?>' . $body);
+		self::assertSame(0, $first->getPacketPadding());
+		self::assertTrue($first->getIsWritable());
+		$spaced = XMP::parse("  \n" . '<?xpacket end="r"?>' . $body);
+		self::assertSame(2, $spaced->getPacketPadding());
+		self::assertFalse($spaced->getIsWritable());
+		self::assertSame('kept', $spaced->getProperty(XMP::NS_DC, 'source'));
+		self::assertSame([3, 0, 70000], [TOpenXMP::spaceBefore("ab \n\t", 5), TOpenXMP::spaceBefore('ab', 2), TOpenXMP::spaceBefore('a' . str_repeat(' ', 70000), 70001)]);
+	}
+
+	public function testANamespaceIsWrittenAsItWasRead()
+	{
+		// The XML library writes the text of an element and the value of an attribute
+		// escaped, and a namespace declaration as it holds it: a packet that declared
+		// `urn:&lt;x&gt;` was written back with `urn:<x>` by a scrub of anything, and
+		// nothing read it again -- the creator and the rest with it.
+		$text = self::packetHolding(
+			'<a:p>kept</a:p><q:p>quoted</q:p><g:p>greater</g:p><!-- a < b --><?vendor a < b?><dc:source><![CDATA[a < b]]></dc:source>',
+			' xmlns:a="urn:&lt;x&gt;" xmlns:q="urn:&quot;q&apos;" xmlns:g="urn:a&gt;b" exif:GPSLatitude="48,51.5N"',
+		);
+		$xmp = XMP::parse($text);
+		self::assertSame('kept', $xmp->getProperty('urn:<x>', 'p'));
+		self::assertSame(1, $xmp->clearPrivateData(PrivacyCategory::Location));
+		$out = $xmp->toPacketText();
+		$round = XMP::parse($out);
+		self::assertNotFalse($round, 'the packet reads again');
+		self::assertSame(['kept', 'quoted', 'greater', 'a < b'], [$round->getProperty('urn:<x>', 'p'), $round->getProperty('urn:"q\'', 'p'), $round->getProperty('urn:a>b', 'p'), $round->getProperty(XMP::NS_DC, 'source')]);
+		self::assertStringContainsString('<!-- a < b --><?vendor a < b?>', $out, 'a comment and an instruction are not declarations');
+		self::assertStringContainsString('<![CDATA[a < b]]>', $out);
+		self::assertSame($out, $round->toPacketText(), 'and is written the same again');
+		self::assertNotFalse(XMP::parse($xmp->toXml()), 'the body alone as well');
+
+		// An ampersand is read by that library as the reference it was written as: whatever
+		// it is read as, it is that again after a write.
+		$amp = XMP::parse(self::packetHolding('<m:p>kept</m:p>', ' xmlns:m="urn:a&amp;b"'));
+		$again = XMP::parse($amp->toPacketText());
+		self::assertNotFalse($again);
+		self::assertSame([$amp->toXml(), ['kept']], [$again->toXml(), array_values($again->getProperties())]);
+
+		// A namespace that reaches a packet through a setter is written the same way, or
+		// is refused before anything is changed where it would not be read back.
+		foreach (['urn:<x>' => true, 'urn:a>b' => true, 'urn:"q\'' => true, 'urn:a&b' => false, 'urn:a&amp;b' => false, 'urn:a&#38;b' => false] as $namespace => $always) {
+			$xmp = XMP::blank();
+			$xmp->setProperty(XMP::NS_DC, 'source', 'there before');
+			$before = $xmp->toXml();
+			try {
+				$xmp->setProperty($namespace, 'p', 'a value');
+			} catch (\InvalidArgumentException $e) {
+				self::assertFalse($always, $namespace);
+				self::assertSame($before, $xmp->toXml(), $namespace);
+				continue;
+			}
+			$round = XMP::parse($xmp->toPacketText());
+			self::assertNotFalse($round, $namespace);
+			self::assertSame('a value', $round->getProperty($namespace, 'p'), $namespace);
+		}
+
+		// The same with a library that stands in for one: a declaration that does not
+		// read back, and one that reads back as another namespace, are refused.
+		$stand = TMisreadXMP::blank();
+		$stand->setProperty('urn:one', 'p', 'a value');
+		$before = $stand->toXml();
+		foreach (['unreadable' => 'urn:mine', 'another' => 'urn:one', 'nothing reads' => XMP::NS_DC] as $mode => $namespace) {
+			TMisreadXMP::$mode = $mode;
+			try {
+				$stand->setProperty($namespace, 'q', 'a value');
+				self::fail("$mode: nothing was refused");
+			} catch (\InvalidArgumentException $e) {
+				TMisreadXMP::$mode = '';
+				self::assertSame($before, $stand->toXml(), $mode);
+			}
+		}
+
+		// What is handed back is read first.  Where it does not read, its declarations are
+		// escaped and it is read again; and a packet that still does not read is not
+		// written, since a file given it holds metadata nothing can open.
+		$stand->setProperty(XMP::NS_DC, 'source', 'needs-escaping');
+		TMisreadXMP::$mode = 'escape';
+		self::assertStringContainsString('<dc:source>escaped</dc:source>', $stand->toXml());
+		self::assertStringContainsString('<dc:source>escaped</dc:source>', $stand->toPacketText());
+		TMisreadXMP::$mode = '';
+		foreach (['toXml', 'toPacketText'] as $write) {
+			try {
+				$stand->$write();
+				self::fail("$write handed back text that does not read");
+			} catch (\RuntimeException $e) {
+				self::assertSame('The XMP packet cannot be written as XML that reads back.', $e->getMessage());
+			}
+		}
+		// Text that cannot be gone through is no text at all, which nothing reads.
+		$limit = [ini_set('pcre.jit', '0'), ini_set('pcre.backtrack_limit', '1')];
+		$escaped = TOpenXMP::escaped('<a:p xmlns:a="urn:<x>"><!-- a < b --></a:p>');
+		ini_set('pcre.backtrack_limit', (string) $limit[1]);
+		if ($limit[0] !== false) {
+			ini_set('pcre.jit', (string) $limit[0]);
+		}
+		self::assertSame(['', false, '<a:p xmlns:a="urn:&lt;x>"><!-- a < b --></a:p>'], [$escaped, TOpenXMP::readable($escaped), TOpenXMP::escaped('<a:p xmlns:a="urn:<x>"><!-- a < b --></a:p>')]);
+	}
+
+	public function testAFieldOfAStructureIsRemovedByItsOwnCategoryWhereverItLies()
+	{
+		// The history of a document is an identifier's and goes whole as one; but the
+		// program an event names is software and its time a time, and a scrub of either
+		// left both in a property it had no reason to remove, and reported neither.
+		$text = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:exif="http://ns.adobe.com/exif/1.0/"'
+			. ' xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"'
+			. ' xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#" xmlns:stRef="http://ns.adobe.com/xap/1.0/sType/ResourceRef#"'
+			. ' xmlns:v="http://vendor.example/ns/">'
+			. '<xmpMM:History><rdf:Seq>'
+			. '<rdf:li rdf:parseType="Resource"><stEvt:action>saved</stEvt:action><stEvt:when>2026-01-02T03:04:05Z</stEvt:when>'
+			. '<stEvt:softwareAgent>An editor 1.0</stEvt:softwareAgent><stEvt:instanceID>xmp.iid:1</stEvt:instanceID></rdf:li>'
+			. '<rdf:li stEvt:action="converted" stEvt:when="2026-01-03T03:04:05Z" stEvt:softwareAgent="Another editor" bare="plain" xml:lang="en"/>'
+			. '</rdf:Seq></xmpMM:History>'
+			. '<xmpMM:DerivedFrom rdf:parseType="Resource"><stRef:documentID>xmp.did:2</stRef:documentID>'
+			. '<stRef:lastModifyDate>2026-01-04T00:00:00Z</stRef:lastModifyDate><stRef:filePath>/home/someone/a.psd</stRef:filePath></xmpMM:DerivedFrom>'
+			. '<v:Custom rdf:parseType="Resource"><photoshop:City>a city</photoshop:City>'
+			. '<dc:creator><rdf:Seq><rdf:li rdf:parseType="Resource"><photoshop:Country>a country</photoshop:Country></rdf:li></rdf:Seq></dc:creator>'
+			. '<v:Own>its own</v:Own></v:Custom>'
+			. '<exif:Flash rdf:parseType="Resource"><exif:Fired>True</exif:Fired>'
+			. '<dc:rights rdf:parseType="Resource"><stEvt:when>2026-01-05T00:00:00Z</stEvt:when></dc:rights></exif:Flash>'
+			. '</rdf:Description></rdf:RDF></x:xmpmeta>';
+		$all = ['An editor 1.0', 'Another editor', '2026-01-02', '2026-01-03', '2026-01-04', '2026-01-05', 'a.psd', 'a city', 'a country', 'xmp.iid:1', 'xmp.did:2', 'its own', 'saved', 'converted', '<dc:creator>', '<dc:rights '];
+		$gone = static function (int $flags) use ($text, $all): array {
+			$xmp = XMP::parse($text);
+			$count = $xmp->clearPrivateData($flags);
+			$out = $xmp->toPacketText();
+			return [$count, array_values(array_filter($all, static fn (string $value): bool => !str_contains($out, $value))), XMP::parse($out)->clearPrivateData($flags)];
+		};
+		$history = ['An editor 1.0', 'Another editor', '2026-01-02', '2026-01-03', 'xmp.iid:1', 'saved', 'converted'];
+		$derived = ['2026-01-04', 'a.psd', 'xmp.did:2'];
+		self::assertSame([
+			'software' => [2, ['An editor 1.0', 'Another editor'], 0],
+			'time' => [4, ['2026-01-02', '2026-01-03', '2026-01-04', '2026-01-05'], 0],
+			'description' => [1, ['a.psd'], 0],
+			'place, in a property of no known purpose and in a creator there' => [2, ['a city', 'a country'], 0],
+			'author, each with what it holds' => [2, ['2026-01-05', 'a country', '<dc:creator>', '<dc:rights '], 0],
+			'identifiers: the history and the reference, each whole and each once' => [2, [...array_slice($history, 0, 4), '2026-01-04', 'a.psd', 'xmp.iid:1', 'xmp.did:2', 'saved', 'converted'], 0],
+			'software with the history it lies in is the history' => [2, [...array_slice($history, 0, 4), '2026-01-04', 'a.psd', 'xmp.iid:1', 'xmp.did:2', 'saved', 'converted'], 0],
+			'a time in an author\'s property with the author is the property' => [5, ['2026-01-02', '2026-01-03', '2026-01-04', '2026-01-05', 'a country', '<dc:creator>', '<dc:rights '], 0],
+		], [
+			'software' => $gone(PrivacyCategory::Software),
+			'time' => $gone(PrivacyCategory::Timestamp),
+			'description' => $gone(PrivacyCategory::Description),
+			'place, in a property of no known purpose and in a creator there' => $gone(PrivacyCategory::Location),
+			'author, each with what it holds' => $gone(PrivacyCategory::Author),
+			'identifiers: the history and the reference, each whole and each once' => $gone(PrivacyCategory::SerialNumber),
+			'software with the history it lies in is the history' => $gone(PrivacyCategory::SerialNumber | PrivacyCategory::Software),
+			'a time in an author\'s property with the author is the property' => $gone(PrivacyCategory::Author | PrivacyCategory::Timestamp),
+		]);
+		// A field of no category of its own goes with what it lies in and not before, and
+		// a field is not reported: the property is known, and so is what removes each.
+		$xmp = XMP::parse($text);
+		self::assertSame(['properties of unknown purpose' => '1 item: properties this library does not know, or markup that is no property'], $xmp->getUnreadData());
+		[$count, $removed] = $gone(PrivacyCategory::UnknownBlock);
+		self::assertSame(['a city', 'a country', 'its own', '<dc:creator>'], $removed);
+		// Everything: each property once, however much of it another category would take.
+		[$every, $removed, $second] = $gone(PrivacyCategory::All);
+		self::assertSame([$count + 3, $all, 0], [$every, $removed, $second], 'the unknown property, the history, the reference and the rights');
+	}
+
+	public function testEveryNameAddedToACategoryIsRemovedByThatCategoryAlone()
+	{
+		// The properties of video and of the newer Exif that were of no known purpose, or
+		// were in no list at all, each under the one category that removes it.
+		$added = [
+			PrivacyCategory::Location => [[XMP::NS_DM, 'shotLocation']],
+			PrivacyCategory::Author => [[XMP::NS_DM, 'artist'], [XMP::NS_DM, 'composer'], [XMP::NS_DM, 'director'], [XMP::NS_DM, 'directorPhotography'],
+				[XMP::NS_DM, 'engineer'], [XMP::NS_DM, 'client'], [XMP::NS_DM, 'copyright'], [XMP::NS_STVER, 'modifier']],
+			PrivacyCategory::Description => [[XMP::NS_EXIFEX, 'ImageTitle'], [XMP::NS_DM, 'logComment'], [XMP::NS_DM, 'comment'], [XMP::NS_DM, 'album'],
+				[XMP::NS_DM, 'genre'], [XMP::NS_DM, 'scene'], [XMP::NS_DM, 'shotName'], [XMP::NS_DM, 'shotDay'], [XMP::NS_DM, 'projectName'],
+				[XMP::NS_DM, 'projectRef'], [XMP::NS_DM, 'tapeName'], [XMP::NS_DM, 'altTapeName'], [XMP::NS_DM, 'lyrics'], [XMP::NS_DM, 'cameraLabel'],
+				[XMP::NS_DM, 'instrument'], [XMP::NS_DM, 'absPeakAudioFilePath'], [XMP::NS_DM, 'relativePeakAudioFilePath'],
+				[XMP::NS_STVER, 'comments'], [XMP::NS_STREF, 'filePath']],
+			PrivacyCategory::CameraModel => [[XMP::NS_DM, 'cameraModel']],
+			PrivacyCategory::SerialNumber => [[XMP::NS_EXIFEX, 'ImageUniqueID'], [XMP::NS_IPTC_EXT, 'DigImageGUID'], [XMP::NS_STEVT, 'instanceID'],
+				[XMP::NS_STREF, 'instanceID'], [XMP::NS_STREF, 'documentID'], [XMP::NS_STREF, 'originalDocumentID']],
+			PrivacyCategory::Timestamp => [[XMP::NS_DM, 'shotDate'], [XMP::NS_DM, 'releaseDate'], [XMP::NS_DM, 'videoModDate'], [XMP::NS_DM, 'audioModDate'],
+				[XMP::NS_DM, 'metadataModDate'], [XMP::NS_STEVT, 'when'], [XMP::NS_STREF, 'lastModifyDate'], [XMP::NS_STVER, 'modifyDate']],
+			PrivacyCategory::Software => [[XMP::NS_STEVT, 'softwareAgent']],
+		];
+		$prefixes = [];
+		$properties = '';
+		$declarations = '';
+		foreach ($added as $flag => $names) {
+			foreach ($names as [$namespace, $name]) {
+				if (!isset($prefixes[$namespace])) {
+					$prefixes[$namespace] = XMP::blank()->prefixFor($namespace);   // under any other, the declaration is markup of the writer's choosing
+					$declarations .= ' xmlns:' . $prefixes[$namespace] . '="' . $namespace . '"';
+				}
+				$properties .= sprintf('<%1$s:%2$s>SECRET-%3$d-%1$s-%2$s;</%1$s:%2$s>', $prefixes[$namespace], $name, $flag);
+			}
+		}
+		$text = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about=""' . $declarations . '>' . $properties . '</rdf:Description></rdf:RDF></x:xmpmeta>';
+		$wrong = [];
+		foreach ($added as $flag => $names) {
+			$xmp = XMP::parse($text);
+			$count = $xmp->clearPrivateData($flag);
+			preg_match_all('/SECRET-(\d+)-/', $xmp->toXml(), $left);
+			$expected = [];
+			foreach ($added as $other => $kept) {
+				$expected = array_merge($expected, $other === $flag ? [] : array_fill(0, count($kept), (string) $other));
+			}
+			if ($count !== count($names) || $left[1] !== $expected) {
+				$wrong[] = $flag;
+			}
+		}
+		self::assertSame([], $wrong, 'the categories that removed more or less than their own');
+		// None of them is reported as unknown any more, and the other names of the video
+		// namespace still are: no namespace is kept whole.
+		self::assertSame([], XMP::parse($text)->getUnreadData());
+		self::assertSame(PrivacyCategory::UnknownBlock, TOpenXMP::category(XMP::NS_DM, 'videoFrameRate'));
+	}
+
+	public function testASetterRefusesWhatItCannotWrite()
+	{
+		// Each of these was an error of PHP's own, or its warning, after the old value had
+		// gone -- or, for the padding, a fatal error at the next write.
+		$xmp = XMP::blank();
+		$xmp->setProperty(XMP::NS_DC, 'source', 'there before');
+		$xmp->setTitle('a title');
+		$xmp->setKeywords(['one']);
+		$before = $xmp->toPacketText();
+		$long = str_repeat("\u{4E2D}", 30);
+		$said = [];
+		foreach ([
+			'padding no packet has room for' => fn () => $xmp->setPacketPadding(PHP_INT_MAX),
+			'a byte more padding than a packet is given' => fn () => $xmp->setPacketPadding(XMP::MaxPacketPadding + 1),
+			'an array where a language has its text' => fn () => $xmp->setLangAlt(XMP::NS_DC, 'title', ['x-default' => ['nested']]),
+			'an object where a language has its text' => fn () => $xmp->setLangAlt(XMP::NS_DC, 'title', ['x-default' => new \stdClass()]),
+			'an object as an item' => fn () => $xmp->addArrayItem(XMP::NS_DC, 'subject', new \stdClass()),
+			'an object in a list' => fn () => $xmp->setKeywords(['fine', new \stdClass()]),
+			'a number that is none' => fn () => $xmp->setProperty(XMP::NS_DC, 'source', NAN),
+			'a number without end' => fn () => $xmp->setProperty(XMP::NS_DC, 'source', -INF),
+			'such a number in a list' => fn () => $xmp->setProperty(XMP::NS_DC, 'subject', ['fine', NAN]),
+			'such a number as a title' => fn () => $xmp->setProperty(XMP::NS_DC, 'title', NAN),
+			'such a number as a title given a form' => fn () => $xmp->setProperty(XMP::NS_DC, 'title', [INF], 'Alt'),
+			'a long name that is none' => fn () => $xmp->setProperty(XMP::NS_DC, $long . ' ', 'a value'),
+		] as $what => $write) {
+			try {
+				$write();
+				self::fail("$what was written");
+			} catch (\InvalidArgumentException $e) {
+				$said[$what] = $e->getMessage();
+			}
+		}
+		self::assertSame($before, $xmp->toPacketText(), 'nothing was changed by any of them');
+		self::assertCount(12, $said);
+		self::assertSame('An XMP packet is given at most 1048576 bytes of padding, and 1048577 were asked for.', $said['a byte more padding than a packet is given']);
+		self::assertSame('A language alternative holds text for each language, and no array.', $said['an array where a language has its text']);
+		self::assertSame('An XMP value is text, a number, a boolean or an array of those, and a number is finite.', $said['a number that is none']);
+		// A name too long to print is cut at a whole character.
+		self::assertSame("'" . str_repeat("\u{4E2D}", 21) . "...' is not a name an XMP property or prefix can have.", $said['a long name that is none']);
+
+		// A name the XML library would not read back is refused as one it would not make:
+		// which names those are is the library's to say, so either it is refused before
+		// anything is changed or it is read back.
+		foreach ([str_repeat('n', 50001), str_repeat("\u{E9}", 25001)] as $name) {
+			try {
+				$xmp->setProperty(XMP::NS_DC, $name, 'a value');
+			} catch (\InvalidArgumentException $e) {
+				self::assertSame($before, $xmp->toPacketText());
+				self::assertLessThan(200, strlen($e->getMessage()));
+				continue;
+			}
+			self::assertSame('a value', XMP::parse($xmp->toPacketText())->getProperty(XMP::NS_DC, $name));
+			$xmp->removeProperty(XMP::NS_DC, $name);
+		}
+
+		// What can be written still is: the most padding there is, none for a negative
+		// number, a number that is one, a list of text for a language alternative.
+		$xmp->setPacketPadding(XMP::MaxPacketPadding);
+		self::assertSame(strlen($xmp->toPacketText(false)) + XMP::MaxPacketPadding, strlen($xmp->toPacketText()));
+		$xmp->setPacketPadding(-5);
+		self::assertSame(0, $xmp->getPacketPadding());
+		$xmp->setProperty(XMP::NS_XMP, 'Rating', 1.5);
+		$xmp->setLangAlt(XMP::NS_DC, 'title', ['plain']);
+		self::assertSame(['1.5', 'plain'], [$xmp->getProperty(XMP::NS_XMP, 'Rating'), $xmp->getTitle()]);
+	}
 }
 
 /** A packet that reads no tag with more than seven attributes. */
@@ -1361,8 +1821,58 @@ class TOpenXMP extends XMP
 
 	public const PictureWords = parent::PictureWords;
 
+	/** @var int How many packets have been rewritten as UTF-8 to be read. */
+	public static int $normalized = 0;
+
 	public static function category(?string $namespace, string $name): int
 	{
 		return static::propertyCategory($namespace, $name);
+	}
+
+	public static function spaceBefore(string $xml, int $end): int
+	{
+		return static::countSpaceBefore($xml, $end);
+	}
+
+	public static function escaped(string $xml): string
+	{
+		return static::escapeDeclarations($xml);
+	}
+
+	public static function readable(string $xml): bool
+	{
+		return static::isReadable($xml);
+	}
+
+	protected static function normalizeText(string $xml): ?string
+	{
+		self::$normalized++;
+		return parent::normalizeText($xml);
+	}
+}
+
+/**
+ * A packet over an XML library that reads back something other than it wrote: text that
+ * does not read at all, a namespace that comes back another, a name it will not read, and
+ * a packet that reads only once its declarations are escaped, or not even then.
+ */
+class TMisreadXMP extends XMP
+{
+	/** @var string Which of those it is; none of them when empty. */
+	public static string $mode = '';
+
+	protected static function escapeDeclarations(string $xml): string
+	{
+		return match (self::$mode) {
+			'unreadable' => '<' . $xml,
+			'another' => str_replace('urn:one', 'urn:two', parent::escapeDeclarations($xml)),
+			'escape' => str_replace('needs-escaping', 'escaped', parent::escapeDeclarations($xml)),
+			default => parent::escapeDeclarations($xml),
+		};
+	}
+
+	protected static function isReadable(string $xml): bool
+	{
+		return self::$mode !== 'nothing reads' && !str_contains($xml, 'needs-escaping') && parent::isReadable($xml);
 	}
 }

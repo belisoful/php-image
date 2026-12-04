@@ -21,7 +21,7 @@ class ExtensionUseTest extends PHPUnit\Framework\TestCase
 	 */
 	private const Guarded = [
 		'iconv' => ['Util/Utf8Converter.php', 'Meta/EXIFTags.php', 'PhotoshopResource.php'],
-		'zlib' => ['PNGImage.php'],
+		'zlib' => ['PNGImage.php', 'TIFF/TIFFRaster.php'],
 		'mbstring' => ['Util/MultibyteString.php'],
 		'intl' => ['Util/MultibyteString.php'],
 		'libxml' => ['Meta/XMP.php'],
