@@ -262,7 +262,10 @@ class ImageGraphicsGD implements ImageGraphicsLibraryInterface
 	/**
 	 * Encodes an image.  GD writes each format only when the extension was built with
 	 * it, which {@see supports()} reports.  PNG is lossless: the quality is mapped onto
-	 * GD's inverted 0-9 zlib compression level rather than discarded.
+	 * GD's inverted 0-9 zlib compression level rather than discarded.  A quality outside
+	 * {@see MinQuality} to {@see MaxQuality} is taken as the nearer of the two: GD refuses
+	 * one with an error of PHP's own.  GD writes WebP from full color alone, so a palette
+	 * image is written from a {@see trueColor() copy in full color}.
 	 * @param \GdImage|\Imagick $image The source image.
 	 * @param string $format A `Format*` constant. Default {@see FormatJpeg}.
 	 * @param int $quality The quality of a lossy encoding. Default 75.
@@ -271,6 +274,7 @@ class ImageGraphicsGD implements ImageGraphicsLibraryInterface
 	public function encode(\GdImage|\Imagick $image, string $format = self::FormatJpeg, int $quality = 75): false|string
 	{
 		$image = $this->gdImage($image);
+		$quality = max(self::MinQuality, min(self::MaxQuality, $quality));
 		$capability = match ($format) {
 			self::FormatJpeg => self::CapabilityJpeg,
 			self::FormatPng => self::CapabilityPng,
@@ -280,6 +284,9 @@ class ImageGraphicsGD implements ImageGraphicsLibraryInterface
 		if (!$this->supports($capability)) {
 			return false;
 		}
+		if ($format === self::FormatWebP && !imageistruecolor($image)) {
+			$image = $this->trueColor($image);
+		}
 		ob_start();
 		$written = match ($format) {
 			self::FormatJpeg => imagejpeg($image, null, $quality),
@@ -288,6 +295,24 @@ class ImageGraphicsGD implements ImageGraphicsLibraryInterface
 		};
 		$bytes = (string) ob_get_clean();
 		return $written ? $bytes : false;
+	}
+
+	/**
+	 * Copies an image into one in full color, a transparent pixel staying transparent.
+	 * The source is left as it is.
+	 * @param \GdImage $image The source image.
+	 * @return \GdImage The copy.
+	 */
+	protected function trueColor(\GdImage $image): \GdImage
+	{
+		$width = imagesx($image);
+		$height = imagesy($image);
+		$copy = imagecreatetruecolor($width, $height);
+		imagealphablending($copy, false);
+		imagesavealpha($copy, true);
+		imagefill($copy, 0, 0, (int) imagecolorallocatealpha($copy, 0, 0, 0, 127));
+		imagecopy($copy, $image, 0, 0, 0, 0, $width, $height);
+		return $copy;
 	}
 
 	/**
