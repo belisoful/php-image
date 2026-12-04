@@ -80,6 +80,21 @@ class BinaryReader
 	}
 
 	/**
+	 * Returns the size of the source, where it states one.
+	 * @return ?int The size in bytes, or null where the source does not know it.
+	 */
+	public function getSize(): ?int
+	{
+		if ($this->_source instanceof StreamInterface) {
+			return $this->_source->getSize();
+		}
+		// Silenced: a stream wrapper that does not answer for its size makes PHP warn, and
+		// "no size" is the answer here.
+		$stat = @fstat($this->_source);
+		return is_array($stat) ? $stat['size'] : null;
+	}
+
+	/**
 	 * Returns the current position.
 	 * @throws \RuntimeException When the position cannot be determined.
 	 * @return int The byte position.

@@ -142,7 +142,11 @@ class StreamIO
 	/**
 	 * Rewinds a seekable source to its start; a non-seekable source (or a string) is left
 	 * untouched.  Used before draining a whole-image stream so the read starts at byte 0.
+	 * A source that says it seeks and then does not is refused, a stream and a resource
+	 * alike: read from wherever it stood, it would be taken for the whole of a file it
+	 * may hold the end of.
 	 * @param mixed $source A {@see StreamInterface}, PHP stream resource, or string.
+	 * @throws \RuntimeException When a source that reports itself seekable cannot be rewound.
 	 */
 	public static function rewind(mixed $source): void
 	{
@@ -152,8 +156,9 @@ class StreamIO
 			}
 			return;
 		}
-		if (self::isResource($source) && stream_get_meta_data($source)['seekable']) {
-			rewind($source);
+		// Silenced: the answer is the failure, and it is given as the exception.
+		if (self::isResource($source) && stream_get_meta_data($source)['seekable'] && !@rewind($source)) {
+			throw new \RuntimeException('Unable to seek to stream position 0');
 		}
 	}
 
