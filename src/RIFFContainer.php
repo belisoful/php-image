@@ -186,8 +186,7 @@ class RIFFContainer
 		$sizes64 = [];
 		$count = 0;
 		$kept = 0;
-		$binary->seek(0, SEEK_END);
-		$length = $binary->tell();
+		$length = ImageFile::sourceEnd($binary);
 		$binary->seek(12);
 		$end = $riff->bodyEnd(substr($header, 4, 4), $sizes64, $length);
 		while (true) {
@@ -260,6 +259,7 @@ class RIFFContainer
 		}
 		$riff->_segments = $at > $from ? new SourceRange($stream, $from, $at - $from) : '';
 		$riff->_trailing = $length > $at ? new SourceRange($stream, $at, $length - $at) : '';
+		$riff->_held = $kept;
 		return $riff;
 	}
 
@@ -357,6 +357,19 @@ class RIFFContainer
 		return $this->_chunks;
 	}
 
+	/** @var ?int How many bytes of chunks a lazy read holds of its source; null for a container read whole. */
+	private ?int $_held = null;
+
+	/**
+	 * Tells how many bytes of chunks a lazy read holds of its source: what a carrier of
+	 * the file is opened beside.
+	 * @return ?int The bytes held; null for a container that was read whole, which holds all of it.
+	 */
+	public function getHeldSize(): ?int
+	{
+		return $this->_held;
+	}
+
 	/**
 	 * Tells how many bytes of the container a lazy read left in its source: what composing
 	 * it as one string would read.
@@ -381,10 +394,27 @@ class RIFFContainer
 	 * Replaces the chunks wholesale, for a caller that rearranges them itself (AVI places a
 	 * metadata chunk by index, to hold the media list where it is).
 	 * @param array<int, ImageChunk> $value The chunks in file order.
+	 * @throws \InvalidArgumentException When a value of the list is not a chunk.
 	 */
 	public function setChunks(array $value): void
 	{
+		self::assertChunks($value);
 		$this->_chunks = array_values($value);
+	}
+
+	/**
+	 * Refuses a list that holds anything but chunks: one that was taken could not be
+	 * written, and the file it was set on was then no file at all.
+	 * @param array<mixed> $chunks What was given as a list of chunks.
+	 * @throws \InvalidArgumentException When a value of the list is not a chunk.
+	 */
+	public static function assertChunks(array $chunks): void
+	{
+		foreach ($chunks as $chunk) {
+			if (!$chunk instanceof ImageChunk) {
+				throw new \InvalidArgumentException(sprintf('A RIFF chunk list holds a %s; every entry must be an ImageChunk.', get_debug_type($chunk)));
+			}
+		}
 	}
 
 	/**

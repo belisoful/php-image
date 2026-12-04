@@ -173,9 +173,11 @@ class RIFFList extends ImageChunk
 	/**
 	 * Replaces the child chunks wholesale.
 	 * @param array<int, ImageChunk> $value The child chunks in order.
+	 * @throws \InvalidArgumentException When a value of the list is not a chunk.
 	 */
 	public function setChunks(array $value): void
 	{
+		static::RiffClass::assertChunks($value);
 		$this->getChunks();  // materialize, so the list type and remainder are known
 		$this->_children = array_values($value);
 	}
