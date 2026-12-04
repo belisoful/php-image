@@ -58,7 +58,9 @@
 		"ext-dom": "The DOM behind XMP; required for reading or writing XMP packets.",
 		"ext-zlib": "Deflate for PNG iCCP/zTXt chunk payloads.",
 		"ext-brotli": "Opens the Brotli-compressed (brob) metadata boxes of a JPEG XL container.",
-		"ext-iconv": "Charset conversion of IPTC text, EXIF UserComment, and Photoshop unicode strings."
+		"ext-iconv": "Charset conversion of IPTC text, EXIF UserComment, and Photoshop unicode strings.",
+		"ext-mbstring": "Measures, cuts and case-maps text by character (MultibyteString); without it pcre does, with the same results.",
+		"ext-intl": "The full Unicode case mapping where mbstring is not loaded; with neither, case is mapped for ASCII letters only."
 	},
 	"require-dev": {
 		"phpunit/phpunit": "^10",

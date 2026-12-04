@@ -109,11 +109,15 @@ of a HEIF and the rows of its tables — against
 refused. The parts are paid for out of the same budget as the bytes the file is held in
 (`getPartAllowance()`): a file of ordinary parts gives up almost nothing for them, and one made
 as long as a file may be has no room left to be made of small parts as well. And a file longer than `ImageFile::getMaxFileSize()` is not read whole (`setMaxFileSize()`
-moves it): reading one and writing it back holds three to four times its length, so
+moves it): reading one and writing it back holds three to four times its length — four where
+the file is one XMP packet that a scrub keeps and writes back, and five, measured in a movie,
+where that packet is set to a longer one — so
 `fromFile()` and `fromStream()` stop a byte past the ceiling and throw, where the alternative
 is running out of memory, which no caller can catch. A longer file is opened with a lazy reader
-(`fromStreamLazy()`), which leaves the picture data where it is; what it reads whole beside
-that — a text chunk, an extension, a profile — counts against the same ceiling, so a file
+(`fromStreamLazy()`, which every container has), which leaves the picture data where it is —
+for a HEIF, an AVIF or a movie the payload of every top-level `mdat` box, for a JPEG XL file
+its codestream; what it reads whole beside that — a text chunk, an extension, a profile, a
+movie box, an item of a HEIF once it is asked for — counts against the same ceiling, so a file
 that is all one of those is refused as it would be read whole. Such a file is written with
 `streamTo()` or `save()`, which copy the picture data through; `toBinary()` would hold it, and
 throws where it is longer than the ceiling, as `getImage()` does for a picture too long to
@@ -125,7 +129,12 @@ of them may name the same ones; and what a decoder may produce, which is what it
 frame has room for and no more. A picture handed to GD or ImageMagick is sized first, by PHP
 and then by the library that is to decode it (`ImageGraphics::getEncodedSize()`), against
 `ImageGraphics::getMaxDecodedPixels()`; bytes the library cannot state the size of are not
-decoded, and `ImageGraphics::decode()` answers false.
+decoded, and `ImageGraphics::decode()` answers false. An XMP packet in Latin-1, UTF-16 or
+UTF-32 is rewritten as UTF-8 to be read, and is opened only where the budget has room for
+what it grows by beside the file it lies in (`XMP::allowsOpening()`); one that is not reads
+as absent, and a scrub reports it as `XMP packet not read` and removes it whole when asked.
+And the Brotli-compressed boxes of a JPEG XL file are measured within one budget for the
+file, no more than `JXLImage::MaxOpenedBoxes` of them.
 
 All four are sized from one number, the memory budget, which unless one is set is half of
 what PHP's `memory_limit` leaves after the 8 MiB that PHP and the library's own classes stand
@@ -159,6 +168,13 @@ $jpeg->writeTo($psr7Stream);                            // or a stream out
 $handle = $jpeg->toStream();                            // a rewound PHP stream resource
 ```
 
+A lazy reader (`fromStreamLazy()`) reads by offsets and needs a source that seeks. It
+measures the source by seeking to its end, and one that refuses that seek and still seeks
+from its start — a window over part of a longer stream, which PSR-7 allows — is asked its
+size instead (`ImageFile::sourceEnd()`). A source that says it seeks and cannot be rewound,
+a stream or a resource, is refused with `\RuntimeException` and never read from where it
+stands.
+
 Very large TIFFs get a lazy scan: `EXIF::scanFile()` seeks through the header, IFD chains and
 thumbnail without ever reading the pixel data, so the metadata of a multi-gigabyte scan loads
 in kilobytes. Of a file that could be read whole it reads what a whole read reads, warning for
@@ -183,12 +199,16 @@ $exif->getThumbnail();
 | `ext-zlib` | suggested | Deflate for the compressed PNG chunks (`iCCP`, `zTXt`, compressed `iTXt`) |
 | `ext-brotli` | suggested | Opens the Brotli-compressed (`brob`) metadata boxes of a JPEG XL container |
 | `ext-iconv` | suggested | Charset conversion of IPTC text (`EscCharsetConverter`/`Utf8Converter`), the EXIF `UserComment`, and Photoshop Unicode strings |
+| `ext-mbstring` | suggested | Measures, cuts and case-maps text by character (`MultibyteString`); without it pcre splits the text into characters, with the same results |
+| `ext-intl` | suggested | The full Unicode case mapping where `ext-mbstring` is not loaded; with neither, case is mapped for ASCII letters only |
 
 Nothing fails as an undefined function when `ext-zlib` or `ext-iconv` is missing. Without
 `ext-zlib` a compressed PNG chunk reads as absent and writing one throws; without `ext-iconv`
 text that needs converting is read unconverted (or empty, for UTF-16) and encoding a
 `UNICODE` or `JIS` comment throws. A comment the named character code cannot hold whole is
-refused (`\InvalidArgumentException`), never written short. Without `ext-brotli` a compressed JPEG XL box reads as
+refused (`\InvalidArgumentException`), never written short. IPTC text read where it could
+not be converted is written back as the bytes it was read in, under the declaration it had;
+a write that would put text the declared set is not shown to hold beside it throws. Without `ext-brotli` a compressed JPEG XL box reads as
 absent, `getHasBrotliCarrier()` says it is there, and a scrub reports it as an unread carrier,
 with the reason, and removes it whole when asked.
 
@@ -218,9 +238,9 @@ composer require belisoful/php-image
 | `RIFFContainer` | The generic RIFF container walker (WAV, AVI, WebP): form type plus chunk id/size/offset/payload, with `setChunk()`/`addChunk()`/`prependChunk()`/`insertChunk()`/`setChunkInOrder()`/`removeChunk()` |
 | `RIFFList` | A RIFF `LIST` chunk, which is a chunk to whatever holds it and a chunk collection in its own right; nested lists parse on demand and recompose from their children |
 | `AVIImage` | The AVI metadata reader/writer: `LIST INFO` tags (`getInfo()`/`setInfoValue()`), XMP in `_PMX`, the `IDIT` timestamp, frame count and rate from `avih`, and a lazy read that streams past the media; no write ever moves `LIST movi` |
-| `BMFFFile` | The ISO base media reader/writer for HEIF, AVIF, MP4 and QuickTime (`getBrand()`): Exif and XMP as `meta` items or the Adobe `uuid` box, the ICC profile as a `colr` item property, items by type (`getItems()`/`addItem()`/`setItemData()`), and movie user data in both conventions (`getUserDataValue()`/`setUserDataValue()`); no write moves anything an offset addresses |
-| `BMFFBox` / `BMFFFileBox` / `BMFFItem` | The shared ISO box grammar (32-bit, 64-bit and run-to-the-end sizes, `uuid` types, depth-capped nesting), the file-level box that knows `meta` is a FullBox, and one `meta` item joining its `iinf` description to its `iloc` location |
-| `JXLImage` / `JXLSizeHeader` | The JPEG XL metadata reader/writer: `Exif`, `xml ` (XMP) and `jumb` boxes, the codestream assembled from `jxlc` or the `jxlp` parts, a bare codestream promoted to a container on the first write, and the pixel dimensions decoded from the codestream's bit-packed `SizeHeader` |
+| `BMFFFile` | The ISO base media reader/writer for HEIF, AVIF, MP4 and QuickTime (`getBrand()`): Exif and XMP as `meta` items or the Adobe `uuid` box, the ICC profile as a `colr` item property, items by type (`getItems()`/`addItem()`/`setItemData()`), and movie user data in both conventions (`getUserDataValue()`/`setUserDataValue()`); no write moves anything an offset addresses; `fromStreamLazy()` leaves the media data in its source, reads an item from there when it is asked for and holds only the runs a write changed |
+| `BMFFBox` / `BMFFFileBox` / `BMFFItem` | The shared ISO box grammar (32-bit, 64-bit and run-to-the-end sizes, `uuid` types, depth-capped nesting), the file-level box that knows `meta` is a FullBox, and one `meta` item joining its `iinf` description to its `iloc` location; a payload can be left in its source (`deferred()`, `readPayload()`, `patchPayload()`, `toPieces()`) |
+| `JXLImage` / `JXLSizeHeader` | The JPEG XL metadata reader/writer: `Exif`, `xml ` (XMP) and `jumb` boxes, the codestream assembled from `jxlc` or the `jxlp` parts, a bare codestream promoted to a container on the first write, and the pixel dimensions decoded from the codestream's bit-packed `SizeHeader`; `fromStreamLazy()` leaves the codestream in its source, a bare one too, promoted or not |
 | `GIFImage` | The GIF87a/GIF89a reader/writer: logical screen descriptor, global color table, the ordered frame and extension stream, loop count, comments, read-write XMP (`XMP DataXMP`) and ICC (`ICCRGBG1012`), raster `getImage()`/`setImage()`, and byte-faithful composition |
 | `GIFFrame` | One authored GIF frame: sub-rectangle, interlace, local color table, LZW pixel indexes, and the graphic control fields (delay, disposal, user input, transparency) |
 | `GIFExtension` | One GIF extension block, with its sub-block framing and application identity preserved verbatim, and the raw-payload mode (magic trailer) the XMP packet needs, used only where a reader's walk of the sub-blocks ends on that trailer |
@@ -455,16 +475,33 @@ from wherever it lies. Or its purpose is not known — an Exif tag no specificat
 property of a namespace nobody has vouched for, a resource of an application's own — and it
 is reported by `getUnreadData()` as an unknown block and removed by a scrub of everything.
 So `clearPrivateData()` with no argument leaves nothing in the file the library cannot
-account for; name the categories to keep what it does not know. The one thing left by
-design is the text inside an ICC profile, which software tells profiles apart by.
+account for; name the categories to keep what it does not know. What is left by design is
+listed at [the end of this section](#what-a-scrub-leaves), the description and copyright
+inside an ICC profile, which software tells profiles apart by, among it.
 
 What is kept is held to its definition. A field kept because it describes the picture is kept
-for what it is defined to hold: text where an Exif field takes one of a few numbers, an XMP
+for what it is defined to hold: an Exif field stored in a type, at a length or in a layout
+its tag does not have (text where it takes a number; `fields holding other than they are
+defined to`), an XMP
 property holding more than its definition has a place for, a Photoshop resource of a length
 or form its number does not have, a PNG chunk longer than its type, a JPEG segment longer
-than its definition or a table the picture does not use, image data after the end of a GIF
-frame or a PNG's compressed stream — each is reported as an unknown block, and a scrub of
+than its definition or a table the picture does not use (a table no scan selects among them;
+a lossless or hierarchical JPEG is not judged), image data after the end of a GIF
+frame or a PNG's compressed stream, what a TIFF strip or tile holds after its picture data,
+in uncompressed, LZW, PackBits, Deflate, fax-coded and JPEG data (`bytes after the image
+data`), the bytes of a color profile's chunk, segment or extension past where the profile
+ends, a tag of a color profile that the profile specification does not define, in a type or
+at a length its signature does not take, and the bytes no tag holds (`ICC profile data of
+unknown purpose`: they are removed from the profile, which stays), an alpha plane of a WebP
+that is not compressed and holds more than its one byte a pixel, a key of a movie kept for
+the number it says that holds anything else, an item property of a HEIF longer than its
+form, and what a Brotli-compressed box of a JPEG XL file holds after the end of its stream
+— each is reported as an unknown block, and a scrub of
 everything cuts it back to what the picture uses.
+
+A field of an XMP structure is removed by its own category wherever it lies: the software
+agent of a history event goes with `Software` and its time with `Timestamp`, whatever the
+property that holds the event goes with.
 
 #### What a scrub cannot read
 
@@ -506,10 +543,28 @@ would lengthen the first chunk ahead of them, and that no padding can hold, thro
 
 #### What a scrub leaves
 
-Two things are left by decision, and a scrub of everything does not take them:
+Five things are left by decision, and a scrub of everything does not take them:
 
 - **The text inside an ICC profile** — its description and copyright — which software tells
-  profiles apart by.
+  profiles apart by. A tag the profile specification does not define, one in a type or at a
+  length its signature does not take, and bytes no tag holds are of unknown purpose:
+  reported as `ICC profile data of unknown purpose` and removed from the profile, which
+  stays.
+- **A reference a movie makes to media in another file**: a data reference (`dref`) entry
+  that does not say its media is in this file. It holds a path or a URL, and it is what
+  plays that track, so a scrubbed movie keeps it. A caller has the say:
+  `BMFFFile::getDataReferenceLength()` says how many bytes of such references a file holds,
+  and `BMFFFile::setRemoveDataReferences(true)` has a scrub report them as
+  `references to media in other files` and zero them where they lie as an unknown block.
+  An entry that says its media is in this file holds nothing by definition, and what one
+  holds is zeroed by a scrub of everything.
+- **A `PLTE` chunk in a truecolor PNG**, which is the suggested palette the PNG specification
+  defines, and is kept as it is.
+- **A fax-coded TIFF block past the pixel ceiling.** Where the picture data of a fax-coded
+  strip or tile ends is found by decoding its rows, which for a dense page takes tens of
+  seconds, so it is measured only within the pixel ceiling (`ImageGraphics::getMaxPixels()`):
+  a large scan under a small memory limit is reported as `image data not measured` and
+  kept, with whatever follows its picture data.
 - **What an AVI stream holds for its codec**: a `strd` chunk, and whatever its format chunk
   (`strf`) holds after the format's own header, which is the codec's to define. Nothing here
   reads either and some codecs cannot play the stream without them, so a scrubbed movie
@@ -532,14 +587,26 @@ What a scrub does not reach, and `getUnreadData()` does not report:
   through. They are not written either: such a file is always laid out afresh;
 - bytes inside the **coded data of a JPEG scan**, before its end-of-image marker: telling them
   from the picture means decoding it, which nothing here does;
-- what lies inside a PNG's **compressed image stream**, which is not decoded either. Image data
-  that cannot be measured to its end — a stream with no end, or more than a gibibyte of
-  picture — is the one case that is reported, as `image data not measured`, and kept;
+- what lies inside a PNG's **compressed image stream**, which is not decoded either;
+- what follows the picture inside a WebP's **`VP8 ` or `VP8L` chunk or a compressed `ALPH`
+  chunk**, whose end only a decoder can tell. An alpha plane that is not compressed is held
+  to its one byte a pixel, in a still and in a frame that a lossy picture follows;
 - in a HEIF or a movie, the contents of the scheme information and grouping boxes (`schi`,
   `grpl`), what follows the last entry of a reference box or of a list of keys, and the version
-  and flag bytes of a `meta` box; in a JPEG XL file, the compatible brands of its `ftyp` box.
+  and flag bytes of a `meta` box; what the configuration box of a coding holds, an item
+  property of a known type that no item is associated with (but for the name of an auxiliary
+  picture, which goes), and the description of the samples of a track that is neither
+  pictures nor sound; the compatible brands of the `ftyp` box of a HEIF, a movie or a JPEG XL
+  file, which are four-character codes a reader chooses by and are held to no list; in a
+  JPEG XL file, what a Brotli stream holds that it does not open to.
   An item property of no known type that an item marks essential is kept, since a reader
   cannot show that item without it.
+
+Image data that cannot be measured to its end is the case that is reported, as
+`image data not measured`, and kept: a PNG's with a stream that has no end or more than a
+gibibyte of picture; and the strips or tiles of a TIFF in the older JPEG coding (6) or a
+coding with no decoder here, of a raster not modelled, fax-coded ones that do not decode to
+their rows or lie over the pixel ceiling, and compressed ones a lazy read left in the source.
 
 Bytes of a TIFF file or an Exif block that no directory, value, strip or tile accounts for —
 what a vendor's private pointer leads to, or what an editor left when it removed a field by
@@ -866,6 +933,17 @@ $movie->setXMP($xmp);                                 // the Adobe uuid box
 A write that cannot be made without moving something an absolute offset addresses throws
 rather than corrupting the file.
 
+A file longer than may be read whole is opened lazily, its media data left in the source:
+
+```php
+$movie = BMFFFile::fromStreamLazy(fopen('long.mp4', 'rb'));
+$movie->clearPrivateData();                           // looks through the media a block at a time
+$movie->save('long-out.mp4');                         // copies the media through; toBinary() would hold it
+```
+
+An item of a HEIF is read from the source when it is asked for, within the file ceiling, and
+what a write changes is held beside the source until the file is written.
+
 ### JPEG XL
 
 ```php
@@ -904,6 +982,12 @@ $jxl->getUnreadData();        // ['compressed boxes not opened' => '1 box, 425 b
 | the memory budget is under 32 MiB, which one step of reading Brotli can need | `JXLImage::BrotliNoBudget` | the installation's: raise `memory_limit` or `ImageFile::setMemoryBudget()` |
 | more than a compressed box may open to | `JXLImage::BrotliOverCeiling` | the file's, or `PNGImage::setMaxInflatedSize()` to raise |
 | not a whole Brotli stream | `JXLImage::BrotliNotAStream` | the file's |
+| past what the compressed boxes of one file are measured to | `JXLImage::BrotliOverBudget` | the file's: its boxes are measured within one inflation ceiling together, and no more than `JXLImage::MaxOpenedBoxes` (64) of them |
+
+What a compressed box holds after the end of its stream is no part of the box it stands for:
+it is reported as `bytes after the end of a compressed stream` and cut off the box where it
+lies. `JXLImage::fromStreamLazy()` opens a file longer than may be read whole and leaves the
+codestream in its source, a bare one too.
 
 ### RIFF containers directly
 
