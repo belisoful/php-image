@@ -109,14 +109,14 @@
   decision that only ever goes one way, which a covered line hides. The branch job runs against
   **`phpunit-branch.xml`**, which holds `src/Stream` and `src/Util` out of the path-coverage
   scope — path coverage records every distinct path through a function, and the codecs call
-  `BitReader::readBits()`, `BitWriter::writeBits()`, and `Stream::read()`/`write()` tens of
+  `BitWriter::writeBits()` and `Stream::read()`/`write()` tens of
   thousands of times per test, so including them makes the run combinatorial. Measured:
   `LZWCompressorTest` alone takes 24 s out of scope and over four minutes in; the whole suite
   had not finished after two and a half hours in scope, and out of scope lands near the 4131 s
   the equivalent run takes on the pre-port repository, where these classes were framework code
   and never in `src` at all. They remain in the line gate and under PHPStan level 4, which
   reports the never-flipping condition branch coverage is for. Do not widen that scope without
-  re-measuring the runtime first. Every one of the remaining untaken branches — 15 at last measure, capped at 24 — is unreachable by construction, and most are not code anyone wrote —
+  re-measuring the runtime first. Every one of the remaining untaken branches — 12 at last measure, capped at 21 — is unreachable by construction, and most are not code anyone wrote —
   PHP emits an implicit `UnhandledMatchError` edge for a `match` behind a range guard, an
   implicit `return null` after a `while (true)` that only exits by return or throw, an implicit
   `default` for a `switch` over a validated private field, and an implicit rethrow for a
@@ -155,7 +155,7 @@
     asserted directly by `SmallApiTest::testGraphicsClosestPaletteIndex`.
   - `StreamIO`/`BinaryReader` — `fopen('php://temp')` and `ftell()` failing on a live
     handle; PHP offers no way to make either fail without OS-level fault injection.
-  - `BitReader`/`BitWriter` — the 33-64-bit-field rejection reachable only on a 32-bit
+  - `BitWriter` — the 33-64-bit-field rejection reachable only on a 32-bit
     PHP build (the matching tests skip on 64-bit builds).
   - Static analysis, not tests, is the tool for the other kind of gap: a branch that
     runs but whose condition never flips.  PHPStan level 4 found one such dead guard

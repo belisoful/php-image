@@ -330,7 +330,11 @@ so.
   `LZWCompressor::measure()`, `PackBitsCompressor::measure()` and
   `CCITTFaxCompressor::measure()` where the decoding of the rows stops, by the end of the zlib
   stream for Deflate (`TIFFRaster::DeflateCompressions`) and by the end-of-image marker of a
-  JPEG stream. Nothing is decoded to an image. `TIFFImage::getUnreadData()` reports what
+  JPEG stream. Nothing is decoded to an image: a fax-coded block is passed over through
+  the lists of its rows' changes, so it is measured whatever the pixels of the picture, and
+  one report or scrub measures `TIFFImage::MaxFaxWork` bytes and rows of fax-coded data
+  (`getMaxFaxWork()`, `setMaxFaxWork()`; the README says what that is in pages and in
+  seconds). `TIFFImage::getUnreadData()` reports what
   follows as `bytes after the image data` and a scrub of unknown blocks trims it; see
   Security.
 - **A reference a movie makes to media in another file** is what plays that track, and a
@@ -646,7 +650,8 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **What a scrub of everything still leaves** is stated in the README: by decision, the
   description and copyright inside an ICC profile, what an AVI stream holds for its codec, a
   reference a movie makes to media in another file, the suggested palette of a truecolor PNG,
-  and a fax-coded TIFF block that is measured only within the pixel ceiling; not reached,
+  and fax-coded TIFF data past what one file has measured (`TIFFImage::setMaxFaxWork()`);
+  not reached,
   unnamed media data in a file that holds a movie, the pictures a derived thumbnail is made
   of, and the unowned bytes of a lazily opened TIFF.
 - **A scrub of one category left PNG text that the category names** (also in v0.1.0). Every
@@ -1063,6 +1068,17 @@ Passing the memory limit is a fatal error that no caller can catch.
 
 ### Changed
 
+- **The CCITT fax codec finds a code in one step.** `CCITTFaxCompressor` looks the bits
+  ahead in the data up in a table and reads the data where it lies, by the place of a bit;
+  it read a bit at a time through a `BitReader`, building a text key for every bit. The
+  same data gives the same rows, the same measured lengths and the same exceptions --
+  checked against the decoder it replaces on some 400,000 valid, cut, damaged and random
+  inputs -- five to eleven times as fast: a page of text at 300 pixels an inch is passed
+  over in 0.02 seconds where it took 0.14, and a page of half-tone in 0.5 where it took
+  4.7. Decoded rows are packed, and rows to encode scanned, a byte at a time where bytes
+  are of one color. The decoder's protected methods take the data and a bit position in
+  place of a reader, and `Util\BitReader`, which shipped in v0.1.0 and nothing else read
+  through, is removed (prado-image never carried one: the reader there is the framework's).
 - `ImageFile` declares `getXmpText()` and `setXmpText()`, which every container already had, so
   the base class asks for the packet text without first asking whether the method exists.
 - **A scrub of fewer categories no longer removes what it cannot read.** `clearPrivateData()`
