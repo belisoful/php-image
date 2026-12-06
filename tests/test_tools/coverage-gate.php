@@ -30,7 +30,6 @@ const ALLOWED_UNCOVERED = [
 	'src/Stream/StreamIO.php' => 1,
 	'src/Stream/BinaryReader.php' => 1,
 	// The 33-64-bit-field rejection reachable only on a 32-bit PHP build.
-	'src/Util/BitReader.php' => 1,
 	'src/Util/BitWriter.php' => 1,
 ];
 

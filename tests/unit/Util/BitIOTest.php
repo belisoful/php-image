@@ -1,56 +1,44 @@
 <?php
 
-use Belisoful\Image\Util\BitReader;
 use Belisoful\Image\Util\BitWriter;
 
 /**
- * Unit tests for {@see \Belisoful\Image\Util\BitWriter} and
- * {@see \Belisoful\Image\Util\BitReader}, the string-backed bit IO behind the LZW and
- * CCITT fax codecs.  Fields are unsigned and most-significant-bit first.
+ * Unit tests for {@see \Belisoful\Image\Util\BitWriter}, the string-backed bit writer
+ * behind the CCITT fax encoder.  Fields are unsigned and most-significant-bit first.
  */
 class BitIOTest extends PHPUnit\Framework\TestCase
 {
-	public function testWriteAndReadAcrossByteBoundaries()
+	public function testFieldsAreWrittenAcrossByteBoundaries()
 	{
 		$w = new BitWriter();
 		$w->writeBits(0xA, 4);
 		$w->writeBits(0xBCD, 12);
 		self::assertSame("\xAB\xCD", $w->getBytes());
-
-		$r = new BitReader("\xAB\xCD");
-		self::assertSame(0xA, $r->readBits(4));
-		self::assertSame(0xBCD, $r->readBits(12));
 	}
 
-	public function testWholeByteRoundTrip()
+	public function testWholeBytesAreWrittenAsTheyAre()
 	{
 		$w = new BitWriter();
 		foreach ([0x00, 0x7F, 0x80, 0xFF] as $byte) {
 			$w->writeBits($byte, 8);
 		}
 		self::assertSame("\x00\x7F\x80\xFF", $w->getBytes());
-
-		$r = new BitReader($w->getBytes());
-		foreach ([0x00, 0x7F, 0x80, 0xFF] as $byte) {
-			self::assertSame($byte, $r->readBits(8));
-		}
 	}
 
-	public function testWideFieldRoundTrip()
+	public function testAWideFieldIsWrittenMostSignificantByteFirst()
 	{
 		$w = new BitWriter();
 		$w->writeBits(0x0123456789ABCDEF, 64);
-		self::assertSame(0x0123456789ABCDEF, (new BitReader($w->getBytes()))->readBits(64));
+		self::assertSame("\x01\x23\x45\x67\x89\xAB\xCD\xEF", $w->getBytes());
 	}
 
-	public function testFullWidthTopBitReadsBackAsTheRawPattern()
+	public function testAFullWidthFieldWithItsTopBitSetIsWrittenAsItsBitPattern()
 	{
-		// PHP has no unsigned int, so a full-width field with the top bit set comes back
-		// negative, carrying the same bit pattern.
+		// PHP has no unsigned int, so a full-width field with the top bit set is a
+		// negative number, and is written as the bits it holds.
 		$w = new BitWriter();
 		$w->writeBits(-1, 64);
 		self::assertSame(str_repeat("\xFF", 8), $w->getBytes());
-		self::assertSame(-1, (new BitReader($w->getBytes()))->readBits(64));
 	}
 
 	public function testOnlyTheLowBitsOfAValueAreWritten()
@@ -67,7 +55,6 @@ class BitIOTest extends PHPUnit\Framework\TestCase
 		$w->writeBits(0xFF, 0);
 		self::assertSame('', $w->getBytes());
 		self::assertSame(0, $w->getCurrentBitIndex());
-		self::assertSame(0, (new BitReader("\xFF"))->readBits(0));
 	}
 
 	public function testFlushPadsTheTrailingByteWithZeros()
@@ -105,40 +92,6 @@ class BitIOTest extends PHPUnit\Framework\TestCase
 		self::assertSame(16, strlen($w->getBytes()));
 	}
 
-	public function testReaderAlign()
-	{
-		$r = new BitReader("\xFF\xAB");
-		$r->readBits(1);
-		self::assertTrue($r->align());
-		self::assertSame(8, $r->getCurrentBitIndex());
-		self::assertSame(0xAB, $r->readBits(8));
-
-		self::assertTrue($r->align(), 'Already on the boundary reads nothing.');
-		self::assertFalse($r->align(0), 'An alignment below 1 reports false.');
-	}
-
-	public function testReaderAlignReportsFalseWhenTheDataEndsFirst()
-	{
-		$r = new BitReader("\xFF");
-		$r->readBits(4);
-		self::assertFalse($r->align(128), 'The data ends before the boundary is reached.');
-	}
-
-	public function testReadPastTheEndReturnsFalseAndKeepsThePosition()
-	{
-		$r = new BitReader("\xAB");
-		self::assertSame(0xA, $r->readBits(4));
-		self::assertFalse($r->readBits(12), 'Not enough bits remain.');
-		self::assertSame(4, $r->getCurrentBitIndex(), 'The failed read consumed nothing.');
-		self::assertSame(0xB, $r->readBits(4), 'The remaining bits are still readable.');
-		self::assertFalse($r->readBits(1), 'Now genuinely exhausted.');
-	}
-
-	public function testEmptyReaderIsImmediatelyExhausted()
-	{
-		self::assertFalse((new BitReader())->readBits(1));
-	}
-
 	/**
 	 * @dataProvider badWidthProvider
 	 * @param int $numBits
@@ -147,16 +100,6 @@ class BitIOTest extends PHPUnit\Framework\TestCase
 	{
 		self::expectException(\InvalidArgumentException::class);
 		(new BitWriter())->writeBits(0, $numBits);
-	}
-
-	/**
-	 * @dataProvider badWidthProvider
-	 * @param int $numBits
-	 */
-	public function testReaderRejectsAnOutOfRangeWidth(int $numBits)
-	{
-		self::expectException(\InvalidArgumentException::class);
-		(new BitReader("\xFF"))->readBits($numBits);
 	}
 
 	public static function badWidthProvider(): array

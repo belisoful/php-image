@@ -4,7 +4,7 @@
 
 	It is phpunit.xml with one difference: the stream and bit-IO layers are out of the
 	path-coverage scope.  Xdebug's path coverage records every distinct path through each
-	function, and `BitReader::readBits()`, `BitWriter::writeBits()`, and
+	function, and `BitWriter::writeBits()` and
 	`Stream::read()`/`write()` are branch-dense functions the compression codecs call tens
 	of thousands of times per test, so instrumenting them makes the run combinatorial.
 
