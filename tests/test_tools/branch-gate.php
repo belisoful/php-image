@@ -35,7 +35,7 @@
 
 /** The most unreachable branch edges each file may carry. */
 const ALLOWED_UNTAKEN = [
-	'src/Compression/CCITTFaxCompressor.php' => 7,
+	'src/Compression/CCITTFaxCompressor.php' => 4,
 	'src/Meta/JUMBF/JUMBFBox.php' => 1,
 	'src/Meta/EXIF.php' => 1,
 	'src/TIFF/TIFFDocument.php' => 1,
@@ -49,7 +49,7 @@ const ALLOWED_UNTAKEN = [
 ];
 
 /** The most unreachable branches the library may carry in total, on any PHP version. */
-const MAX_UNTAKEN = 24;
+const MAX_UNTAKEN = 21;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
