@@ -23,11 +23,14 @@ Every format here is supported in both directions — reading and writing.
 - **TIFF** — a complete TIFF 6.0 engine, both byte orders and all twelve data types. Strip and
   tile data is relocated with recomputed offsets, so metadata edits are lossless. The raster
   decodes too: uncompressed, PackBits, LZW and the CCITT fax codings; unsigned samples of 1 to
-  32 bits, signed of 8 to 32, and IEEE floating point of 16 to 64; striped or tiled, across
-  bilevel, grayscale, palette, RGB, CMYK, YCbCr and L\*a\*b\*.
+  32 bits, signed of 8 to 32, and IEEE floating point of 16 to 64 (shown from 0.0 to 1.0; from
+  the stated `SMinSampleValue`–`SMaxSampleValue` on request); striped or tiled, across
+  bilevel, grayscale, palette, RGB, CMYK, YCbCr (subsampled at the factors TIFF 6.0 defines:
+  1, 2 and 4) and L\*a\*b\*.
 - **PNG** — chunk-level, with the normative chunk order maintained and CRCs recomputed. Reads
   and writes every carrier PNG defines, plus the `Raw profile type 8bim` text chunk that
-  Photoshop, ImageMagick and ExifTool use to exchange IPTC (PNG has no IPTC chunk of its own).
+  Photoshop, ImageMagick and ExifTool use to exchange IPTC (PNG has no IPTC chunk of its own),
+  or the `Raw profile type iptc` chunk the set was read from.
   **APNG animation is first class** — frames round-trip byte-faithfully.
 - **WebP / RIFF** — dimensions from `VP8`, `VP8L` or `VP8X`; ICC, EXIF and XMP read and
   written, with the `VP8X` header and its feature flags kept in step automatically.
@@ -52,11 +55,13 @@ Every format here is supported in both directions — reading and writing.
 Five of those formats simply have nowhere to put IPTC — WebP, GIF, AVI, ISO BMFF and JPEG XL —
 so `setIPTC()` throws rather than accepting records it would quietly lose. The same rule holds
 for every other carrier a format lacks: AVI has neither an Exif nor an ICC carrier, and JPEG XL
-keeps its ICC profile inside the codestream, so those setters throw too.
+keeps its ICC profile inside the codestream, so those setters throw too. An Exif WAVE file
+(`EXIFAudio`) carries XMP in `_PMX` and has no Exif block, ICC profile or IPTC carrier, so
+its setters for those throw as well.
 
 ## Metadata
 
-- **EXIF** — the full model over IFD0/EXIF/GPS/Interoperability/IFD1, with all 220 known tags
+- **EXIF** — the full model over IFD0/EXIF/GPS/Interoperability/IFD1, with all 223 known tags
   of Exif 3.1 (CIPA DC-008-2026) and human-readable interpretation of their values. Rewriting
   **pins the maker note at its original byte offset**, because maker notes are full of pointers
   into themselves and moving one corrupts it. One pointer this cannot keep true: a Canon maker
@@ -66,6 +71,9 @@ keeps its ICC profile inside the codestream, so those setters throw too.
 - **Maker notes** — thirteen manufacturers decoded (Agfa, Canon, Casio, Epson, Fujifilm,
   Konica/Minolta, Kyocera/Contax, Nikon, Olympus, Panasonic, Pentax, Ricoh, Sony), quirks and
   all: forced byte orders, note-relative offsets, embedded TIFFs, packed camera settings.
+  A maker note is counted with the Exif block it lies in: one whose directories hold more than
+  the block's part allowance leaves room for is recognized and not decoded (`getIsDecoded()`
+  false, with a warning).
 - **XMP** — a DOM-backed model of the entire ISO 16684-1 grammar: arrays, nested structures,
   qualifiers and language alternatives. It knows the standard schemas, so writing `dc:title`
   gives you a language alternative and `dc:subject` a `Bag` without your having to say so.
@@ -81,7 +89,9 @@ keeps its ICC profile inside the codestream, so those setters throw too.
   matrix/TRC spaces in pure PHP, which gives GD colour management it has no API for.
 - And the smaller ones: **JFIF/JFXX** thumbnails, **JUMBF** boxes, **PrintIM**, **APP12 Picture
   Info**, the Photoshop **File Info** 22-field sync layer, and the **WAVE audio** files cameras
-  record beside photographs.
+  record beside photographs, which a scrub cleans like an image: their `exif` and `INFO` tag
+  lists, their `_PMX` XMP packet and their broadcast extension, cart, iXML, aXML, ID3 and
+  cue-point labels by category, the rest reported.
 
 ## Two things worth knowing about
 
@@ -103,10 +113,13 @@ to at most `PNGImage::getMaxInflatedSize()` (`setMaxInflatedSize()` moves it) an
 past it. The pure-PHP raster decoders refuse a TIFF or GIF frame that declares more pixels than
 `ImageGraphics::getMaxPixels()` (`setMaxPixels()` moves it); reading and rewriting metadata never
 decodes the pixels, so that one does not apply there. And every parser counts the parts it
-makes a record of — segments, chunks, boxes, blocks, directories and their entries, the items
-of a HEIF and the rows of its tables — against
+makes a record of — segments, chunks, boxes, blocks, directories and their entries, the strips
+and tiles of a TIFF, the items of a HEIF and the rows of its tables — against
 `ImageFile::getMaxParts()` (`setMaxParts()` moves it), so a file of nothing but empty parts is
-refused. The parts are paid for out of the same budget as the bytes the file is held in
+refused. The boxes of a JUMBF box count with the file that holds it — a JPEG's APP11
+segments, a JPEG XL file's `jumb` boxes — and one the file has no room left for is not read:
+`getUnreadData()` names it, a rewrite keeps it, and the default scrub removes it.
+The parts are paid for out of the same budget as the bytes the file is held in
 (`getPartAllowance()`): a file of ordinary parts gives up almost nothing for them, and one made
 as long as a file may be has no room left to be made of small parts as well. And a file longer than `ImageFile::getMaxFileSize()` is not read whole (`setMaxFileSize()`
 moves it): reading one and writing it back holds three to four times its length — four where
@@ -129,7 +142,9 @@ of them may name the same ones; and what a decoder may produce, which is what it
 frame has room for and no more. A picture handed to GD or ImageMagick is sized first, by PHP
 and then by the library that is to decode it (`ImageGraphics::getEncodedSize()`), against
 `ImageGraphics::getMaxDecodedPixels()`; bytes the library cannot state the size of are not
-decoded, and `ImageGraphics::decode()` answers false. An XMP packet in Latin-1, UTF-16 or
+decoded, and `ImageGraphics::decode()` answers false. ImageMagick is handed only the formats
+`ImageGraphicsImagick::DecodedFormats` names (JPEG, PNG, GIF, WebP), each read by its own
+coder; bytes of any other format are not decoded. An XMP packet in Latin-1, UTF-16 or
 UTF-32 is rewritten as UTF-8 to be read, and is opened only where the budget has room for
 what it grows by beside the file it lies in (`XMP::allowsOpening()`); one that is not reads
 as absent, and a scrub reports it as `XMP packet not read` and removes it whole when asked.
@@ -141,7 +156,8 @@ what PHP's `memory_limit` leaves after the 8 MiB that PHP and the library's own 
 in (`ImageFile::BudgetReserve`): under the stock 128M that is a file of 15 MiB or 30,720 parts
 — four bytes of the budget for a byte held and 2,048 for a part, so 7.5 MiB of file with
 15,360 parts — 7.5 MiB inflated and about four million pixels (a 1920 by 2048 raster), and a
-larger limit allows more in proportion. A file that opens, made of every part its length left
+larger limit allows more in proportion. A ceiling set under zero is refused, and the one
+already set kept. A file that opens, made of every part its length left
 room for, was measured at seven eighths of the budget or under, read, scrubbed and written back. A process with no memory limit has no budget: a file may then be any length, and
 the other ceilings are 65,536 parts, 16 MiB and 2^28 pixels. `ImageFile::setMemoryBudget()` takes
 a number of bytes, a size in PHP's own shorthand (`'256M'`, `'1G'`) or a share of the limit
@@ -168,12 +184,24 @@ $jpeg->writeTo($psr7Stream);                            // or a stream out
 $handle = $jpeg->toStream();                            // a rewound PHP stream resource
 ```
 
+`fromFile()` takes the path of a file — plain, `file://` or `file://localhost/` — and opens
+no stream wrapper: `php://`, `data:`, `phar://`, `http://`, `compress.zlib://` and the rest are
+refused with `\RuntimeException`, since a name that comes from elsewhere would otherwise read
+whatever the wrapper reaches. Open such a stream yourself and hand it to `fromStream()`. A
+stream that has nothing to give for the moment is not taken to have ended: an empty read is
+the end only where the stream says it is at its end, and sixteen in a row throw, nothing
+being waited on. A file opened with `fromStreamLazy()` still reads its picture data from its
+source, so `streamTo()` refuses that source as its target.
+
 A lazy reader (`fromStreamLazy()`) reads by offsets and needs a source that seeks. It
 measures the source by seeking to its end, and one that refuses that seek and still seeks
 from its start — a window over part of a longer stream, which PSR-7 allows — is asked its
 size instead (`ImageFile::sourceEnd()`). A source that says it seeks and cannot be rewound,
 a stream or a resource, is refused with `\RuntimeException` and never read from where it
-stands.
+stands. Neither answer is taken on its word: the last byte before the end must be there and
+none at it, two reads of a byte. The size is taken where the position does not hold, and a
+source that ends at neither is refused with `\RuntimeException` rather than read with an end
+it does not have; `fromStream()` reads such a source to wherever its bytes stop.
 
 Very large TIFFs get a lazy scan: `EXIF::scanFile()` seeks through the header, IFD chains and
 thumbnail without ever reading the pixel data, so the metadata of a multi-gigabyte scan loads
@@ -253,7 +281,7 @@ composer require belisoful/php-image
 | `JFIFFormat` | The JFIF/JFXX embedding-mode enumeration (including the pick-the-most-compact `JFXXEfficiency`) |
 | `TIFFImage` | The TIFF image file, read-write: dimensions, full EXIF metadata, IPTC, ICC profile, XMP (tag 700) and the Photoshop IRB, lossless metadata rewriting, raster decode/encode (`getImage()`/`setImage()`/`fromImage()`) across none/LZW/PackBits/CCITT compressions, and the private-space ranges (`getReservedSpaces()`/`getFreeSpaces()`) |
 | `CCITTFaxCompressor` | The CCITT bilevel fax codec, encode and decode: Modified Huffman, Group 3 (1D and 2D), Group 4 |
-| `TIFFRaster` | The TIFF raster decoder behind `TIFFImage::getImage()`: strips and tiles, chunky and planar, either byte order and fill order, unsigned, signed and floating-point samples of 1 to 64 bits with either predictor, and the bilevel/grayscale/palette/RGB/CMYK/YCbCr/L\*a\*b\* photometrics, normalized to 8-bit RGB |
+| `TIFFRaster` | The TIFF raster decoder behind `TIFFImage::getImage()`: strips and tiles, chunky and planar, either byte order and fill order, unsigned, signed and floating-point samples of 1 to 64 bits with either predictor, and the bilevel/grayscale/palette/RGB/CMYK/YCbCr/L\*a\*b\* photometrics (YCbCr subsampled at the factors TIFF 6.0 defines, 1, 2 and 4), normalized to 8-bit RGB |
 | `TIFFDocument` / `TIFFIfd` / `TIFFTag` / `TIFFDataType` | The TIFF 6.0 engine: tolerant parsing (warnings, not failures), offset-recomputing composition with pinned value areas, and all twelve data types with the IFD type TIFF/EP adds |
 | `PrivacyScrubbableInterface` | The privacy contract on every metadata carrier and every image container: `clearPrivateData(int $types = PrivacyCategory::All): int` removes by category, and `getUnreadData()` reports what a scrub by category could not look inside |
 | `ConformableInterface` / `ConformanceCategory` | The conformance contract: `validate()` reports where metadata departs from its specification, `conform()` corrects it by category, on every metadata carrier and every image container |
@@ -266,7 +294,7 @@ composer require belisoful/php-image
 | `PhotoshopIRB` / `PhotoshopResource` | The Photoshop 8BIM resource set with per-resource typed decoders and APP13 chunking |
 | `PhotoshopFileInfo` | The Photoshop File Info emulation: the 22 synchronized fields across EXIF + XMP + IRB/IPTC |
 | `JUMBFBox` / `JUMBFDescription` | The JUMBF box model (ISO/IEC 19566-5): superboxes, description boxes with the reserved content-type UUIDs, and the `xml()`/`json()`/`exifAnnotation()` builders; carried by `JPEGImage::getJumbfBoxes()`/`setJumbfBoxes()` as APP11 |
-| `EXIFAudio` | The Exif WAVE audio file: the `exif` LIST attribute chunks, `fmt `/duration accessors, and lossless rewriting of the audio |
+| `EXIFAudio` | The Exif WAVE audio file: the `exif` LIST attribute chunks, XMP in `_PMX`, `fmt `/duration accessors, privacy scrubbing (`clearPrivateData()`/`getUnreadData()`) with the broadcast extension, cart, iXML, aXML, ID3 and cue-point labels cleaned by category (`WAVEMetadata`), and lossless rewriting of the audio |
 | `PrintIM` | The Print Image Matching block codec (byte-order aware, Panasonic quirk handled) |
 | `PictureInfo` | The legacy APP12 picture-info text with vendor signatures and `Key=Value` field parsing |
 | `ImageGraphics` | The graphics-library seam: routes RGB24 and CMYK export/import, decode, JPEG/PNG/WebP encode, ICC profile read/attach/transform, resample, black-and-white reduction, and palette quantization to the backend of the image's own library (or of the requested mode), with a settable default, a `supports()` capability query, `getCapableLibrary()`, and the pixel ceiling the raster decoders honour (`getMaxPixels()`/`setMaxPixels()`) |
@@ -375,8 +403,10 @@ the file holds the old content or the new and never part of one; whatever stops 
 `\RuntimeException` and leaves the original as it was. A few things follow from doing it that way:
 
 - The new file takes the old one's permission bits, before any byte is written to it — not
-  the set-user-id, set-group-id and sticky bits. Its owner, access-control list and hard
-  links do not carry over, since it is a new file.
+  the set-user-id, set-group-id and sticky bits. Until then it is private to its owner, from
+  the moment it is made, and one the system makes in another directory is refused. Its owner,
+  access-control list and hard links do not carry over, since it is a new file.
+- A path whose scheme PHP has no stream wrapper for is a relative file name, as PHP reads it.
 - A file that does not allow writing is not replaced. A rename would do it with the leave of
   the directory alone, so `save()` asks the file, and throws.
 - Nothing is flushed to the disk before the rename. A power failure just after a save can
@@ -485,11 +515,14 @@ its tag does not have (text where it takes a number; `fields holding other than 
 defined to`), an XMP
 property holding more than its definition has a place for, a Photoshop resource of a length
 or form its number does not have, a PNG chunk longer than its type, a JPEG segment longer
-than its definition or a table the picture does not use (a table no scan selects among them;
-a lossless or hierarchical JPEG is not judged), image data after the end of a GIF
-frame or a PNG's compressed stream, what a TIFF strip or tile holds after its picture data,
-in uncompressed, LZW, PackBits, Deflate, fax-coded and JPEG data (`bytes after the image
-data`), the bytes of a color profile's chunk, segment or extension past where the profile
+than its definition or a table the picture does not use (a table no scan selects or takes up
+among them; a JPEG whose table use cannot be told — lossless, hierarchical, of several frames
+or none before its scan — is not judged), image data after the end of a GIF
+frame or a PNG's compressed stream, the colors of a GIF's table that no pixel uses
+(`colors no pixel uses`, zeroed where they lie), what a TIFF strip or tile holds after its
+picture data, in uncompressed, LZW, PackBits, Deflate, fax-coded and JPEG data (`bytes after
+the image data`), and the application segments and comments of a JPEG-coded strip or tile
+(`JPEG segments in image data`), the bytes of a color profile's chunk, segment or extension past where the profile
 ends, a tag of a color profile that the profile specification does not define, in a type or
 at a length its signature does not take, and the bytes no tag holds (`ICC profile data of
 unknown purpose`: they are removed from the profile, which stays), an alpha plane of a WebP
@@ -543,10 +576,14 @@ would lengthen the first chunk ahead of them, and that no padding can hold, thro
 
 #### What a scrub leaves
 
-Five things are left by decision, and a scrub of everything does not take them:
+Seven things are left by decision, and a scrub of everything does not take them:
 
 - **The text inside an ICC profile** — its description and copyright — which software tells
-  profiles apart by. A tag the profile specification does not define, one in a type or at a
+  profiles apart by. Its other text goes by category, wherever the profile lies and in the
+  Photoshop block's copy of it: the device's maker and model and the profiles it was made
+  from with `CameraModel`, viewing and screening conditions, the measured target and the
+  metadata dictionary with `Description`, the calibration date with `Timestamp`, and Apple's
+  display serial with `SerialNumber` (`ICCProfile::PrivacyTags`). A tag the profile specification does not define, one in a type or at a
   length its signature does not take, and bytes no tag holds are of unknown purpose:
   reported as `ICC profile data of unknown purpose` and removed from the profile, which
   stays.
@@ -570,18 +607,36 @@ Five things are left by decision, and a scrub of everything does not take them:
   `TIFFImage::setMaxFaxWork()` gives a file more, `PHP_INT_MAX` for any amount, or none.
   The pixels of the picture do not come into it: the rows are passed over through the
   lists of their changes of color and no picture is held.
+- **GIF image data past what one file has measured.** Where the picture of a frame ends, and
+  which colors it is drawn in, is found by passing over the codes of its data, and only for
+  a report or scrub of unknown blocks. One such report or scrub measures `GIFImage::MaxLzwWork`
+  bytes of image data (2^24), three seconds at the worst. A frame past it is reported as
+  `image data not measured` and kept, with whatever follows its picture, and the colors of
+  its table are taken to be in use; `GIFImage::setMaxLzwWork()` gives a file more,
+  `PHP_INT_MAX` for any amount.
 - **What an AVI stream holds for its codec**: a `strd` chunk, and whatever its format chunk
-  (`strf`) holds after the format's own header, which is the codec's to define. Nothing here
-  reads either and some codecs cannot play the stream without them, so a scrubbed movie
-  keeps both. Of the `strd` chunk a caller has the say:
-  `AVIImage::getStreamDataLength()` says how much a file holds, and
-  `AVIImage::setRemoveStreamData(true)` has a scrub report it and remove it as an unknown block.
+  (`strf`) holds after the format's own header — a bitmap header with its masks and palette,
+  or a wave format with what it adds — which is the codec's to define. Nothing here reads
+  either and some codecs cannot play the stream without them, so a scrubbed movie keeps both.
+  A caller has the say: `AVIImage::getStreamDataLength()` says how much a file holds, and
+  `AVIImage::setRemoveStreamData(true)` has a scrub report it and remove it as an unknown block,
+  the `strf` chunk's part zeroed where it lies.
   Stream data that begins as a camera's does (Fujifilm's, Casio's, Samsung's) is not the
   codec's and goes with the maker notes.
+- **AVI media of a stream the header does not list.** A chunk of the media is named for its
+  stream, and the header has a list for every stream. Where a chunk is named for a stream with
+  no list, and the count of streams in the main header or an index says the movie has that
+  stream, the header and the media disagree and nothing here can tell which is right: a scrub
+  keeps the chunks, `getUnreadData()` reports them as
+  `media of streams the header does not list`, `AVIImage::getUnlistedMediaLength()` says how
+  much there is, and `AVIImage::setRemoveUnlistedMedia(true)` has a scrub remove them as
+  unknown blocks. A caller that must have nothing unexamined in a scrubbed movie sets it. A
+  chunk named for a stream that nothing in the file names is removed without being asked.
 
 What a scrub does not reach, and `getUnreadData()` does not report:
 
-- bytes of a media data box that nothing names in a file that **holds a movie**: the movie's
+- bytes of a media data box that nothing names in a file that **holds a movie** (a `moof`
+  box, or a `moov` box holding a track or an item location table): the movie's
   own tables address that box too, and they are not read, so nothing is said of it. In a
   still, where the item location table is every reference there is, such bytes are reported
   as `media data no item names` and zeroed as an unknown block;
@@ -600,8 +655,9 @@ What a scrub does not reach, and `getUnreadData()` does not report:
   `grpl`), what follows the last entry of a reference box or of a list of keys, and the version
   and flag bytes of a `meta` box; what the configuration box of a coding holds, an item
   property of a known type that no item is associated with (but for the name of an auxiliary
-  picture, which goes), and the description of the samples of a track that is neither
-  pictures nor sound; the compatible brands of the `ftyp` box of a HEIF, a movie or a JPEG XL
+  picture, which goes), and the samples of a track that is kept — pictures, sound and
+  timecode; positions a movie writes as subtitles, which go with `Description` and not with
+  `Location`; the compatible brands of the `ftyp` box of a HEIF, a movie or a JPEG XL
   file, which are four-character codes a reader chooses by and are held to no list; in a
   JPEG XL file, what a Brotli stream holds that it does not open to.
   An item property of no known type that an item marks essential is kept, since a reader
@@ -609,10 +665,17 @@ What a scrub does not reach, and `getUnreadData()` does not report:
 
 Image data that cannot be measured to its end is the case that is reported, as
 `image data not measured`, and kept: a PNG's with a stream that has no end or more than a
-gibibyte of picture; and the strips or tiles of a TIFF in the older JPEG coding (6) or a
-coding with no decoder here, of a raster not modelled, fax-coded ones that do not decode to
-their rows or are past what one file has measured (`setMaxFaxWork()`), and compressed ones a
-lazy read left in the source.
+gibibyte of picture; and the strips or tiles of a TIFF in the older JPEG coding (6) that are
+not whole JPEG streams or in a coding with no decoder here, of a raster not modelled,
+fax-coded ones that do not decode to their rows or are past what one file has measured
+(`setMaxFaxWork()`), and compressed ones a lazy read left in the source, but for JPEG ones,
+which are read to be measured where they are no longer than the file ceiling; and the
+frames of a GIF past what one file has measured
+(`setMaxLzwWork()`). A movie track whose samples the tables do not locate — in
+fragments, in another file, or behind a table cut short — is kept whole the same way and
+reported as `tracks whose samples are not located`. So is the ICC profile of a JPEG XL
+codestream, reported as `ICC profile in the codestream`, an unread carrier: it is coded with
+the picture and cannot be taken out without encoding the picture again.
 
 Bytes of a TIFF file or an Exif block that no directory, value, strip or tile accounts for —
 what a vendor's private pointer leads to, or what an editor left when it removed a field by
@@ -770,7 +833,10 @@ GIF library.
 
 PNG reads and writes each carrier the format defines. There is no IPTC chunk, so the
 records travel inside the Photoshop image-resource block of the `Raw profile type 8bim`
-text chunk — the form ImageMagick, Photoshop, and ExifTool exchange.
+text chunk — the form ImageMagick, Photoshop, and ExifTool exchange — or, where the set was
+read from a `Raw profile type iptc` chunk, back into that chunk in the form it had. The
+`exIf`, `zxIf` and `tXMP` chunks of the drafts before the standard are read as the carrier
+where the file has no chunk of the standard's own, and written back as that chunk.
 
 ```php
 use Belisoful\Image\PNGImage;
@@ -892,10 +958,13 @@ use Belisoful\Image\Compression\PackBitsCompressor;
 
 $lzw   = new GIFLZWCompressor();
 $bytes = $lzw->compress($indexStream, 8);      // GIF image data sub-blocks
-$data  = $lzw->decompress($bytes, 8);
+$data  = $lzw->decompress($bytes, $width * $height, 8);   // throws past the most it may give
+$rows  = $lzw->decompressUpTo($bytes, $width * $height, 8);   // stops there instead
 
 $packed = (new PackBitsCompressor())->compress($scanline);
 ```
+
+`decompress($data, $maxLength)` follows `CompressorInterface`: a maximum of zero or less is no limit, and data that decodes to more throws `\UnexpectedValueException`. `decompressUpTo()` cuts the output at the length instead, as a strip or a frame that states more than its rows is read.
 
 Each codec also has an incremental engine — `LZWCompressor::encoder()`/`decoder()` (and the same on `PackBitsCompressor` and `HorizontalPredictor`) return a `StreamCodec` you feed with `add()` and flush with `finish()`, like PHP's own `deflate_init`/`inflate_init`. The whole-string `compress()`/`decompress()` are thin drivers of that engine, so each algorithm exists once; the engine is self-contained enough to drive a native `php_user_filter` (the library ships none of its own).
 
