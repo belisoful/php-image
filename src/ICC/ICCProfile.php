@@ -11,6 +11,7 @@
 namespace Belisoful\Image\ICC;
 
 use Belisoful\Image\ImageFile;
+use Belisoful\Image\PrivacyCategory;
 
 /**
  * ICCProfile class.
@@ -117,8 +118,10 @@ class ICCProfile
 	 *   reads (`vcgt`, `mmod`, `ndin`, `dscm`, the three `aa?g` curves, `arts`).  A tag
 	 *   with any other signature is one its writer kept for itself, and one of these in
 	 *   another type is whatever was put under its name: either is of unknown purpose
-	 *   ({@see getUnknownTags()}).  The text of a tag that is text -- a description, a
-	 *   copyright -- is the profile's own, which software tells profiles apart by.
+	 *   ({@see getUnknownTags()}).  The text of the description and the copyright is the
+	 *   profile's own, which software tells profiles apart by, and stays through a scrub;
+	 *   the other tags of text, and the few that say when and on what the profile was
+	 *   made, go by the category of what they say ({@see PrivacyTags}).
 	 */
 	public const KnownTags = [
 		'A2B0' => self::LutTypes, 'A2B1' => self::LutTypes, 'A2B2' => self::LutTypes,
@@ -139,6 +142,28 @@ class ICCProfile
 		'crdi' => ['crdi'], 'devs' => ['devs'], 'scrn' => ['scrn'], 'bfd ' => ['bfd '],
 		'psd0' => ['data'], 'psd1' => ['data'], 'psd2' => ['data'], 'psd3' => ['data'], 'ps2s' => ['data'], 'ps2i' => ['data'],
 		'vcgt' => ['vcgt'], 'mmod' => ['mmod'], 'ndin' => ['ndin'],
+	];
+
+	/**
+	 * @var array<int, string[]> The tags a scrub removes, by the {@see PrivacyCategory}
+	 *   flag that removes each.  Beside the description and the copyright, which name the
+	 *   profile and stay, the ICC specification defines tags of text that a profiling tool
+	 *   fills with whatever it is given: the maker and the model of the device
+	 *   (`dmnd`, `dmdd`), as each profile of a sequence states them (`pseq`), and the
+	 *   PostScript product a printer profile is for (`crdi`); the viewing conditions and the
+	 *   screening, described in words (`vued`, `scrd`); the characterization target,
+	 *   which is a name or the measurement data with its originator and date (`targ`);
+	 *   Apple's description in other languages (`dscm`); and the dictionary of metadata
+	 *   (`meta`), names and values of the writer's choosing.  Two more say when and on what
+	 *   the profile was made: the date a device was calibrated (`calt`) and Apple's make
+	 *   and model of a display, its serial number among them (`mmod`).  Every other tag
+	 *   says how colors are shown, or is of unknown purpose ({@see getUnknownTags()}).
+	 */
+	public const PrivacyTags = [
+		PrivacyCategory::CameraModel => ['dmnd', 'dmdd', 'pseq', 'crdi'],
+		PrivacyCategory::Description => ['vued', 'scrd', 'targ', 'dscm', 'meta'],
+		PrivacyCategory::Timestamp => ['calt'],
+		PrivacyCategory::SerialNumber => ['mmod'],
 	];
 
 	/** @var string The 128-byte header. */
@@ -863,6 +888,23 @@ class ICCProfile
 	}
 
 	/**
+	 * Describes what {@see removeUnknownData()} removes, as a report of unread data words
+	 * it: the tags of unknown purpose by signature, the bytes no tag holds, and how many
+	 * bytes that is in all.
+	 * @return ?string The description, or null where the profile holds neither.
+	 */
+	public function describeUnknownData(): ?string
+	{
+		$tags = $this->getUnknownTags();
+		$loose = $this->getLooseLength();
+		if ($tags === [] && $loose === 0) {
+			return null;
+		}
+		$bytes = $loose + array_sum(array_map(fn (string $signature): int => strlen((string) $this->getTag($signature)), $tags));
+		return sprintf('%d tag%s of no registered purpose or form (%s) and %d bytes no tag holds, %d bytes in all', count($tags), count($tags) === 1 ? '' : 's', implode(', ', $tags) ?: 'none', $loose, $bytes);
+	}
+
+	/**
 	 * Removes what {@see getUnknownTags()} and {@see getLooseLength()} report: the tags of
 	 * unknown purpose, and the bytes no tag holds, which go by the profile being laid out
 	 * afresh.  The tags that convert colors and the text that names the profile stay, so
@@ -881,6 +923,38 @@ class ICCProfile
 			$this->_asRead = null;
 		}
 		return $removed;
+	}
+
+	/**
+	 * Lists the tags the profile holds that a scrub of some categories removes
+	 * ({@see PrivacyTags}).
+	 * @param int $types The {@see PrivacyCategory} flags.
+	 * @return string[] Their signatures, in tag-table order.
+	 */
+	public function getPrivateTags(int $types = PrivacyCategory::All): array
+	{
+		$named = [];
+		foreach (static::PrivacyTags as $category => $signatures) {
+			if (($category & $types) !== 0) {
+				$named = [...$named, ...$signatures];
+			}
+		}
+		return array_values(array_filter(array_map('strval', array_keys($this->_tags)), static fn (string $signature): bool => in_array($signature, $named, true)));
+	}
+
+	/**
+	 * Removes the tags {@see getPrivateTags()} lists.  The tags that convert colors, the
+	 * description and the copyright stay.
+	 * @param int $types The {@see PrivacyCategory} flags.
+	 * @return int How many tags were removed.
+	 */
+	public function removePrivateTags(int $types = PrivacyCategory::All): int
+	{
+		$tags = $this->getPrivateTags($types);
+		foreach ($tags as $signature) {
+			$this->removeTag($signature);
+		}
+		return count($tags);
 	}
 
 	/**

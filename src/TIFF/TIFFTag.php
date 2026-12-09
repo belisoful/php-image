@@ -61,6 +61,7 @@ class TIFFTag
 	 */
 	public function __construct(int $id, int $type, array|string $values = [])
 	{
+		TIFFDataType::assertValues($type, $values);
 		$this->_id = $id;
 		$this->_type = $type;
 		$this->_values = TIFFDataType::normalize($type, $values);
@@ -90,7 +91,7 @@ class TIFFTag
 	 */
 	public function setType(int $value): void
 	{
-		TIFFDataType::getSize($value);
+		TIFFDataType::assertValues($value, $this->_values);
 		$this->_type = $value;
 		$this->_values = TIFFDataType::normalize($value, $this->_values);
 	}
@@ -115,6 +116,7 @@ class TIFFTag
 	 */
 	public function setValues(array|string $values): void
 	{
+		TIFFDataType::assertValues($this->_type, $values);
 		$this->_values = TIFFDataType::normalize($this->_type, $values);
 	}
 
@@ -135,7 +137,12 @@ class TIFFTag
 			if (!ImageFile::allowsPartCount(intdiv(strlen($this->_values) * TIFFDataType::UnpackedValueSize, ImageFile::BudgetBytesPerPart))) {
 				return [];
 			}
-			$integers = array_values(unpack('C*', $this->_values));
+			// A run at a time, into the one list: all of them at once come back under keys
+			// of their own, which was the numbers held three times over while they were read.
+			$integers = [];
+			for ($at = 0, $length = strlen($this->_values); $at < $length; $at += 4096) {
+				array_push($integers, ...unpack('C*', substr($this->_values, $at, 4096)));
+			}
 			return $this->_type === TIFFDataType::SByte
 				? array_map(static fn (int $value): int => $value > 0x7F ? $value - 0x100 : $value, $integers)
 				: $integers;

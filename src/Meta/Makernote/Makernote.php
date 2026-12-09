@@ -79,6 +79,9 @@ class Makernote
 	/** @var ?TIFFIfd The decoded makernote IFD, or null. */
 	private ?TIFFIfd $_ifd = null;
 
+	/** @var ?bool Whether the decoded IFD is big-endian, or null where none was decoded. */
+	private ?bool $_bigEndian = null;
+
 	/** @var array<string, TIFFIfd> The decoded nested sub-IFDs, keyed by tag group. */
 	private array $_subIfds = [];
 
@@ -90,6 +93,13 @@ class Makernote
 
 	/** @var string[] The parse anomalies. */
 	private array $_warnings = [];
+
+	/**
+	 * @var ?TIFFDocument While the note is decoded, the document read last from the file
+	 *   it is of: the one the note was found in, then the reader of each of its
+	 *   directories, which the next is {@see TIFFDocument::countWith() counted with}.
+	 */
+	private ?TIFFDocument $_counted = null;
 
 	/**
 	 * Registers (or unregisters, when null) the subclass decoding a maker.
@@ -133,6 +143,7 @@ class Makernote
 			$exif->getRawTiff() ?? '',
 			$tag->getOffset() ?? 0,
 			$exif->getTiff()->getIsBigEndian(),
+			$exif->getTiff(),
 		);
 	}
 
@@ -144,9 +155,16 @@ class Makernote
 	 *   are then resolved within the note itself).
 	 * @param int $noteOffset The note's offset within the TIFF bytes.
 	 * @param bool $bigEndian The TIFF byte order.
-	 * @return ?self The decoded makernote, or null when unrecognized.
+	 * @param ?TIFFDocument $document The document the note was read with, for its
+	 *   directories to be {@see TIFFDocument::countWith() counted with}: a note is
+	 *   metadata of the file it lies in, and what its directories hold is held beside what
+	 *   that document does.  Null when there is none, and the directories of the note are
+	 *   then counted with one another alone.
+	 * @return ?self The decoded makernote, or null when unrecognized.  One whose
+	 *   directories hold more than may be held beside what was read before them is
+	 *   recognized and not decoded, with a {@see getWarnings() warning} that says so.
 	 */
-	public static function fromNote(string $note, string $make, string $tiffBytes = '', int $noteOffset = 0, bool $bigEndian = true): ?self
+	public static function fromNote(string $note, string $make, string $tiffBytes = '', int $noteOffset = 0, bool $bigEndian = true, ?TIFFDocument $document = null): ?self
 	{
 		[$maker, $variantName, $variant] = static::detect($make, $note);
 		if ($maker === null) {
@@ -159,8 +177,29 @@ class Makernote
 		$parsed->_variant = $variantName;
 		$parsed->_note = $note;
 		$parsed->_tagGroup = $variant['tagGroup'] ?? null;
+		$parsed->_counted = $document;
 		$parsed->parseNote($variant, $note, $tiffBytes, $noteOffset, $bigEndian);
+		$parsed->_counted = null;   // the counts are of the decoding, and nothing is held for them after it
 		return $parsed;
+	}
+
+	/**
+	 * Creates the reader of one of the note's directories.  Each is counted with the
+	 * document read before it -- the one the note was found in, then the reader of the
+	 * directory before -- so that the note has one allowance for everything it holds, and
+	 * that the allowance of the block it lies in: a reader that began its own held a
+	 * directory to the whole of it, and a note of three directories held it three times.
+	 * @param bool $bigEndian Whether the directory is big-endian.
+	 * @return TIFFDocument The reader.
+	 */
+	protected function createReader(bool $bigEndian): TIFFDocument
+	{
+		$reader = new (static::TiffDocumentClass)();
+		$reader->setIsBigEndian($bigEndian);
+		if ($this->_counted !== null) {
+			$reader->countWith($this->_counted);
+		}
+		return $this->_counted = $reader;
 	}
 
 	/**
@@ -247,15 +286,14 @@ class Makernote
 			'II' => false,
 			default => $bigEndian,
 		};
-		$reader = new (static::TiffDocumentClass)();
-		$reader->setIsBigEndian($order);
-
 		if ($variant['embeddedTiffHeader'] ?? false) {
 			// Nikon Type 3: a complete TIFF structure follows the signature.
 			try {
-				$inner = static::TiffDocumentClass::fromString(substr($note, $variant['signatureLength']), []);
+				$inner = static::TiffDocumentClass::fromString(substr($note, $variant['signatureLength']), [], $this->_counted);
 				$inner->setIsBigEndian($inner->getIsBigEndian());
+				$this->_counted = $inner;
 				$this->_ifd = $inner->getIfd(0);
+				$this->_bigEndian = $this->_ifd === null ? null : $inner->getIsBigEndian();
 				$this->_warnings = array_merge($this->_warnings, $inner->getWarnings());
 			} catch (\RuntimeException $e) {
 				$this->_warnings[] = 'embedded TIFF header did not parse: ' . $e->getMessage();
@@ -274,6 +312,7 @@ class Makernote
 			return;
 		}
 
+		$reader = $this->createReader($order);
 		$relative = ($variant['localOffsets'] ?? false) || ($variant['offsetsRelativeToMakernote'] ?? false);
 		if ($relative || $tiffBytes === '') {
 			// Offsets resolve within the note itself.
@@ -283,6 +322,7 @@ class Makernote
 			[$this->_ifd] = $reader->readIfdAt($tiffBytes, $noteOffset + $ifdOffset, 0, $variant['hasNextIfdPointer'] ?? true);
 		}
 		$this->_warnings = array_merge($this->_warnings, $reader->getWarnings());
+		$this->_bigEndian = $this->_ifd === null ? null : $order;
 
 		if (isset($variant['subIfd']) && $this->_ifd !== null) {
 			$this->parseSubIfd($variant['subIfd'], $tiffBytes !== '' && !$relative ? $tiffBytes : $note);
@@ -303,9 +343,9 @@ class Makernote
 		$block = substr($bytes, $tag->getOffset(), $tag->getCount());
 		foreach ($spec['signatures'] as $signature) {
 			if (str_starts_with($block, $signature)) {
-				$reader = new (static::TiffDocumentClass)();
-				$reader->setIsBigEndian(($spec['byteOrder'] ?? 'MM') === 'MM');
+				$reader = $this->createReader(($spec['byteOrder'] ?? 'MM') === 'MM');
 				[$sub] = $reader->readIfdAt($block, $spec['ifdOffset'], 0, $spec['hasNextIfdPointer'] ?? false);
+				$this->_warnings = array_merge($this->_warnings, $reader->getWarnings());
 				if ($sub !== null) {
 					$this->_subIfds[$spec['tagGroup']] = $sub;
 				}
@@ -361,6 +401,18 @@ class Makernote
 	}
 
 	/**
+	 * Tells the byte order the decoded IFD was read in: the one the maker's variant
+	 * forces, the one of the TIFF structure a Nikon note embeds, or else the order of the
+	 * block the note lies in.  Its values are decoded in it, as the values of a block are
+	 * in the block's.
+	 * @return ?bool Whether the IFD is big-endian, or null where none was decoded.
+	 */
+	public function getIsBigEndian(): ?bool
+	{
+		return $this->_bigEndian;
+	}
+
+	/**
 	 * Returns the decoded nested sub-IFDs, keyed by their tag group.
 	 * @return array<string, TIFFIfd> The sub-IFDs.
 	 */
@@ -407,7 +459,7 @@ class Makernote
 		if ($tag === null || $this->_tagGroup === null) {
 			return null;
 		}
-		return MakernoteTags::textValue($tag, $this->_tagGroup);
+		return MakernoteTags::textValue($tag, $this->_tagGroup, $this->_bigEndian);
 	}
 
 	/**
@@ -423,7 +475,7 @@ class Makernote
 		}
 		foreach ($this->_ifd->getTags() as $id => $tag) {
 			$name = MakernoteTags::nameOf($this->_tagGroup, $id) ?? sprintf('Tag 0x%04X', $id);
-			$values[$name] = MakernoteTags::textValue($tag, $this->_tagGroup);
+			$values[$name] = MakernoteTags::textValue($tag, $this->_tagGroup, $this->_bigEndian);
 		}
 		return $values;
 	}
