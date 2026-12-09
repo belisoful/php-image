@@ -5,6 +5,7 @@ use Belisoful\Image\BMFFFile;
 use Belisoful\Image\JXLImage;
 use Belisoful\Image\PrivacyScrubbableInterface;
 use Belisoful\Image\Meta\EXIF;
+use Belisoful\Image\Meta\EXIFAudio;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\IPTCTags;
 use Belisoful\Image\Meta\JFXX;
@@ -35,7 +36,7 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 	public function testEveryCarrierAndContainerImplementsTheContract()
 	{
 		foreach ([EXIF::class, XMP::class, IPTC::class, PhotoshopIRB::class,
-			JPEGImage::class, PNGImage::class, TIFFImage::class, WebPImage::class, GIFImage::class] as $class) {
+			JPEGImage::class, PNGImage::class, TIFFImage::class, WebPImage::class, GIFImage::class, EXIFAudio::class] as $class) {
 			self::assertContains(PrivacyScrubbableInterface::class, class_implements($class), "$class implements PrivacyScrubbableInterface");
 		}
 	}
@@ -547,6 +548,34 @@ class PrivacyScrubTest extends PHPUnit\Framework\TestCase
 				self::assertNull($bmff->getUserDataValue(BMFFFile::KeyEncoder), 'BMFF encoder user data gone');
 			},
 		);
+	}
+
+	/** A movie keeps where it was taken in a track as well, a sample for every moment, and what was said in it in another. */
+	public function testBmffMovieScrubReachesTheTracksThatAreNotItsPicturesOrSound()
+	{
+		$entry = [ContainerFixtures::class, 'sampleEntry'];
+		$movie = ContainerFixtures::movieOfTracks([
+			['vide', $entry('avc1'), ['the frames']],
+			['soun', $entry('mp4a'), ['the sound']],
+			['meta', $entry('gpmd'), ['+34.05-118.24/']],
+			['sbtl', $entry('tx3g'), ['Jane Doe speaks']],
+		]);
+
+		// One flag removes the track of its category, with its samples, and no other.
+		$file = BMFFFile::fromString($movie);
+		self::assertSame(1, $file->clearPrivateData(PrivacyCategory::Location));
+		self::assertStringNotContainsString('+34.05', $file->toBinary());
+		self::assertStringContainsString('Jane Doe speaks', $file->toBinary());
+
+		$file = BMFFFile::fromString($movie);
+		self::assertSame(2, $file->clearPrivateData());
+		$scrubbed = $file->toBinary();
+		self::assertSame(strlen($movie), strlen($scrubbed), 'nothing in the file has moved');
+		self::assertStringNotContainsString('+34.05', $scrubbed);
+		self::assertStringNotContainsString('Jane Doe', $scrubbed);
+		self::assertSame(strpos($movie, 'the framesthe sound'), strpos($scrubbed, 'the framesthe sound'), 'the pictures and the sound are where they were');
+		self::assertSame(2, substr_count($scrubbed, 'trak'));
+		self::assertSame(0, BMFFFile::fromString($scrubbed)->clearPrivateData(), 'the scrub is idempotent');
 	}
 
 	/** A still keeps its EXIF in a `meta` item instead, which the same one call must reach. */

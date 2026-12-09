@@ -16,7 +16,7 @@ class ExtensionUseTest extends PHPUnit\Framework\TestCase
 
 	/**
 	 * The files that may call into each suggested extension, each behind a check of its own:
-	 * `hasIconv()`, `hasZlib()`, `hasDom()`, `function_exists()`, the graphics library that
+	 * `hasIconv()`, `hasZlib()`, `hasDom()`, `hasSimpleXml()`, `function_exists()`, the graphics library that
 	 * was asked for.
 	 */
 	private const Guarded = [
@@ -26,6 +26,7 @@ class ExtensionUseTest extends PHPUnit\Framework\TestCase
 		'intl' => ['Util/MultibyteString.php'],
 		'libxml' => ['Meta/XMP.php'],
 		'dom' => ['Meta/XMP.php'],
+		'simplexml' => ['Meta/XMP.php'],
 		'gd' => ['ImageGraphicsGD.php'],
 		'imagick' => ['ImageGraphicsImagick.php'],
 	];
@@ -38,6 +39,7 @@ class ExtensionUseTest extends PHPUnit\Framework\TestCase
 		'mbstring' => '/^mb_/',
 		'intl' => '/^(transliterator_|grapheme_|normalizer_|intl)/',
 		'libxml' => '/^libxml_/',
+		'simplexml' => '/^simplexml_/',
 		'ctype' => '/^ctype_/',
 	];
 

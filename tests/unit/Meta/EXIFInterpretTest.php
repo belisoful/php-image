@@ -1,5 +1,6 @@
 <?php
 
+use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\EXIFTags;
 use Belisoful\Image\TIFF\TIFFDataType;
 use Belisoful\Image\TIFF\TIFFTag;
@@ -87,6 +88,52 @@ class EXIFInterpretTest extends PHPUnit\Framework\TestCase
 		// Multi-value integers join.
 		$bits = new TIFFTag(258, TIFFDataType::UShort, [8, 8, 8]);
 		self::assertStringContainsString('8, 8, 8', (string) EXIFTags::textValue($bits, EXIFTags::TIFF));
+	}
+
+	public function testUnicodeTextWithNoMarkIsInTheByteOrderOfItsBlock()
+	{
+		TestExtensions::requireIconv();
+		// Exif puts UNICODE text in the byte order of the block.  Read big-endian whatever
+		// the block, a comment of a little-endian block came out as other characters.
+		$found = [];
+		foreach (['big' => true, 'little' => false] as $order => $bigEndian) {
+			$exif = new EXIF();
+			$exif->getTiff()->setIsBigEndian($bigEndian);
+			$exif->setValueByName('UserComment', 'Hi Ü');
+			$round = EXIF::fromSegment($exif->toBinary());
+			$found[$order] = [bin2hex($round->getExifIfd()->getTag(37510)->getValues()), $round->getTextByName('UserComment')];
+		}
+		self::assertSame([
+			'big' => [bin2hex("UNICODE\0\0H\0i\0 \0\xDC"), 'Hi Ü'],
+			'little' => [bin2hex("UNICODE\0H\0i\0 \0\xDC\0"), 'Hi Ü'],
+		], $found);
+
+		// A mark says the order whatever the block's; text read from no block is big-endian.
+		$marked = new TIFFTag(37510, TIFFDataType::Undefined, "UNICODE\0\xFE\xFF\0H\0i");
+		self::assertSame(['Hi', 'Hi', '䠀椀'], [
+			EXIFTags::textValue($marked, EXIFTags::EXIF, false),
+			EXIFTags::decodeCodedString("UNICODE\0\0H\0i"),
+			EXIFTags::decodeCodedString("UNICODE\0H\0i\0", true),
+		]);
+	}
+
+	public function testANumberThatIsNotFiniteIsTextWithoutAWarning()
+	{
+		// From PHP 8.5 a NaN made a string is a warning, which the framework's error
+		// handler turns into an exception: a field stored as a double holding one failed
+		// the file, as a number and as the text of a field of text.
+		set_error_handler(static function (int $severity, string $message): never {
+			throw new \ErrorException($message, 0, $severity);
+		});
+		try {
+			$found = [
+				EXIFTags::textValue(new TIFFTag(282, TIFFDataType::Double, [NAN, INF, -INF, 1.5]), EXIFTags::TIFF),
+				EXIFTags::textValue(new TIFFTag(270, TIFFDataType::Double, [NAN]), EXIFTags::TIFF),
+			];
+		} finally {
+			restore_error_handler();
+		}
+		self::assertSame(["NaN, INF, -INF, 1.5 pixels per 'Resolution Unit'", 'NaN'], $found);
 	}
 
 	public function testFloatTextIsTheShortestDecimalThatReadsBack()
@@ -356,6 +403,17 @@ class EXIFInterpretTest extends PHPUnit\Framework\TestCase
 			} catch (\RuntimeException) {
 			}
 		}
+
+		// The text of a Windows field is UTF-16 and is not written without a conversion:
+		// refused, it is not written empty; read, it is the numbers its bytes are.
+		self::assertSame('', TEXIFTagsWithoutIconv::decodeUtf16String("\0\0"));
+		try {
+			TEXIFTagsWithoutIconv::encodeUtf16String('Hi');
+			self::fail('UTF-16 text must be refused without ext-iconv');
+		} catch (\RuntimeException $e) {
+			self::assertSame('Encoding UTF-16LE text requires the iconv extension.', $e->getMessage());
+		}
+		self::assertNull(TEXIFTagsWithoutIconv::decodeUtf16String("H\0i\0\0\0"));
 	}
 }
 

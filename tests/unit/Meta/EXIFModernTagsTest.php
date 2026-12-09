@@ -57,7 +57,8 @@ class EXIFModernTagsTest extends PHPUnit\Framework\TestCase
 		$reparsed = EXIF::fromSegment($exif->toBinary());
 		self::assertSame('RF50mm F1.8 STM', $reparsed->getValueByName('LensModel'));
 		self::assertSame('+02:00', $reparsed->getValueByName('OffsetTimeOriginal'));
-		self::assertSame(5, $reparsed->getValueByName('GPSHPositioningError'));
+		// A whole number given to a field of rationals is written as the rational it is.
+		self::assertSame([5, 1], $reparsed->getValueByName('GPSHPositioningError'));
 	}
 
 	public function testUtf8FieldTypeRoundTrip()

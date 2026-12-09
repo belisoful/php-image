@@ -19,8 +19,8 @@ class SmallApiTest extends PHPUnit\Framework\TestCase
 		$rowBytes = 8;
 		$data = str_repeat("\xF0", $rowBytes) . str_repeat("\x0F", $rowBytes);
 		$encoded = CCITTFaxCompressor::compress($data, 64, CCITTFaxCompressor::Group4);
-		self::assertSame(bin2hex($data), bin2hex(CCITTFaxCompressor::decompress($encoded, 64, CCITTFaxCompressor::Group4)));
-		self::assertSame(bin2hex(substr($data, 0, $rowBytes)), bin2hex(CCITTFaxCompressor::decompress($encoded, 64, CCITTFaxCompressor::Group4, 1)));
+		self::assertSame(bin2hex($data), bin2hex(CCITTFaxCompressor::decompress($encoded, 0, 64, CCITTFaxCompressor::Group4)));
+		self::assertSame(bin2hex(substr($data, 0, $rowBytes)), bin2hex(CCITTFaxCompressor::decompress($encoded, 0, 64, CCITTFaxCompressor::Group4, 1)));
 
 		$codec = new CCITTFaxCompressor(64, CCITTFaxCompressor::Group3);
 		self::assertSame(64, $codec->getColumns());

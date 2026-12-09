@@ -114,6 +114,21 @@ class CCITTFaxCompressorTest extends PHPUnit\Framework\TestCase
 		new CCITTFaxCompressor(0);
 	}
 
+	public function testDecompressRefusesWhatDecodesPastItsMaximum()
+	{
+		// The compressor contract: a positive maximum bounds the result and more throws;
+		// zero or less is no limit.  Six rows of eight bytes decode to forty-eight.
+		$data = $this->packBits($this->sampleRows(64, 6));
+		$encoded = CCITTFaxCompressor::compress($data, 64);
+		self::assertSame($data, CCITTFaxCompressor::decompress($encoded, 0, 64));
+		self::assertSame($data, CCITTFaxCompressor::decompress($encoded, -1, 64));
+		self::assertSame($data, CCITTFaxCompressor::decompress($encoded, 48, 64));
+		self::assertSame(substr($data, 0, 16), CCITTFaxCompressor::decompress($encoded, 16, 64, CCITTFaxCompressor::Group4, 2), 'a row limit inside the maximum');
+		$this->expectException(\UnexpectedValueException::class);
+		$this->expectExceptionMessage('more than the 47 bytes');
+		CCITTFaxCompressor::decompress($encoded, 47, 64);
+	}
+
 	public function testGroup3TwoDRoundTripAndTagBits()
 	{
 		$codec = new CCITTFaxCompressor(64, CCITTFaxCompressor::Group3TwoD);
@@ -400,7 +415,7 @@ class CCITTFaxCompressorTest extends PHPUnit\Framework\TestCase
 		// the pass alone; then the two codes that end the block.
 		$bits = '0000010' . '1' . '0001' . '000000000001' . '000000000001';
 		$data = implode('', array_map(static fn (string $byte): string => chr(bindec(str_pad($byte, 8, '0'))), str_split($bits, 8)));
-		self::assertSame('0700', bin2hex(CCITTFaxCompressor::decompress($data, 8, CCITTFaxCompressor::Group4)));
+		self::assertSame('0700', bin2hex(CCITTFaxCompressor::decompress($data, 0, 8, CCITTFaxCompressor::Group4)));
 		self::assertSame(strlen($data), CCITTFaxCompressor::measure($data, 8, CCITTFaxCompressor::Group4, 2));
 	}
 
@@ -412,12 +427,12 @@ class CCITTFaxCompressorTest extends PHPUnit\Framework\TestCase
 		// are damage, as they are anywhere.
 		$bytes = static fn (string $bits): string => implode('', array_map(static fn (string $byte): string => chr(bindec(str_pad($byte, 8, '0'))), str_split($bits, 8)));
 		$fill = '001' . str_repeat('0', 15);   // the mode, and fifteen zeros where a white run belongs
-		self::assertSame('', CCITTFaxCompressor::decompress($bytes($fill . '11'), 8, CCITTFaxCompressor::Group4), 'a black run of two after the fill');
+		self::assertSame('', CCITTFaxCompressor::decompress($bytes($fill . '11'), 0, 8, CCITTFaxCompressor::Group4), 'a black run of two after the fill');
 		// A row before it is kept: black from the fifth pixel, as in the test above.
-		self::assertSame('07', bin2hex(CCITTFaxCompressor::decompress($bytes('00000101' . $fill . '11'), 8, CCITTFaxCompressor::Group4)));
+		self::assertSame('07', bin2hex(CCITTFaxCompressor::decompress($bytes('00000101' . $fill . '11'), 0, 8, CCITTFaxCompressor::Group4)));
 		$this->expectException(\UnexpectedValueException::class);
 		$this->expectExceptionMessage('invalid 15-bit code word 0x8');
-		CCITTFaxCompressor::decompress($bytes($fill . '000000000001000'), 8, CCITTFaxCompressor::Group4);
+		CCITTFaxCompressor::decompress($bytes($fill . '000000000001000'), 0, 8, CCITTFaxCompressor::Group4);
 	}
 
 	public function testARowIsPackedWhereverItsLastRunEnds()

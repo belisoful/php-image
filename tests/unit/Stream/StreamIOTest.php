@@ -48,8 +48,15 @@ class StreamIOTest extends PHPUnit\Framework\TestCase
 		$long = str_repeat('x', StreamIO::ReadSize + 10);
 		self::assertSame(StreamIO::ReadSize + 5, strlen(StreamIO::readAll(new TestPsr7Stream($long), StreamIO::ReadSize + 5)));
 
-		// A stream that neither ends nor yields anything is not waited on.
-		self::assertSame('ab', StreamIO::readAll(new TestScriptedStream(['ab', '', 'cd']), 99));
+		// A read that gives nothing is the end only where the stream says it has ended:
+		// one that has nothing yet is read on, and one that never ends is not waited on.
+		self::assertSame('abcd', StreamIO::readAll(new TestScriptedStream(['ab', '', 'cd']), 99));
+		self::assertSame('abcd', StreamIO::readAll(new TestScriptedStream(['ab', '', 'cd'])));
+		$endless = new TestScriptedStream(['ab']);
+		$endless->eofWhenDrained = false;
+		$this->expectException(\RuntimeException::class);
+		$this->expectExceptionMessage('The source stream gave nothing 16 times running and does not say it has ended; it is not waited on.');
+		StreamIO::readAll($endless);
 	}
 
 	public function testReadAllRejectsAnythingElse()
@@ -65,16 +72,11 @@ class StreamIOTest extends PHPUnit\Framework\TestCase
 	 */
 	private function strictly(callable $test): void
 	{
-		set_error_handler(static function (int $level, string $message): bool {
-			if ((error_reporting() & $level) === 0) {
-				return false;   // silenced with @, which such a handler is documented to respect
-			}
-			throw new \ErrorException($message, 0, $level);
-		});
+		TestErrors::throwOnWarnings();
 		try {
 			$test();
 		} finally {
-			restore_error_handler();
+			TestErrors::restore();
 		}
 	}
 

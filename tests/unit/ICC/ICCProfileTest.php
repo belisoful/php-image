@@ -1163,6 +1163,35 @@ class ICCProfileTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], ICCProfile::parse(ICCProfileBuilder::cmykLut())->getUnknownTags());
 	}
 
+	public function testTheTagsAProfilingToolFillsGoByTheirCategory()
+	{
+		// The text a profiling tool is given, and when and on what a profile was made, are
+		// read and kept like the tags that convert colors: each goes by its category, and
+		// the description and the copyright that name the profile stay.
+		$tags = [
+			'desc' => ICCProfileBuilder::descTag('named'),
+			'wtpt' => ICCProfileBuilder::xyzTag(0.9642, 1.0, 0.8249),
+			'cprt' => ICCProfileBuilder::textTag('owned'),
+		];
+		foreach (ICCProfile::PrivacyTags as $signatures) {
+			foreach ($signatures as $signature) {
+				$tags[$signature] = ICCProfileBuilder::textTag("SECRET-$signature");
+			}
+		}
+		$profile = ICCProfile::parse(ICCProfileBuilder::build($tags));
+		$found = [];
+		foreach (array_keys(ICCProfile::PrivacyTags) as $category) {
+			$found[$category] = $profile->getPrivateTags($category);
+		}
+		self::assertSame(ICCProfile::PrivacyTags, $found);
+		self::assertSame([0, 4], [$profile->removePrivateTags(PrivacyCategory::Location), $profile->removePrivateTags(PrivacyCategory::CameraModel)]);
+		self::assertSame([], $profile->getPrivateTags(PrivacyCategory::CameraModel));
+		self::assertSame(7, $profile->removePrivateTags());
+		self::assertSame(['desc', 'wtpt', 'cprt'], $profile->getTagSignatures());
+		self::assertStringNotContainsString('SECRET', $profile->toBinary());
+		self::assertSame(0, $profile->removePrivateTags(), 'and a second pass finds nothing');
+	}
+
 	public function testBytesOfAProfileThatNoTagHoldsAreCountedAndNotWritten()
 	{
 		// Between the tag table and the tags, between two tags, after the last, and where

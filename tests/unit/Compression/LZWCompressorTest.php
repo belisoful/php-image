@@ -126,6 +126,22 @@ class LZWCompressorTest extends PHPUnit\Framework\TestCase
 		return $bits > 0 ? $out . chr(($buffer << (8 - $bits)) & 0xFF) : $out;
 	}
 
+	public function testDecompressRefusesWhatDecodesPastItsMaximum()
+	{
+		// The compressor contract: a positive maximum bounds the result and more throws;
+		// zero or less is no limit.  A length a format states is decompressUpTo()'s, which cuts.
+		$text = str_repeat('TOBEORNOT', 50);
+		$data = LZWCompressor::compress($text);
+		self::assertSame($text, LZWCompressor::decompress($data));
+		self::assertSame($text, LZWCompressor::decompress($data, -1));
+		self::assertSame($text, LZWCompressor::decompress($data, strlen($text)));
+		self::assertSame('TOBEO', LZWCompressor::decompressUpTo($data, 5));
+		self::assertSame('', LZWCompressor::decompressUpTo($data, -1));
+		$this->expectException(\UnexpectedValueException::class);
+		$this->expectExceptionMessage('LZW data decodes to more than the 449 bytes it may.');
+		LZWCompressor::decompress($data, strlen($text) - 1);
+	}
+
 	public function testMeasureFindsWhereTheDecodingOfALengthStops()
 	{
 		// What a strip holds after the codes its rows are decoded from is read by no
@@ -141,7 +157,7 @@ class LZWCompressorTest extends PHPUnit\Framework\TestCase
 		// decode to what was asked for.
 		$used = LZWCompressor::measure($data, 5);
 		self::assertLessThan(strlen($data), $used);
-		self::assertSame('TOBEO', LZWCompressor::decompress(substr($data, 0, $used), 5));
+		self::assertSame('TOBEO', LZWCompressor::decompressUpTo(substr($data, 0, $used), 5));
 		self::assertSame(0, LZWCompressor::measure($data, 0), 'nothing asked for uses nothing');
 
 		// With no code to end it, the data is used to the code that completes the length.

@@ -19,6 +19,17 @@ class TestExtensions
 		}
 	}
 
+	/**
+	 * Skips the running test unless ext-intl is loaded: the full Unicode case mapping
+	 * without mbstring, and the ICU transliterators, are its.
+	 */
+	public static function requireIntl(): void
+	{
+		if (!extension_loaded('intl')) {
+			\PHPUnit\Framework\Assert::markTestSkipped('ext-intl is not loaded.');
+		}
+	}
+
 	/** Skips the running test unless the zlib functions are there. */
 	public static function requireZlib(): void
 	{

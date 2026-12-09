@@ -109,13 +109,16 @@ class TIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 	 * @param string $data The strip bytes, whose length sets the width.
 	 * @param array $extra Tags to add or override, id => [type, values].
 	 * @param bool $bigEndian The document byte order.
+	 * @param bool $statedRange Whether floating-point samples are shown from the range the file states.
 	 * @return false|string The grey levels as hex, or false when the raster is refused.
 	 */
-	private function greyRow(int $bits, string $data, array $extra = [], bool $bigEndian = true): false|string
+	private function greyRow(int $bits, string $data, array $extra = [], bool $bigEndian = true, bool $statedRange = false): false|string
 	{
 		$width = intdiv(strlen($data) * 8, $bits);
 		$tags = $extra + $this->baseTags($width, 1, TIFFRaster::BlackIsZero, [$bits], 1);
-		$image = TIFFImage::fromString($this->buildTiff($tags, 273, [$data], 279, $bigEndian))->getImage();
+		$tiff = TIFFImage::fromString($this->buildTiff($tags, 273, [$data], 279, $bigEndian));
+		$tiff->setStatedFloatRange($statedRange);
+		$image = $tiff->getImage();
 		if ($image === false) {
 			return false;
 		}
@@ -563,6 +566,12 @@ class TIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 		$tags = $subsampled([0, 2]);
 		self::assertFalse(TIFFImage::fromString($this->buildTiff($tags, 273, [$unit], 279))->getImage());
 
+		// A factor the format does not have: one, two and four are all there are.
+		self::assertSame([1, 2, 4], TIFFRaster::SubsamplingFactors);
+		foreach ([[3, 2], [2, 3], [8, 1], [2, 65535]] as $factors) {
+			self::assertFalse(TIFFImage::fromString($this->buildTiff($subsampled($factors), 273, [$unit], 279))->getImage(), implode(' by ', $factors));
+		}
+
 		// A compression the subsampled path does not decode.
 		$tags = $subsampled([2, 2], [259 => [TIFFDataType::UShort, [TIFFImage::CompressionGroup3]]]);
 		self::assertFalse(TIFFImage::fromString($this->buildTiff($tags, 273, [$unit], 279))->getImage());
@@ -667,13 +676,13 @@ class TIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 			340 => [TIFFDataType::Double, [0.0]],
 			341 => [TIFFDataType::Double, [2 ** -14]],
 		];
-		self::assertSame('0080', $this->greyRow(16, pack('n*', 0x0000, 0x0200), $range));
+		self::assertSame('0080', $this->greyRow(16, pack('n*', 0x0000, 0x0200), $range, true, true));
 	}
 
-	public function testFloatRangeComesFromSMinAndSMaxSampleValue()
+	public function testAStatedFloatRangeIsReadWhereTheCallerAsksForIt()
 	{
 		TestGraphics::requireLibrary();
-		$rgb = function (array $pixel, array $extra, bool $planar = false): string {
+		$rgb = function (array $pixel, array $extra, bool $planar = false, bool $statedRange = true): string {
 			$tags = $extra + $this->baseTags(1, 1, TIFFRaster::Rgb, [32, 32, 32], 3);
 			$tags[339] = [TIFFDataType::UShort, [3, 3, 3]];
 			$blocks = [pack('G*', ...$pixel)];
@@ -681,8 +690,26 @@ class TIFFRasterFormsTest extends PHPUnit\Framework\TestCase
 				$tags[284] = [TIFFDataType::UShort, [2]];
 				$blocks = array_map(fn ($value) => pack('G', $value), $pixel);
 			}
-			return bin2hex(ImageGraphics::rgbPixels(TIFFImage::fromString($this->buildTiff($tags, 273, $blocks, 279))->getImage()));
+			$tiff = TIFFImage::fromString($this->buildTiff($tags, 273, $blocks, 279));
+			self::assertFalse($tiff->getStatedFloatRange());
+			$tiff->setStatedFloatRange($statedRange);
+			return bin2hex(ImageGraphics::rgbPixels($tiff->getImage()));
 		};
+
+		// ImageMagick states the least and the greatest sample in units of its own: a
+		// picture whose brightest sample is 0.6 states 39321.  Read as the range, that was
+		// a picture every other reader shows, shown nearly black; by default it is not read.
+		$magick = [340 => [TIFFDataType::Float, [0.0, 0.0, 0.0]], 341 => [TIFFDataType::Float, [39321.0, 39321.0, 39321.0]]];
+		self::assertSame('99ff00', $rgb([0.6, 1.0, 0.0], $magick, false, false));
+		self::assertSame('000000', $rgb([0.6, 1.0, 0.0], $magick));
+
+		// Asked for, each value is the number it is, in whatever type it is stored.
+		$whole = [340 => [TIFFDataType::UShort, [0]], 341 => [TIFFDataType::UShort, [2]]];
+		self::assertSame('8000ff', $rgb([1.0, 0.0, 2.0], $whole));
+		// A rational of no denominator is zero, which leaves the second sample an empty
+		// range, and the default stands in for it; the third is scaled as the first is.
+		$fractions = [340 => [TIFFDataType::SRational, [[-1, 2], [0, 1]]], 341 => [TIFFDataType::URational, [[1, 2], [3, 0]]]];
+		self::assertSame('80ffff', $rgb([0.0, 1.0, 0.5], $fractions));
 		$perSample = [
 			340 => [TIFFDataType::Double, [0.0, 0.0, -10.0]],
 			341 => [TIFFDataType::Double, [100.0, 1.0, 10.0]],

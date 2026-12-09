@@ -15,13 +15,13 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		// The classic 1x1 GIF image block at minimum code size 2: Clear (4), pixel 0, EOI (5)
 		// packed least-significant-bit first over 3-bit codes is exactly 44 01.
 		self::assertSame("\x44\x01", GIFLZWCompressor::compress("\x00", 2));
-		self::assertSame("\x00", GIFLZWCompressor::decompress("\x44\x01", 2));
+		self::assertSame("\x00", GIFLZWCompressor::decompress("\x44\x01", 0, 2));
 	}
 
 	public function testEmptyRoundTrips()
 	{
-		self::assertSame('', GIFLZWCompressor::decompress(GIFLZWCompressor::compress('', 2), 2));
-		self::assertSame('', GIFLZWCompressor::decompress(GIFLZWCompressor::compress('', 8), 8));
+		self::assertSame('', GIFLZWCompressor::decompress(GIFLZWCompressor::compress('', 2), 0, 2));
+		self::assertSame('', GIFLZWCompressor::decompress(GIFLZWCompressor::compress('', 8), 0, 8));
 	}
 
 	public function testEmptyDataEndingOnAByteBoundaryPadsNothing()
@@ -31,11 +31,11 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		// least-significant-bit first) filling exactly one byte, with no partial byte to
 		// flush behind them.
 		self::assertSame("\x98", GIFLZWCompressor::compress('', 3));
-		self::assertSame('', GIFLZWCompressor::decompress("\x98", 3));
+		self::assertSame('', GIFLZWCompressor::decompress("\x98", 0, 3));
 
 		// The same at minimum code size 7, where the two codes are whole bytes each.
 		self::assertSame("\x80\x81", GIFLZWCompressor::compress('', 7));
-		self::assertSame('', GIFLZWCompressor::decompress("\x80\x81", 7));
+		self::assertSame('', GIFLZWCompressor::decompress("\x80\x81", 0, 7));
 
 		// A code size whose two codes do not fill whole bytes still flushes the remainder:
 		// at 2, Clear (4) and EOI (5) are six bits and the output is a padded byte longer.
@@ -51,9 +51,25 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 				$data .= chr(($i * 31 + ($i >> 3)) % $symbols);   // varied enough to fill and clear the dictionary
 			}
 			$encoded = GIFLZWCompressor::compress($data, $mcs);
-			self::assertSame($data, GIFLZWCompressor::decompress($encoded, $mcs), "mcs={$mcs}");
+			self::assertSame($data, GIFLZWCompressor::decompress($encoded, 0, $mcs), "mcs={$mcs}");
 			self::assertLessThan(strlen($data), strlen($encoded), "mcs={$mcs} compresses");
 		}
+	}
+
+	public function testDecompressRefusesWhatDecodesPastItsMaximum()
+	{
+		// The compressor contract: a positive maximum bounds the result and more throws;
+		// zero or less is no limit.  A frame's pixel count is decompressUpTo()'s, which cuts.
+		$pixels = str_repeat("\x00\x01\x02\x03", 100);
+		$data = GIFLZWCompressor::compress($pixels, 2);
+		self::assertSame($pixels, GIFLZWCompressor::decompress($data, 0, 2));
+		self::assertSame($pixels, GIFLZWCompressor::decompress($data, -1, 2));
+		self::assertSame($pixels, GIFLZWCompressor::decompress($data, 400, 2));
+		self::assertSame("\x00\x01\x02", GIFLZWCompressor::decompressUpTo($data, 3, 2));
+		self::assertSame('', GIFLZWCompressor::decompressUpTo($data, -1, 2));
+		$this->expectException(\UnexpectedValueException::class);
+		$this->expectExceptionMessage('GIF LZW data decodes to more than the 399 bytes it may.');
+		GIFLZWCompressor::decompress($data, 399, 2);
 	}
 
 	public function testMissingEndOfInformationDecodesTolerantly()
@@ -63,7 +79,7 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		// Some encoders rely on the sub-block framing alone; padding after the last full code
 		// must not corrupt the decode when EOI is absent.
 		$truncated = substr($encoded, 0, -1);
-		$decoded = GIFLZWCompressor::decompress($truncated, 2);
+		$decoded = GIFLZWCompressor::decompress($truncated, 0, 2);
 		self::assertSame(substr($data, 0, strlen($decoded)), $decoded, 'A stream cut before EOI decodes its complete codes.');
 		self::assertGreaterThan(0, strlen($decoded));
 	}
@@ -96,7 +112,7 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		// Clear (4) then 7 at width 3: 7 is beyond the dictionary (next is 6) and not the KwKwK code.
 		// LSB-first: bits 001|111 -> byte 0b00111100 = 0x3C.
 		$this->expectException(\RuntimeException::class);
-		GIFLZWCompressor::decompress("\x3C", 2);
+		GIFLZWCompressor::decompress("\x3C", 0, 2);
 	}
 
 	public function testCorruptCodeAfterAFirstSymbolThrows()
@@ -105,7 +121,7 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		// beyond the dictionary (next is 6) and is not the encoder's just-added entry.
 		// LSB-first: 4, 0, 7 over 3-bit codes pack to C4 01.
 		try {
-			GIFLZWCompressor::decompress("\xC4\x01", 2);
+			GIFLZWCompressor::decompress("\xC4\x01", 0, 2);
 			self::fail('A code beyond the dictionary is rejected.');
 		} catch (\RuntimeException $e) {
 			self::assertInstanceOf(\UnexpectedValueException::class, $e);
@@ -136,7 +152,7 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 				$want .= chr(imagecolorat($im, $x, $y));
 			}
 		}
-		self::assertSame($want, GIFLZWCompressor::decompress($lzw, $mcs), 'The codec decodes a real GD-encoded image.');
+		self::assertSame($want, GIFLZWCompressor::decompress($lzw, 0, $mcs), 'The codec decodes a real GD-encoded image.');
 	}
 
 	public function testGdDecodesOurEncoding()
@@ -223,7 +239,7 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		// Clear (2), 0, 1, then 1, 0 and the end code a bit wider: the first free code is
 		// 4, which the two-bit width cannot hold, and GD reads wider once it is assigned.
 		$data = $this->pack([[2, 2], [0, 2], [1, 2], [1, 3], [0, 3], [3, 3]]);
-		self::assertSame("\x00\x01\x01\x00", GIFLZWCompressor::decompress($data, 1));
+		self::assertSame("\x00\x01\x01\x00", GIFLZWCompressor::decompress($data, 0, 1));
 		self::assertSame($data, $this->sizeOneData("\x00\x01\x01\x00", false));
 
 		// Long enough for the width to grow again, and again.
@@ -231,12 +247,12 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		for ($i = 0; $i < 300; $i++) {
 			$pixels .= chr((($i * 5) >> 1) & 1);
 		}
-		self::assertSame($pixels, GIFLZWCompressor::decompress($this->sizeOneData($pixels, false), 1));
+		self::assertSame($pixels, GIFLZWCompressor::decompress($this->sizeOneData($pixels, false), 0, 1));
 
 		// It is read, and never written: the format has no code size under 2.
 		self::assertSame(1, GIFLZWCompressor::MinReadCodeSize);
 		try {
-			GIFLZWCompressor::decompress("\x00", 0);
+			GIFLZWCompressor::decompress("\x00", 0, 0);
 			self::fail('a minimum code size of 0 was read');
 		} catch (\UnexpectedValueException $e) {
 			self::assertSame("GIF LZW minimum code size '0' must be between 1 and 8.", $e->getMessage());
@@ -272,10 +288,10 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 				$encoded = GIFLZWCompressor::compress($pixels, $size);
 				self::assertSame(
 					[strlen($encoded), '', strlen($encoded) + 1, $n],
-					GIFLZWCompressor::measure($encoded . "\xFF", $size),
+					self::measured($encoded . "\xFF", $size),
 					"size={$size} n={$n}"
 				);
-				self::assertSame($pixels, GIFLZWCompressor::decompress($encoded . "\xFF", $size), "size={$size} n={$n}");
+				self::assertSame($pixels, GIFLZWCompressor::decompress($encoded . "\xFF", 0, $size), "size={$size} n={$n}");
 			}
 		}
 	}
@@ -283,6 +299,16 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 	//
 	// ─── Where the picture ends in its data ──────────────────────────────────
 	//
+
+	/**
+	 * Measures data, and answers where the picture ends in it without the indexes it uses.
+	 * @param mixed ...$arguments What {@see GIFLZWCompressor::measure()} is given.
+	 * @return array<int, int|string> The first four things it answers.
+	 */
+	private static function measured(mixed ...$arguments): array
+	{
+		return array_slice(GIFLZWCompressor::measure(...$arguments), 0, 4);
+	}
 
 	public function testMeasureFindsTheEndCodeInDataHeldInPieces()
 	{
@@ -294,8 +320,8 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		$length = strlen($encoded);
 
 		// Data that ends itself, and nothing after it.
-		self::assertSame([$length, '', $length, 5000], GIFLZWCompressor::measure($encoded));
-		self::assertSame([$length, '', $length, 5000], GIFLZWCompressor::measure($encoded, 8, 5000));
+		self::assertSame([$length, '', $length, 5000], self::measured($encoded));
+		self::assertSame([$length, '', $length, 5000], self::measured($encoded, 8, 5000));
 
 		// The same with bytes after the end code, whole or in pieces of any length: the
 		// pieces after the end are counted and not read.
@@ -303,17 +329,17 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		foreach ([1, 2, 7, 255] as $piece) {
 			self::assertSame(
 				[$length, '', $length + strlen($tail), 5000],
-				GIFLZWCompressor::measure(str_split($encoded . $tail, $piece), 8, 5000),
+				self::measured(str_split($encoded . $tail, $piece), 8, 5000),
 				"pieces of {$piece}"
 			);
 		}
 
 		// Data that runs out with no end code holds nothing after its picture.
 		$short = substr($encoded, 0, 100);
-		[$keep, $end, $total] = GIFLZWCompressor::measure($short);
+		[$keep, $end, $total] = self::measured($short);
 		self::assertSame([100, '', 100], [$keep, $end, $total]);
-		self::assertSame([0, '', 0, 0], GIFLZWCompressor::measure(''));
-		self::assertSame([0, '', 0, 0], GIFLZWCompressor::measure([]));
+		self::assertSame([0, '', 0, 0], self::measured(''));
+		self::assertSame([0, '', 0, 0], self::measured([]));
 	}
 
 	public function testMeasureCutsDataThatGoesOnPastItsPixels()
@@ -326,37 +352,37 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 
 		// A frame of fewer pixels than the data decodes to: a decoder stops at its last
 		// pixel, and the data is cut at the code after it and given an end code there.
-		self::assertLessThan(strlen($encoded) - 100, GIFLZWCompressor::measure($encoded, 4, 500)[0]);
+		self::assertLessThan(strlen($encoded) - 100, self::measured($encoded, 4, 500)[0]);
 		foreach ([1, 2, 17, 500, 2999] as $limit) {
 			foreach ([1, 3, 4096] as $piece) {
-				[$keep, $end, $total, $decoded] = GIFLZWCompressor::measure(str_split($encoded, $piece), 4, $limit);
+				[$keep, $end, $total, $decoded] = self::measured(str_split($encoded, $piece), 4, $limit);
 				$cut = substr($encoded, 0, $keep) . $end;
 				self::assertSame(strlen($encoded), $total);
 				self::assertGreaterThanOrEqual($limit, $decoded);
 				self::assertLessThanOrEqual(strlen($encoded), strlen($cut), "limit={$limit}");
-				self::assertSame(substr($pixels, 0, $limit), GIFLZWCompressor::decompress($cut, 4, $limit), "limit={$limit}");
-				self::assertSame(substr($pixels, 0, $decoded), GIFLZWCompressor::decompress($cut, 4), "limit={$limit}");
+				self::assertSame(substr($pixels, 0, $limit), GIFLZWCompressor::decompressUpTo($cut, $limit, 4), "limit={$limit}");
+				self::assertSame(substr($pixels, 0, $decoded), GIFLZWCompressor::decompress($cut, 0, 4), "limit={$limit}");
 				// Cut once, it ends itself: there is nothing to cut a second time.
-				self::assertSame([strlen($cut), '', strlen($cut), $decoded], GIFLZWCompressor::measure($cut, 4, $limit));
+				self::assertSame([strlen($cut), '', strlen($cut), $decoded], self::measured($cut, 4, $limit));
 			}
 		}
 
 		// A frame of no pixels has no code of its own: the clear code and the end code
 		// are all that is its data's.
-		self::assertSame([1, '', 2, 0], GIFLZWCompressor::measure("\x2C\xFF", 2, 0));   // clear, end
-		self::assertSame([0, "\x05", 2, 0], GIFLZWCompressor::measure("\x04\xFF", 2, 0));   // pixel 0 at once
+		self::assertSame([1, '', 2, 0], self::measured("\x2C\xFF", 2, 0));   // clear, end
+		self::assertSame([0, "\x05", 2, 0], self::measured("\x04\xFF", 2, 0));   // pixel 0 at once
 	}
 
 	public function testMeasureKeepsClearCodesBeforeAnEndCodeAndCutsThemBeforeAnythingElse()
 	{
 		// Clear, pixel 0, clear, clear, end: an encoder may clear before it ends.
 		$data = $this->pack([[4, 3], [0, 3], [4, 3], [4, 3], [5, 3]]);
-		self::assertSame([2, '', 3, 1], GIFLZWCompressor::measure($data . "\xAA", 2, 1));
+		self::assertSame([2, '', 3, 1], self::measured($data . "\xAA", 2, 1));
 
 		// Clear, pixel 0, clear, clear, pixel 1: the picture ended before the first of the
 		// clear codes that follow its last pixel, whatever comes after them.
 		$data = $this->pack([[4, 3], [0, 3], [4, 3], [4, 3], [1, 3], [5, 3]]);
-		[$keep, $end, $total, $decoded] = GIFLZWCompressor::measure($data, 2, 1);
+		[$keep, $end, $total, $decoded] = self::measured($data, 2, 1);
 		self::assertSame([0, 3, 1], [$keep, $total, $decoded]);
 		self::assertSame($this->pack([[4, 3], [0, 3], [5, 3]]), substr($data, 0, $keep) . $end);
 	}
@@ -364,27 +390,27 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 	public function testMeasureCutsDataAtACodeNoDictionaryHolds()
 	{
 		// Clear (4) then 7: the dictionary extends to 5, and 6 would be the next entry.
-		self::assertSame([0, "\x2C", 2, 0], GIFLZWCompressor::measure("\x3C\xAA", 2));
+		self::assertSame([0, "\x2C", 2, 0], self::measured("\x3C\xAA", 2));
 		// Clear then 6: the entry an encoder has just added, when it has added none.
-		self::assertSame([0, "\x2C", 1, 0], GIFLZWCompressor::measure("\x34", 2));
+		self::assertSame([0, "\x2C", 1, 0], self::measured("\x34", 2));
 
 		// Clear, 0, 0, then 6, the entry just added (two pixels), then 9, which is none:
 		// what comes before it is kept to the bit, and ended there.
 		$data = $this->pack([[4, 3], [0, 3], [0, 3], [6, 3], [9, 4], [5, 4]]);
-		[$keep, $end, $total, $decoded] = GIFLZWCompressor::measure($data, 2);
+		[$keep, $end, $total, $decoded] = self::measured($data, 2);
 		self::assertSame([strlen($data), 4], [$total, $decoded]);
 		$cut = substr($data, 0, $keep) . $end;
 		self::assertSame($this->pack([[4, 3], [0, 3], [0, 3], [6, 3], [5, 4]]), $cut);
-		self::assertSame("\x00\x00\x00\x00", GIFLZWCompressor::decompress($cut, 2));
+		self::assertSame("\x00\x00\x00\x00", GIFLZWCompressor::decompress($cut, 0, 2));
 
 		// The cut may fall in a piece before the one the code was found in.
 		foreach ([1, 2] as $piece) {
-			self::assertSame([$keep, $end, $total, $decoded], GIFLZWCompressor::measure(str_split($data, $piece), 2));
+			self::assertSame([$keep, $end, $total, $decoded], self::measured(str_split($data, $piece), 2));
 		}
 
 		// A cut on a byte boundary takes nothing of the byte after it: two four-bit codes,
 		// clear (8) and pixel 0, then 15.
-		self::assertSame([1, "\x09", 2, 1], GIFLZWCompressor::measure("\x08\x0F", 3));
+		self::assertSame([1, "\x09", 2, 1], self::measured("\x08\x0F", 3));
 	}
 
 	public function testMeasureWalksAFullDictionaryAndEveryWidth()
@@ -397,7 +423,7 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 			$pixels .= chr(mt_rand(0, 255));
 		}
 		$encoded = GIFLZWCompressor::compress($pixels, 8);
-		self::assertSame([strlen($encoded), '', strlen($encoded) + 3, 40000], GIFLZWCompressor::measure($encoded . 'end', 8, 40000));
+		self::assertSame([strlen($encoded), '', strlen($encoded) + 3, 40000], self::measured($encoded . 'end', 8, 40000));
 
 		// A decoder that meets no clear code goes on with the dictionary it has: codes of
 		// one pixel each, five thousand of them, fill it and are read to the last.
@@ -411,8 +437,33 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		}
 		$codes[] = [257, 12];
 		$data = $this->pack($codes);
-		self::assertSame([strlen($data), '', strlen($data) + 1, 5000], GIFLZWCompressor::measure($data . '!', 8));
-		self::assertSame(5000, strlen(GIFLZWCompressor::decompress($data, 8)));
+		self::assertSame([strlen($data), '', strlen($data) + 1, 5000], self::measured($data . '!', 8));
+		self::assertSame(5000, strlen(GIFLZWCompressor::decompress($data, 0, 8)));
+	}
+
+	public function testMeasureNamesTheIndexesThePictureIsDrawnIn()
+	{
+		// Every index a code decodes to is the first of a code decoded at or before it, so
+		// the first indexes of the codes are the colors of the picture: the same set the
+		// pixels decode to, runs (a code its encoder had just added) and a full dictionary
+		// among them, and only the pixels the frame has.
+		$wrong = [];
+		foreach ([2 => 300, 4 => 3000, 8 => 9000] as $size => $count) {
+			$pixels = '';
+			for ($i = 0; $i < $count; $i++) {
+				$pixels .= chr(intdiv($i, 7) % 3 === 0 ? 1 : (($i * $i + 3 * $i) % ((1 << $size) - 1)) & ~1);
+			}
+			$encoded = GIFLZWCompressor::compress($pixels, $size);
+			foreach ([$count, intdiv($count, 3), 1] as $limit) {
+				$expected = array_keys(count_chars(substr($pixels, 0, $limit), 1));
+				if (GIFLZWCompressor::measure(str_split($encoded, 255), $size, $limit)[4] !== $expected) {
+					$wrong[] = "size $size, $limit pixels";
+				}
+			}
+		}
+		self::assertSame([], $wrong);
+		self::assertSame([], GIFLZWCompressor::measure(GIFLZWCompressor::compress('', 2), 2)[4]);
+		self::assertSame([3], GIFLZWCompressor::measure(GIFLZWCompressor::compress(str_repeat("\x03", 40), 2), 2)[4]);
 	}
 
 	public function testMeasureReadsAMinimumCodeSizeOfOneEitherWay()
@@ -426,11 +477,11 @@ class GIFLZWCompressorTest extends PHPUnit\Framework\TestCase
 		self::assertNotSame($gd, $giflib);
 
 		// Each is read to its end code by the reading it was written for,
-		self::assertSame([strlen($gd), '', strlen($gd) + 4, 200], GIFLZWCompressor::measure($gd . 'tail', 1, 200));
-		self::assertSame([strlen($giflib), '', strlen($giflib) + 4, 200], GIFLZWCompressor::measure($giflib . 'tail', 1, 200, true));
+		self::assertSame([strlen($gd), '', strlen($gd) + 4, 200], self::measured($gd . 'tail', 1, 200));
+		self::assertSame([strlen($giflib), '', strlen($giflib) + 4, 200], self::measured($giflib . 'tail', 1, 200, true));
 		// and by the other is another picture, which does not come to that end.
-		self::assertNotSame([strlen($giflib), ''], array_slice(GIFLZWCompressor::measure($giflib . 'tail', 1, 200), 0, 2));
-		self::assertNotSame([strlen($gd), ''], array_slice(GIFLZWCompressor::measure($gd . 'tail', 1, 200, true), 0, 2));
+		self::assertNotSame([strlen($giflib), ''], array_slice(self::measured($giflib . 'tail', 1, 200), 0, 2));
+		self::assertNotSame([strlen($gd), ''], array_slice(self::measured($gd . 'tail', 1, 200, true), 0, 2));
 
 		// At every other code size the two readings are one.
 		$encoded = GIFLZWCompressor::compress($pixels, 2);

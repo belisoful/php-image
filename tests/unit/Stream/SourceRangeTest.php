@@ -95,7 +95,10 @@ class SourceRangeTest extends PHPUnit\Framework\TestCase
 		$target = TestIOHelper::memoryResource();
 		self::assertSame($length, $range->writeTo($target));
 		rewind($target);
-		self::assertSame('aaaaa' . str_repeat("\0", $length - 10) . 'aaaaa', stream_get_contents($target));
+		// Compared whole and asserted as one answer: PHPUnit writes out every value an
+		// assertion is given, a passing one too, and two megabytes of zeros are eight
+		// written out, which took a coverage run past its memory limit.
+		self::assertTrue(stream_get_contents($target) === 'aaaaa' . str_repeat("\0", $length - 10) . 'aaaaa', 'the run of zeros is written whole');
 		fclose($source);
 		fclose($target);
 	}

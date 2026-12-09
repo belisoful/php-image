@@ -30,18 +30,27 @@ class SetterArgumentsTest extends PHPUnit\Framework\TestCase
 {
 	protected function setUp(): void
 	{
-		set_error_handler(static function (int $level, string $message): bool {
-			if ((error_reporting() & $level) === 0) {
-				return false;
-			}
-			throw new \ErrorException($message, 0, $level);
-		});
+		TestErrors::throwOnWarnings();
 	}
 
 	protected function tearDown(): void
 	{
-		restore_error_handler();
+		TestErrors::restore();
 		ImageGraphics::setMaxDecodedPixels(null);
+	}
+
+	public function testAWarningThatIsNotSilencedIsThrownInsideATest()
+	{
+		// PHPUnit lowers the error level while a test runs, and a handler that asked it
+		// whether a warning was silenced was told so of every one: the tests here passed
+		// whatever the library raised.
+		@trigger_error('silenced', E_USER_WARNING);
+		try {
+			trigger_error('raised', E_USER_WARNING);
+			self::fail('a warning was not thrown');
+		} catch (\ErrorException $e) {
+			self::assertSame('raised', $e->getMessage());
+		}
 	}
 
 	private static function jpeg(): string
@@ -55,6 +64,11 @@ class SetterArgumentsTest extends PHPUnit\Framework\TestCase
 	{
 		return 'GIF89a' . pack('vvCCC', 1, 1, 0x80, 0, 0) . "\0\0\0\xFF\xFF\xFF"
 			. "!\xF9\x04\x00\x05\x00\x00\x00" . ',' . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02\x02\x44\x01\x00" . ';';
+	}
+
+	private static function pngChunk(string $type, string $data): string
+	{
+		return pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data));
 	}
 
 	private static function picture(int $red = 200): \GdImage
@@ -186,6 +200,78 @@ class SetterArgumentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame([3, 65535], [$png->getFrameCount(), $png->getApngFrames()[2]->getDelayNum()]);
 	}
 
+	public function testANumberAFieldCannotHoldIsRefusedAndNeverWrapped()
+	{
+		// Masked to its field, a loop count of 65,536 was written as 0, which loops forever,
+		// and a play count of 2^32 the same.  Each field takes zero to the most its bytes hold.
+		$gif = GIFImage::fromString(self::gif());
+		$frame = $gif->getFrame(0);
+		$extension = GIFExtension::comment('text');
+		$apng = new APNGFrame();
+		$png = PNGImage::fromString("\x89PNG\r\n\x1A\n" . self::pngChunk('IHDR', pack('NNCCCCC', 1, 1, 8, 0, 0, 0, 0))
+			. self::pngChunk('acTL', pack('NN', 1, 3)) . self::pngChunk('fcTL', pack('NNNNNnnCC', 0, 1, 1, 0, 0, 1, 10, 0, 0))
+			. self::pngChunk('IDAT', "\x78\x9c\x63\x60\x00\x00\x00\x02\x00\x01") . self::pngChunk('IEND', ''));
+		$calls = [
+			[fn (int $v) => $gif->setLoopCount($v), 0xFFFF], [fn (int $v) => $gif->setScreenSize($v, 1), 0xFFFF],
+			[fn (int $v) => $gif->setScreenSize(1, $v), 0xFFFF], [fn (int $v) => $gif->setColorResolution($v), 7],
+			[fn (int $v) => $gif->setBackgroundIndex($v), 0xFF], [fn (int $v) => $gif->setAspectRatio($v), 0xFF],
+			[fn (int $v) => $frame->setLeft($v), 0xFFFF], [fn (int $v) => $frame->setTop($v), 0xFFFF],
+			[fn (int $v) => $frame->setWidth($v), 0xFFFF], [fn (int $v) => $frame->setHeight($v), 0xFFFF],
+			[fn (int $v) => $frame->setDelayTime($v), 0xFFFF], [fn (int $v) => $frame->setDescriptorSpare($v), 0x1F],
+			[fn (int $v) => $frame->setGraphicControlReserved($v), 7], [fn (int $v) => $extension->setLabel($v), 0xFF],
+			[fn (int $v) => new GIFExtension($v), 0xFF],
+			[fn (int $v) => $png->setPlayCount($v), 0x7FFFFFFF], [fn (int $v) => $apng->setWidth($v), 0x7FFFFFFF],
+			[fn (int $v) => $apng->setHeight($v), 0x7FFFFFFF], [fn (int $v) => $apng->setXOffset($v), 0x7FFFFFFF],
+			[fn (int $v) => $apng->setYOffset($v), 0x7FFFFFFF], [fn (int $v) => $apng->setDelayNum($v), 0xFFFF],
+			[fn (int $v) => $apng->setDelayDen($v), 0xFFFF], [fn (int $v) => $apng->setDisposeOp($v), 0xFF],
+			[fn (int $v) => $apng->setBlendOp($v), 0xFF],
+		];
+		$gifBefore = $gif->toBinary();
+		$pngBefore = $png->toBinary();
+		$refused = [];
+		foreach ($calls as [$call, $max]) {
+			$refused[] = self::refusal(fn () => $call($max + 1));
+			$refused[] = self::refusal(fn () => $call(-1));
+		}
+		self::assertSame([\InvalidArgumentException::class], array_values(array_unique($refused)));
+		self::assertSame([$gifBefore, $pngBefore], [$gif->toBinary(), $png->toBinary()], 'nothing refused was written');
+		self::assertSame([3, 0, 0, 0], [$png->getPlayCount(), $apng->getWidth(), $apng->getDelayNum(), $apng->getBlendOp()]);
+
+		// An animation is not written with a play count or a canvas its four bytes cannot hold.
+		$small = new APNGFrame();
+		$small->setWidth(1);
+		$small->setHeight(1);
+		$far = clone $small;
+		$far->setXOffset(0x7FFFFFFF);
+		foreach ([fn () => $png->setApngFrames([$small], -1), fn () => $png->setApngFrames([$small], 0x80000000), fn () => $png->setApngFrames([$far])] as $call) {
+			$refused[] = self::refusal($call);
+		}
+		self::assertSame([\InvalidArgumentException::class], array_values(array_unique($refused)));
+		self::assertSame($pngBefore, $png->toBinary());
+
+		// The most each field holds is taken, and written as itself.
+		$accepted = [];
+		foreach ($calls as [$call, $max]) {
+			$accepted[] = self::refusal(fn () => $call($max));
+		}
+		self::assertSame(['accepted'], array_values(array_unique($accepted)));
+		self::assertSame(0xFFFF, GIFImage::fromString($gif->toBinary())->getLoopCount());
+		self::assertSame(0x7FFFFFFF, PNGImage::fromString($png->toBinary())->getPlayCount());
+		$png->setApngFrames([$small], 0x7FFFFFFF);
+		self::assertSame(0x7FFFFFFF, PNGImage::fromString($png->toBinary())->getPlayCount());
+	}
+
+	public function testAnAnimationWithAPlayCountItsFieldCannotHoldIsNotBuilt()
+	{
+		TestGraphics::requireGd();
+		$seen = [];
+		foreach ([-1, 0x80000000] as $count) {
+			$seen[] = self::refusal(fn () => PNGImage::fromApngImages([self::picture()], 0.1, $count));
+		}
+		self::assertSame([\InvalidArgumentException::class], array_values(array_unique($seen)));
+		self::assertSame(0x7FFFFFFF, PNGImage::fromApngImages([self::picture()], 0.1, 0x7FFFFFFF)->getPlayCount());
+	}
+
 	/**
 	 * Encodes a picture at qualities inside and outside the range, by one library.
 	 * @param ImageGraphicsLibraryInterface $library The library.
@@ -293,7 +379,7 @@ class SetterArgumentsTest extends PHPUnit\Framework\TestCase
 	{
 		$seen = [];
 		foreach ([0, -1, CCITTFaxCompressor::MaxColumns + 1, PHP_INT_MAX - 8, PHP_INT_MAX] as $columns) {
-			$seen[] = self::refusal(fn () => CCITTFaxCompressor::decompress('x', $columns));
+			$seen[] = self::refusal(fn () => CCITTFaxCompressor::decompress('x', 0, $columns));
 			$seen[] = self::refusal(fn () => CCITTFaxCompressor::compress('x', $columns));
 		}
 		self::assertSame([\InvalidArgumentException::class], array_values(array_unique($seen)));

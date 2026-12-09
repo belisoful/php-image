@@ -175,6 +175,9 @@ class MultibyteStringTest extends PHPUnit\Framework\TestCase
 	 */
 	public function testUpperAndLower(string $class)
 	{
+		if (!$class::hasMbstring()) {
+			TestExtensions::requireIntl();   // the full mapping without mbstring is ICU's
+		}
 		self::assertSame('', $class::upper(''));
 		self::assertSame('CAFÉ', $class::upper('café'));
 		self::assertSame('STRASSE', $class::upper('straße'));
@@ -196,12 +199,13 @@ class MultibyteStringTest extends PHPUnit\Framework\TestCase
 
 	public function testTransliterateUnknownRuleOrInvalidUtf8IsNull()
 	{
+		self::assertNull(MultibyteStringWithoutIntl::rule('Any-Lower', 'ABC'));
+		TestExtensions::requireIntl();   // the rules are ICU's
 		self::assertNull(MultibyteStringWithoutMbstring::rule('No-Such-Rule', 'abc'));
 		self::assertNull(MultibyteStringWithoutMbstring::rule('Any-Lower', "\xff"));
 		// A rule created on this call, then given invalid UTF-8.
 		self::assertNull(MultibyteStringWithoutMbstring::rule('Any-Title', "\xff"));
 		self::assertSame('abc', MultibyteStringWithoutMbstring::rule('Any-Lower', 'ABC'));
-		self::assertNull(MultibyteStringWithoutIntl::rule('Any-Lower', 'ABC'));
 	}
 }
 

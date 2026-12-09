@@ -1,5 +1,6 @@
 <?php
 
+use Belisoful\Image\ICC\ICCProfile;
 use Belisoful\Image\ImageFile;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\IPTCTags;
@@ -160,6 +161,59 @@ class PhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		foreach ([0x03FA, 0x03FD, 0x0413] as $id) {
 			self::assertFalse(TOpenIRB::known($id));
 		}
+	}
+
+	public function testTheCopyOfTheColorProfileLosesItsTextByCategory()
+	{
+		// The block's copy of the color profile kept the maker, the model and the date of
+		// calibration a profiling tool wrote, through a scrub of everything.
+		$profile = ICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setTag('dmnd', ICCProfileBuilder::descTag('SECRET-maker'));
+		$profile->setTag('dmdd', ICCProfileBuilder::descTag('SECRET-model'));
+		$profile->setTag('calt', 'dtim' . "\0\0\0\0" . pack('n6', 2026, 1, 2, 3, 4, 5));
+		$irb = new PhotoshopIRB();
+		$irb->setResource(new PhotoshopResource(PhotoshopResource::ICCProfile, $profile->toBinary()));
+		$irb = PhotoshopIRB::parse($irb->toBinary());
+		self::assertSame([], $irb->getUnreadData());
+		self::assertSame(0, $irb->clearPrivateData(PrivacyCategory::Location | PrivacyCategory::Unread));
+		self::assertSame(2, $irb->clearPrivateData(PrivacyCategory::CameraModel));
+		self::assertSame(1, $irb->clearPrivateData());
+		$kept = ICCProfile::parse((string) PhotoshopIRB::parse($irb->toBinary())->getICCProfile());
+		self::assertSame([ICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures(), false], [$kept->getTagSignatures(), str_contains($irb->toBinary(), 'SECRET')]);
+		self::assertSame(0, $irb->clearPrivateData());
+
+		// A profile that held nothing else describes no color, and goes.
+		$irb->setResource(new PhotoshopResource(PhotoshopResource::ICCProfile, ICCProfileBuilder::build(['dmnd' => ICCProfileBuilder::descTag('SECRET-maker')])));
+		self::assertSame([1, null], [$irb->clearPrivateData(PrivacyCategory::CameraModel), $irb->getICCProfile()]);
+	}
+
+	public function testTheCopyOfTheColorProfileIsHeldToWhatAProfileIs()
+	{
+		// The file's own profile is held to what a profile is: a tag of no registered
+		// purpose and bytes no tag holds are reported and removed.  The block's copy was
+		// not, and kept both through a scrub of everything.
+		$profile = ICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setTag('zzzz', 'data' . "\0\0\0\0" . 'SECRET-private');
+		$irb = new PhotoshopIRB();
+		$irb->setResource(new PhotoshopResource(PhotoshopResource::ICCProfile, $profile->toBinary()));
+		$irb = PhotoshopIRB::parse($irb->toBinary());
+		$name = 'copy of ICC profile: ICC profile data of unknown purpose';
+		self::assertSame([$name => '1 tag of no registered purpose or form (zzzz) and 0 bytes no tag holds, 22 bytes in all'], $irb->getUnreadData());
+		self::assertSame([[], 0], [$irb->getUnreadData(PrivacyCategory::UnreadCarrier), $irb->clearPrivateData(PrivacyCategory::Location | PrivacyCategory::UnreadCarrier)]);
+		self::assertSame(1, $irb->clearPrivateData(PrivacyCategory::UnknownBlock));
+		$kept = ICCProfile::parse((string) PhotoshopIRB::parse($irb->toBinary())->getICCProfile());
+		self::assertSame([ICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures(), false, []], [$kept->getTagSignatures(), str_contains($irb->toBinary(), 'SECRET'), $irb->getUnreadData()]);
+		self::assertSame(0, $irb->clearPrivateData());
+
+		// Bytes no tag holds go the same way; a profile left with no tag describes no
+		// color, and goes; and one of a length its header does not state is reported whole.
+		$loose = ICCProfileBuilder::build(['zzzz' => 'data' . "\0\0\0\0" . 'SECRET-private']);
+		$loose = substr_replace($loose, pack('N', strlen($loose) + 8), 0, 4) . 'SECRET-x';
+		$irb->setResource(new PhotoshopResource(PhotoshopResource::ICCProfile, $loose));
+		self::assertSame('1 tag of no registered purpose or form (zzzz) and 10 bytes no tag holds, 32 bytes in all', $irb->getUnreadData()[$name]);
+		self::assertSame([1, null], [$irb->clearPrivateData(PrivacyCategory::UnknownBlock), $irb->getICCProfile()]);
+		$irb->setResource(new PhotoshopResource(PhotoshopResource::ICCProfile, $profile->toBinary() . 'SECRET-tail'));
+		self::assertSame(['resources holding more than they are defined to'], array_keys($irb->getUnreadData()));
 	}
 
 	public function testBytesNoResourceOwnsAreWrittenBackUntilAScrubDropsThem()

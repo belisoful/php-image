@@ -1,5 +1,6 @@
 <?php
 
+use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\PhotoshopFileInfo;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\IPTCTags;
@@ -31,6 +32,21 @@ class PhotoshopFileInfoTest extends PHPUnit\Framework\TestCase
 
 		self::expectException(\InvalidArgumentException::class);
 		$info['nosuchfield'] = 'x';
+	}
+
+	public function testTextAPacketCannotHoldIsRefusedWhenItIsSet()
+	{
+		// Taken, it was refused by the XMP packet once applyTo() had begun.
+		$info = new PhotoshopFileInfo();
+		foreach (['caption' => "a\x01b", 'author' => "Jos\xE9", 'keywords' => ['fine', "\x00"]] as $field => $value) {
+			try {
+				$info[$field] = $value;
+				self::fail("$field: taken");
+			} catch (\InvalidArgumentException $e) {
+				self::assertSame("File Info '$field' must be valid UTF-8 and hold only characters XML allows.", $e->getMessage());
+			}
+		}
+		self::assertSame([], $info->getFields());
 	}
 
 	public function testApplyToWritesAllThreeStores()
@@ -99,6 +115,29 @@ class PhotoshopFileInfoTest extends PHPUnit\Framework\TestCase
 		self::assertSame(PhotoshopFileInfo::PublicDomain, $merged['copyrightstatus']);
 	}
 
+	public function testTextAFileHoldsIsGatheredAsTextThatCanBeAppliedBack()
+	{
+		// An EXIF or Photoshop field names no character set, and a by-line in Latin-1 or a
+		// description with a control character in it made File Info that could not be
+		// applied back to the file it was read from.
+		$jpeg = $this->jpeg();
+		$exif = new EXIF();
+		// Planted as the bytes a file holds: the setter refuses text the field cannot hold.
+		$exif->getIfd0()->setTagValues(315, \Belisoful\Image\TIFF\TIFFDataType::Ascii, "Jos\xE9\0");
+		$exif->getIfd0()->setTagValues(270, \Belisoful\Image\TIFF\TIFFDataType::Ascii, "a\x01b\x7F\0");
+		$jpeg->setEXIF($exif);
+		$irb = new PhotoshopIRB();
+		$irb->setResource(new PhotoshopResource(PhotoshopResource::Url, "http://example.org/caf\xE9"));
+		$jpeg->setPhotoshopIRB($irb);
+		$read = JPEGImage::fromString($jpeg->toBinary());
+
+		$info = PhotoshopFileInfo::fromJpeg($read);
+		self::assertSame(['José', "ab\x7F", 'http://example.org/café'], [$info['author'], $info['caption'], $info['ownerurl']]);
+		$info->applyTo($read);
+		$again = PhotoshopFileInfo::fromJpeg(JPEGImage::fromString($read->toBinary()));
+		self::assertSame(['José', "ab\x7F", 'http://example.org/café'], [$again['author'], $again['caption'], $again['ownerurl']]);
+	}
+
 	public function testIptcLengthLimits()
 	{
 		$jpeg = $this->jpeg();
@@ -108,6 +147,11 @@ class PhotoshopFileInfoTest extends PHPUnit\Framework\TestCase
 		$reparsed = JPEGImage::fromString($jpeg->toBinary());
 		self::assertSame(64, strlen($reparsed->getIPTC()[IPTCTags::ObjectName]));
 		self::assertSame(str_repeat('T', 100), $reparsed->getXMP()->getTitle());   // XMP keeps the full value
+
+		// A limit counts bytes, and a character that straddles it is left out whole.
+		$info['author'] = str_repeat('a', 31) . 'é';
+		$info->applyTo($jpeg);
+		self::assertSame([str_repeat('a', 31)], JPEGImage::fromString($jpeg->toBinary())->getIPTC()[IPTCTags::ByLine]);
 	}
 
 	public function testFromJpegReadsIptcDateUrgencyAndTheIrbCopyrightFlag()
@@ -241,7 +285,15 @@ class PhotoshopFileInfoTest extends PHPUnit\Framework\TestCase
 	{
 		$info = new PhotoshopFileInfo();
 		$info['date'] = '17/07/2026';
-		self::expectException(\InvalidArgumentException::class);
-		$info->applyTo($this->jpeg());
+		$info['title'] = 'Not written';
+		$jpeg = $this->jpeg();
+		$xmp = XMP::blank();
+		$jpeg->setXMP($xmp);
+		try {
+			$info->applyTo($jpeg);
+			self::fail('a date that is no date was taken');
+		} catch (\InvalidArgumentException $e) {
+			self::assertNull($xmp->getTitle(), 'refused before anything was changed');
+		}
 	}
 }

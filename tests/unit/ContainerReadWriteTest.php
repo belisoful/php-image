@@ -5,6 +5,7 @@ use Belisoful\Image\BMFFFile;
 use Belisoful\Image\JXLImage;
 use Belisoful\Image\ImageGraphicsLibraryInterface;
 use Belisoful\Image\Meta\EXIF;
+use Belisoful\Image\Meta\EXIFAudio;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\IPTCTags;
 use Belisoful\Image\Meta\XMP;
@@ -117,6 +118,7 @@ class ContainerReadWriteTest extends PHPUnit\Framework\TestCase
 			'AVI' => [AVIImage::class, fn (): string => ContainerFixtures::avi(), ['EXIF', 'ICCProfile', 'IPTC']],
 			'BMFF' => [BMFFFile::class, fn (): string => ContainerFixtures::heif(), ['IPTC']],
 			'JXL' => [JXLImage::class, fn (): string => ContainerFixtures::jxl(), ['ICCProfile', 'IPTC']],
+			'WAVE' => [EXIFAudio::class, fn (): string => ContainerFixtures::wave(), ['EXIF', 'ICCProfile', 'IPTC']],
 		];
 		foreach ($cases as $name => [$class, $bytes, $missing]) {
 			foreach ($missing as $carrier) {
@@ -408,6 +410,38 @@ class ContainerReadWriteTest extends PHPUnit\Framework\TestCase
 		);
 	}
 
+	public function testAResourceBlockThatHoldsNothingIsNoCarrier()
+	{
+		TestExtensions::requireZlib();
+		// The software that wrote the file is all the block holds: a scrub empties it, and
+		// written as a field or a chunk of no bytes it read as a block that did not parse,
+		// which the next scrub had to remove.
+		$irb = new PhotoshopIRB();
+		$irb->setResource(new PhotoshopResource(PhotoshopResource::VersionInfo, "\0\0\0\1\1\0\0\0\0\0\0\0\0\0\0\0\1"));
+		$exif = $this->exif();
+		$exif->getIfd0()->setTagValues(TIFFImage::WidthTag, TIFFDataType::ULong, [6]);
+		$exif->getIfd0()->setTagValues(TIFFImage::HeightTag, TIFFDataType::ULong, [4]);
+		$exif->setIRB($irb);
+		$png = PNGImage::fromString($this->png());
+		$png->setPhotoshopIRB($irb);
+		$counts = [];
+		foreach ([TIFFImage::class => $exif->getTiff()->toBinary(), PNGImage::class => $png->toBinary()] as $class => $bytes) {
+			$file = $class::fromString($bytes);
+			$counts[$class] = $file->clearPrivateData();
+			$read = $class::fromString($file->toBinary());
+			self::assertNull($read->getPhotoshopIRB(), $class);
+			self::assertSame([], $read->getUnreadData(), $class);
+			self::assertSame(0, $read->clearPrivateData(), $class);
+		}
+		self::assertSame([TIFFImage::class => 2, PNGImage::class => 1], $counts);
+
+		// Set as it is, it is no carrier either.
+		$png->setPhotoshopIRB(new PhotoshopIRB());
+		self::assertSame(['IHDR', 'pHYs', 'IDAT', 'IEND'], array_map(fn (ImageChunk $c): string => $c->getType(), $png->getChunks()));
+		$exif->setIRB(new PhotoshopIRB());
+		self::assertNull($exif->getIfd0()->getTag(EXIF::IrbTag));
+	}
+
 	public function testPngChunkMutatorsKeepTheNormativeOrder()
 	{
 		$png = PNGImage::fromString($this->png());
@@ -495,9 +529,17 @@ class ContainerReadWriteTest extends PHPUnit\Framework\TestCase
 		$round = PNGImage::fromString($png->toBinary());
 		self::assertSame('From a bare block', $round->getIPTC()[IPTCTags::ObjectName]);
 
-		// Setting IPTC moves it into the 8BIM block and drops the bare one.
-		$round->setIPTC($this->iptc('Now in the IRB'));
+		// Setting IPTC writes it where it was read, as the bare block it was.
+		$round->setIPTC($this->iptc('Still bare'));
 		$again = PNGImage::fromString($round->toBinary());
+		self::assertSame('Still bare', $again->getIPTC()[IPTCTags::ObjectName]);
+		self::assertNull($again->getPhotoshopIRB());
+		self::assertStringContainsString(PNGImage::IptcKeyword . "\x00\niptc\n", $again->toBinary());
+		// A block set beside it is written under its own keyword, and the set it holds is the file's.
+		$irb = new PhotoshopIRB();
+		$irb->setIPTC($this->iptc('Now in the IRB'));
+		$again->setPhotoshopIRB($irb);
+		$again = PNGImage::fromString($again->toBinary());
 		self::assertSame('Now in the IRB', $again->getIPTC()[IPTCTags::ObjectName]);
 		self::assertInstanceOf(PhotoshopIRB::class, $again->getPhotoshopIRB());
 	}
@@ -1116,16 +1158,16 @@ class ContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 		$gif->setColorResolution(5);
 		self::assertSame(5, $gif->getColorResolution());
-		$gif->setColorResolution(0xFF);   // masked to three bits
+		$gif->setColorResolution(7);
 		self::assertSame(7, $gif->getColorResolution());
 
 		self::assertFalse($gif->getGlobalSorted());
 		$gif->setGlobalSorted(true);
 		self::assertTrue($gif->getGlobalSorted());
 
-		$gif->setBackgroundIndex(0x1FF);   // masked to a byte
+		$gif->setBackgroundIndex(0xFF);
 		self::assertSame(0xFF, $gif->getBackgroundIndex());
-		$gif->setAspectRatio(0x142);
+		$gif->setAspectRatio(0x42);
 		self::assertSame(0x42, $gif->getAspectRatio());
 
 		// Every field survives a compose and reparse.
@@ -1227,6 +1269,33 @@ class ContainerReadWriteTest extends PHPUnit\Framework\TestCase
 
 		$round->setXMP(null);
 		self::assertNull(AVIImage::fromString($round->toBinary())->getXMP());
+	}
+
+	//
+	// ─── Exif WAVE ───────────────────────────────────────────────────────────
+	//
+
+	public function testWaveCarriersRoundTrip()
+	{
+		// The packet goes in the `_PMX` chunk, after the sound where the file had none and in
+		// place of the one it had where it had one; the sound stays as it was.
+		$wave = EXIFAudio::fromString(ContainerFixtures::wave());
+		self::assertNull($wave->getXmpText());
+		self::assertFalse($wave->hasXMP());
+		$wave->setXmpText(null);
+		self::assertSame(ContainerFixtures::wave(), $wave->toBinary(), 'removing a packet the file lacks changes nothing');
+
+		$wave->setXMP($this->xmp());
+		$round = EXIFAudio::fromString($wave->toBinary());
+		self::assertTrue($round->hasXMP());
+		self::assertSame('Container test', $round->getXMP()?->getLangAltValue(XMP::NS_DC, 'title'));
+		self::assertSame(['fmt ', 'data', '_PMX'], array_map(static fn ($chunk): string => $chunk->getType(), $round->getRiff()->getChunks()));
+
+		$round->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>');
+		self::assertSame(['fmt ', 'data', '_PMX'], array_map(static fn ($chunk): string => $chunk->getType(), $round->getRiff()->getChunks()), 'replaced where it lies');
+		self::assertNull($round->getXMP(), 'text that is no packet reads as none');
+		$round->setXMP(null);
+		self::assertSame(ContainerFixtures::wave(), $round->toBinary());
 	}
 
 	//
