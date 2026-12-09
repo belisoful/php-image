@@ -80,7 +80,9 @@ class BinaryReader
 	}
 
 	/**
-	 * Returns the size of the source, where it states one.
+	 * Returns the size of the source, where it states one.  The answer is the source's
+	 * own and is not checked here: {@see \Belisoful\Image\ImageFile::sourceEnd()} holds it
+	 * to the bytes the source gives before anything is laid out by it.
 	 * @return ?int The size in bytes, or null where the source does not know it.
 	 */
 	public function getSize(): ?int

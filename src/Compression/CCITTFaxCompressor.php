@@ -240,16 +240,32 @@ class CCITTFaxCompressor implements CompressorInterface
 	}
 
 	/**
-	 * Decodes encoded rows with the given geometry ({@see CompressorInterface} form).
+	 * Decodes encoded rows with the given geometry ({@see CompressorInterface} form).  A
+	 * positive $maxLength bounds the result, as the contract has it: the rows are decoded
+	 * only as far as the first that passes it, and data that decodes to more is refused.
 	 * @param string $data The encoded bytes.
+	 * @param int $maxLength The largest decoded length in bytes, or 0 or less for no limit.
+	 *   Default 0.
 	 * @param int $columns The row width in pixels. Default 1728.
 	 * @param int $mode The coding mode. Default {@see Group4}.
 	 * @param ?int $rows The row limit, or null for all rows.
+	 * @throws \InvalidArgumentException When the row width or the mode is not one the codec
+	 *   takes.
+	 * @throws \UnexpectedValueException When the rows decode to more than $maxLength.
 	 * @return string The packed rows (MSB-first, set bit = black, byte-padded rows).
 	 */
-	public static function decompress(string $data, int $columns = 1728, int $mode = self::Group4, ?int $rows = null): string
+	public static function decompress(string $data, int $maxLength = 0, int $columns = 1728, int $mode = self::Group4, ?int $rows = null): string
 	{
-		return (new static($columns, $mode))->decode($data, $rows);
+		$codec = new static($columns, $mode);
+		if ($maxLength > 0) {
+			$room = intdiv(min($maxLength, PHP_INT_MAX - 1), $codec->getRowBytes()) + 1;   // the rows that pass the bound by a byte or more
+			$rows = $rows === null ? $room : min($rows, $room);
+		}
+		$decoded = $codec->decode($data, $rows);
+		if ($maxLength > 0 && strlen($decoded) > $maxLength) {
+			throw new \UnexpectedValueException(sprintf('%s data decodes to more than the %d bytes it may.', 'CCITT fax', $maxLength));
+		}
+		return $decoded;
 	}
 
 	/**

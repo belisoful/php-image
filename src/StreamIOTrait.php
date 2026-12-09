@@ -56,7 +56,9 @@ trait StreamIOTrait
 	 * Writes bytes to a file so that it holds the old content or the new and never part of
 	 * one: they go to a temporary file beside the target, which is then renamed over it.
 	 * The replacement keeps the target's permission bits and its group, and a symbolic link
-	 * is followed to the file it names rather than replaced.
+	 * is followed to the file it names rather than replaced.  The temporary file is made
+	 * with no permission for anyone but its owner, and given the target's bits -- or, for a
+	 * new file, what the process's mask allows -- before the first byte goes into it.
 	 *
 	 * Whatever stops that leaves the original as it was and throws: a write that fails
 	 * part-way (a full disk), a directory that will not take the temporary file (read-only),
@@ -68,7 +70,8 @@ trait StreamIOTrait
 	 * Only where there is no file to replace are the bytes written directly: a path that
 	 * begins with the scheme of a stream wrapper PHP has registered, other than `file://`,
 	 * and a target that is not a regular file -- a device, a pipe.  A `://` anywhere else
-	 * in a path is part of a file's name, and so is a scheme PHP does not know.
+	 * in a path is part of a file's name, and so is a scheme PHP does not know, which is
+	 * opened as the file it names and without the warning PHP gives for it.
 	 *
 	 * What this does not do: the new file is not flushed to the disk before the rename, so
 	 * a power failure just after can still lose it; and since it is a new file, the owner,
@@ -108,17 +111,9 @@ trait StreamIOTrait
 		if (!static::isFilePath($path)) {
 			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be written.', $path));
 		}
-		$name = $path;
-		if (stripos($name, 'file://') === 0) {
-			$name = substr($name, 7);   // a file by its long name is replaced like any other
-			if (stripos($name, 'localhost/') === 0) {
-				$name = substr($name, 9);   // and so is one whose long name says which host: this one
-			}
-			if (!str_starts_with($name, '/')) {
-				// What follows the scheme is a host, and PHP opens no file on another one.
-				// Taken for a path, it named a file under the working directory.
-				throw new \RuntimeException(sprintf('Image file \'%s\' cannot be written: it names a file on another host.', $path));
-			}
+		$name = self::localName($path);
+		if ($name === null) {
+			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be written: it names a file on another host.', $path));
 		}
 		$target = self::isWrapperPath($name) ? null : self::replaceableFile($name);
 		if ($target !== null && is_file($target) && !is_writable($target)) {
@@ -126,22 +121,21 @@ trait StreamIOTrait
 			// replace a file that says it is not to be written to.
 			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be written: the file does not allow writing. It is left as it was.', $path));
 		}
-		// Named for nothing but chance, so a target whose own name is as long as a name may
-		// be still has room for one beside it.
-		$temp = $target === null ? null : dirname($target) . DIRECTORY_SEPARATOR . '.' . bin2hex(random_bytes(8)) . '.tmp';
-		$handle = $temp === null ? @fopen($name, 'wb') : @fopen($temp, 'xb');
+		[$temp, $handle] = $target === null ? [null, @fopen($name, 'wb')] : self::openTemporaryFile($target);
 		if ($handle === false) {
-			throw new \RuntimeException($temp === null
+			throw new \RuntimeException($target === null
 				? sprintf('Image file \'%s\' cannot be written.', $path)
 				: sprintf('Image file \'%s\' cannot be written: its directory does not take the temporary file the new bytes go to first. A file already there is left as it was; to write over it in place, hand writeTo() an open handle.', $path));
 		}
-		// The permission bits go on before the bytes do.  Made with the process's defaults
+		// The permission bits go on before the bytes do: the temporary file is made with no
+		// permission for anyone but its owner, and given the target's -- or, for a new file,
+		// what the process's mask allows -- before the first byte.  Made with the mask's bits
 		// and corrected afterwards, the new content of a private file stood readable to
-		// others for as long as the write took.
-		$old = $temp === null ? false : @stat($target);
-		if ($old !== false) {
-			$mode = $old['mode'] & 0o777;
-			if (!$this->changeGroup($temp, $old['gid'])) {
+		// others for as long as the write took, and to whatever opened it in that time.
+		if ($temp !== null) {
+			$old = @stat($target);
+			$mode = $old === false ? 0o666 & ~umask() : $old['mode'] & 0o777;
+			if ($old !== false && !$this->changeGroup($temp, $old['gid'])) {
 				// The group the new file was made with is not the one those bits were
 				// given to: it gets what everyone has and no more.
 				$mode = ($mode & ~0o070) | ($mode & ($mode << 3) & 0o070);
@@ -168,6 +162,70 @@ trait StreamIOTrait
 	}
 
 	/**
+	 * Makes the empty file the new bytes go to first, beside the file they replace, and
+	 * opens it.  It is made with no permission for anyone but its owner, which a file made
+	 * by opening a new name is not: that has what the process's mask allows from the
+	 * moment it exists.  It is named for nothing but chance, so a target whose own name is
+	 * as long as a name may be still has room for one beside it.
+	 * @param string $target The file to be replaced.
+	 * @return array{0: ?string, 1: false|resource} The temporary file and its open handle,
+	 *   or null and false where the directory takes none.
+	 */
+	private static function openTemporaryFile(string $target): array
+	{
+		$directory = dirname($target);
+		// Silenced: given a directory it cannot make a file in, PHP makes one in the
+		// system's temporary directory and says so with a notice, which is no use here.
+		$temp = is_dir($directory) ? (string) @tempnam($directory, '.') : '';
+		$handle = dirname($temp) === realpath($directory) ? @fopen($temp, 'wb') : false;
+		if ($handle === false) {
+			@unlink($temp);   // made elsewhere, or made and not to be opened; or not made at all
+			return [null, false];
+		}
+		return [$temp, $handle];
+	}
+
+	/**
+	 * Answers the name a path is opened by as a file of this machine.  A file by its long
+	 * name, `file://` with no host or with `localhost`, is the path that follows; a path
+	 * that begins with a scheme PHP has no stream wrapper for is a file's name, as PHP
+	 * opens it, and is made to read as one -- asked of it as it stands, every function
+	 * that touches a file warns that the wrapper is missing.  A path a registered wrapper
+	 * opens is that wrapper's, and is answered as it is.
+	 * @param string $path The path.
+	 * @return ?string The name, or null where a `file://` path names another host, on
+	 *   which PHP opens no file: taken for a path, it named a file under the working
+	 *   directory.
+	 */
+	private static function localName(string $path): ?string
+	{
+		if (stripos($path, 'file://') === 0) {
+			$name = substr($path, 7);
+			if (stripos($name, 'localhost/') === 0) {
+				$name = substr($name, 9);
+			}
+			return str_starts_with($name, '/') ? $name : null;
+		}
+		$scheme = self::schemeOf($path);
+		return $scheme === null || in_array($scheme, stream_get_wrappers(), true) ? $path : '.' . DIRECTORY_SEPARATOR . $path;
+	}
+
+	/**
+	 * Answers the scheme of a stream wrapper a path begins with, as PHP reads one: two or
+	 * more letters, digits, `+`, `-` or `.` before `://`, or the `data:` of a data URL.
+	 * A path that merely holds `://` -- a directory named `x:` -- has none.
+	 * @param string $path The path.
+	 * @return ?string The scheme in lower case, or null.
+	 */
+	private static function schemeOf(string $path): ?string
+	{
+		if (preg_match('/^([a-z0-9+.\-]{2,}):\/\//i', $path, $match) === 1) {
+			return strtolower($match[1]);
+		}
+		return str_starts_with($path, 'data:') ? 'data' : null;
+	}
+
+	/**
 	 * Tells whether a path is one a stream wrapper opens and not a file's: it begins with
 	 * a scheme, and PHP has a wrapper registered under it.  A path that merely holds `://`
 	 * -- a directory named `x:` -- is a file's, and PHP opens it as one.
@@ -176,8 +234,8 @@ trait StreamIOTrait
 	 */
 	private static function isWrapperPath(string $path): bool
 	{
-		return preg_match('/^([a-z][a-z0-9+.\-]*):\/\//i', $path, $match) === 1
-			&& in_array(strtolower($match[1]), stream_get_wrappers(), true);
+		$scheme = self::schemeOf($path);
+		return $scheme !== null && in_array($scheme, stream_get_wrappers(), true);
 	}
 
 	/**
@@ -276,22 +334,48 @@ trait StreamIOTrait
 
 	/**
 	 * Reads a file whole, within the {@see ImageFile::getMaxFileSize() file ceiling}.
-	 * @param string $path The file path.
-	 * @throws \RuntimeException When the file cannot be read.
+	 * @param string $path The file path ({@see openFile()}).
+	 * @throws \RuntimeException When the file cannot be read, or the path names a stream
+	 *   wrapper.
 	 * @throws \UnexpectedValueException When the file is longer than the ceiling.
 	 * @return string The bytes.
 	 */
 	protected static function readFile(string $path): string
 	{
-		// Asked of a scheme PHP does not know, even whether it is a directory is a warning.
-		$handle = static::isFilePath($path) && !@is_dir($path) ? @fopen($path, 'rb') : false;
-		if ($handle === false) {
-			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be read.', $path));
-		}
+		$handle = static::openFile($path);
 		try {
 			return static::fileBytes($handle);
 		} finally {
 			fclose($handle);
 		}
+	}
+
+	/**
+	 * Opens a file of this machine for reading.  A path is a file's: a plain path, a file by
+	 * its long name (`file://`, with no host or with `localhost`), and a path that begins
+	 * with a scheme PHP has no stream wrapper for, which is part of the file's name.  A path
+	 * that names a stream wrapper -- `php://`, `data:`, `phar://`, `http://`,
+	 * `compress.zlib://`, any other registered -- is refused: taken as given, a name that
+	 * comes from elsewhere read the process's input, decompressed or filtered another file,
+	 * unpacked an archive, or fetched a URL.  A caller who means a stream opens it and
+	 * hands it to `fromStream()`.
+	 * @param string $path The path.
+	 * @throws \RuntimeException When the path names no file of this machine, or the file
+	 *   cannot be opened.
+	 * @return resource The file, open for reading at its start.
+	 */
+	protected static function openFile(string $path)
+	{
+		$name = static::isFilePath($path) ? self::localName($path) : null;
+		if ($name !== null && self::isWrapperPath($name)) {
+			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be read: it names a stream wrapper, which is not opened as a file; open the stream and hand it to fromStream().', $path));
+		}
+		// Silenced: a file that is not there, or that open_basedir keeps from the process,
+		// says so with a warning as well as with false.
+		$handle = $name !== null && !@is_dir($name) ? @fopen($name, 'rb') : false;
+		if ($handle === false) {
+			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be read.', $path));
+		}
+		return $handle;
 	}
 }

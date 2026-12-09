@@ -35,9 +35,15 @@ interface CompressorInterface
 	public static function compress(string $data): string;
 
 	/**
-	 * Decompresses a byte string produced by {@see compress()}.
+	 * Decompresses a byte string produced by {@see compress()}.  A positive $maxLength
+	 * bounds the result: data that decodes to more throws \UnexpectedValueException, so
+	 * data from an untrusted source cannot expand without limit.  An implementation that
+	 * decodes incrementally stops once the output passes the maximum.  Its own optional
+	 * parameters follow this one.
 	 * @param string $data The encoded bytes.
+	 * @param int $maxLength The largest decoded length in bytes, or 0 or less for no limit.
+	 * @throws \UnexpectedValueException When the decoded data is longer than $maxLength.
 	 * @return string The decoded bytes.
 	 */
-	public static function decompress(string $data): string;
+	public static function decompress(string $data, int $maxLength = 0): string;
 }

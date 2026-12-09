@@ -76,17 +76,40 @@ class LZWCompressor implements CompressorInterface
 	}
 
 	/**
-	 * Decompresses an LZW byte string produced by {@see compress()}.
+	 * Decompresses an LZW byte string produced by {@see compress()}, under the
+	 * {@see CompressorInterface} contract: a positive $maxLength bounds the result, and
+	 * data that decodes to more is refused -- the decoding stops one byte past the bound,
+	 * so it is never held.
 	 * @param string $data The LZW-encoded bytes.
-	 * @param ?int $maxLength The most bytes to decode, for a caller whose format states how
-	 *   long the data is: decoding stops there, so data that would decode to more is cut
-	 *   off instead of held.  Null for no limit. Default null.
-	 * @throws \UnexpectedValueException When the data contains a code beyond the dictionary (corrupt input).
+	 * @param int $maxLength The largest decoded length in bytes, or 0 or less for no limit.
+	 *   Default 0.
+	 * @throws \UnexpectedValueException When the data contains a code beyond the dictionary
+	 *   (corrupt input), or decodes to more than $maxLength.
 	 * @return string The decoded bytes.
 	 */
-	public static function decompress(string $data, ?int $maxLength = null): string
+	public static function decompress(string $data, int $maxLength = 0): string
 	{
-		$decoder = new LZWDecoder($maxLength);
+		$decoded = self::decompressUpTo($data, $maxLength > 0 ? min($maxLength, PHP_INT_MAX - 1) + 1 : PHP_INT_MAX);
+		if ($maxLength > 0 && strlen($decoded) > $maxLength) {
+			throw new \UnexpectedValueException(sprintf('%s data decodes to more than the %d bytes it may.', 'LZW', $maxLength));
+		}
+		return $decoded;
+	}
+
+	/**
+	 * Decompresses an LZW byte string to at most a length, for a caller whose format
+	 * states how long the data is -- a TIFF strip of so many rows: decoding stops there,
+	 * so data that would decode to more is cut off instead of held, and what lies past it
+	 * is no part of the picture.
+	 * @param string $data The LZW-encoded bytes.
+	 * @param int $length The most bytes to decode; none for a length under one.
+	 * @throws \UnexpectedValueException When the data contains a code beyond the dictionary
+	 *   (corrupt input) before that length.
+	 * @return string The decoded bytes, no more than $length.
+	 */
+	public static function decompressUpTo(string $data, int $length): string
+	{
+		$decoder = new LZWDecoder(max(0, $length));
 		return $decoder->add($data) . $decoder->finish();
 	}
 
@@ -94,7 +117,7 @@ class LZWCompressor implements CompressorInterface
 	 * Measures how much of LZW data the decoding of a length uses: the bytes up to the
 	 * one that holds the last bit of the code completing that length, and of the
 	 * end-of-information code where one follows it.  What lies past them is not read by
-	 * {@see decompress()} given that length, and is no part of what the data decodes to.
+	 * {@see decompressUpTo()} given that length, and is no part of what the data decodes to.
 	 *
 	 * Nothing is decoded: the codes are followed by the lengths of what they stand for,
 	 * so data that would decode to any size costs the reading of its own bytes.

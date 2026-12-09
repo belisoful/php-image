@@ -97,11 +97,13 @@ class ImageGraphics
 	/**
 	 * Sets the pixel ceiling.  Raise it, with the memory limit, to decode a larger scan.
 	 * @param ?int $pixels The ceiling in pixels, or null to leave it to the
-	 *   {@see ImageFile::getMemoryBudget() memory budget} again.  Zero or less refuses
-	 *   every raster.
+	 *   {@see ImageFile::getMemoryBudget() memory budget} again.  Zero refuses every
+	 *   raster.
+	 * @throws \InvalidArgumentException When the ceiling is negative.
 	 */
 	public static function setMaxPixels(?int $pixels): void
 	{
+		ImageFile::assertCeiling($pixels, 'pixel');
 		self::$_maxPixels = $pixels;
 	}
 
@@ -137,11 +139,13 @@ class ImageGraphics
 	 * Sets the ceiling on a picture a graphics library decodes.  Raise it, with the memory
 	 * the machine has, to decode a larger photograph.
 	 * @param ?int $pixels The ceiling in pixels, or null to leave it to the
-	 *   {@see ImageFile::getMemoryBudget() memory budget} again.  Zero or less refuses
-	 *   every picture.
+	 *   {@see ImageFile::getMemoryBudget() memory budget} again.  Zero refuses every
+	 *   picture.
+	 * @throws \InvalidArgumentException When the ceiling is negative.
 	 */
 	public static function setMaxDecodedPixels(?int $pixels): void
 	{
+		ImageFile::assertCeiling($pixels, 'decoded pixel');
 		self::$_maxDecodedPixels = $pixels;
 	}
 

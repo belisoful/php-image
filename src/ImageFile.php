@@ -205,9 +205,12 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	/**
 	 * What a share of the memory limit is taken of: the limit less this much, which is
 	 * what PHP, the autoloader and the classes of this library hold before a file is read
-	 * (measured at 5 to 6 MiB with every container and carrier loaded).  The ratios have
-	 * no term for it, so under a limit of 16 MiB a file at its ceiling otherwise ran out
-	 * of memory for want of the room the library itself stands in.
+	 * and while one is.  Measured on PHP 8.2 without opcache, the classes loaded: 1.2 MiB
+	 * once the autoloader is in, 5.0 MiB through the read, scrub and write of a JPEG and
+	 * 6.1 MiB of a TIFF, 9.8 MiB with every source file loaded.  The ratios have no term
+	 * for it, so under a limit of 16 MiB a file at its ceiling otherwise ran out of memory
+	 * for want of the room the library itself stands in.  The PRADO edition of this
+	 * library reserves 10 MiB: the framework its classes stand on holds some 1.3 MiB more.
 	 */
 	public const BudgetReserve = 0x800000;
 
@@ -231,6 +234,9 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 
 	/** @var string The raw image bytes. */
 	private string $_bytes = '';
+
+	/** @var mixed The stream a lazy read left parts of the file in, or null. */
+	private mixed $_source = null;
 
 	/** @var ?int The pixel width, or null when not yet parsed. */
 	private ?int $_width = null;
@@ -266,11 +272,14 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	/**
 	 * Sets the part ceiling.  Raise it, with the memory limit, to open a file that really
 	 * does hold that many small parts.
-	 * @param ?int $parts The ceiling in parts, or null to leave it to the
-	 *   {@see getMemoryBudget() memory budget} again.
+	 * @param ?int $parts The ceiling in parts, from zero up, or null to leave it to the
+	 *   {@see getMemoryBudget() memory budget} again.  `PHP_INT_MAX` is no ceiling.
+	 * @throws \InvalidArgumentException When the ceiling is negative: taken as it was, it
+	 *   refused every file, and no file can hold fewer parts than none.
 	 */
 	public static function setMaxParts(?int $parts): void
 	{
+		self::assertCeiling($parts, 'part');
 		self::$_maxParts = $parts;
 	}
 
@@ -297,12 +306,29 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 
 	/**
 	 * Sets the file ceiling.  Raise it, with the memory limit, to read a longer file whole.
-	 * @param ?int $bytes The ceiling in bytes, or null to leave it to the
+	 * @param ?int $bytes The ceiling in bytes, from zero up, or null to leave it to the
 	 *   {@see getMemoryBudget() memory budget} again.
+	 * @throws \InvalidArgumentException When the ceiling is negative.
 	 */
 	public static function setMaxFileSize(?int $bytes): void
 	{
+		self::assertCeiling($bytes, 'file');
 		self::$_maxFileSize = $bytes;
+	}
+
+	/**
+	 * Refuses a ceiling under zero, given to the setter of one.  A ceiling counts what a
+	 * file may hold, which is never fewer than none: taken as it was, a negative ceiling
+	 * refused every file, even one of no bytes, with a message that named the number.
+	 * @param ?int $value The ceiling, or null for the default.
+	 * @param string $what What the ceiling counts, for the message.
+	 * @throws \InvalidArgumentException When it is negative.
+	 */
+	public static function assertCeiling(?int $value, string $what): void
+	{
+		if ($value !== null && $value < 0) {
+			throw new \InvalidArgumentException(sprintf('The %s ceiling, %d, must be a number from zero up, or null for the memory budget\'s.', $what, $value));
+		}
 	}
 
 	/**
@@ -336,27 +362,74 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	}
 
 	/**
-	 * Answers where a seekable source ends.  The source is left at its end or where it
-	 * stood, whichever its answer came from: the caller seeks to where it reads next.
+	 * Answers where a seekable source ends.  The source is left at its end: the caller
+	 * seeks to where it reads next.
 	 *
 	 * A lazy reader needs the length of its source before it reads by offsets, so that
 	 * a part said to run past the end is refused and never looked for.  The source is
 	 * sought to its end and asked where it is; one that refuses that seek and still
-	 * seeks from its start -- a window over part of a longer stream is one, and PSR-7
-	 * lets any stream refuse -- is asked its size instead.  A size that is more than the
-	 * source goes on to give is found out by the reads that follow, as a source that
-	 * ends early is.
+	 * seeks from its start -- a window over part of a longer stream may be one, and
+	 * PSR-7 lets any stream refuse -- is asked its size instead.
+	 *
+	 * Neither answer is taken on trust ({@see endsAt()}): the last byte before the place
+	 * must be there and no byte at it, which is two reads of one byte for a source of any
+	 * length.  Laid out by a size that is more than the source holds, a file has bytes
+	 * after its end that no read gives, which a scrub then counts as removed and a write
+	 * fails on; by one that is less, the read stops short and the write leaves out the
+	 * end of the file, with nothing to say so.  Where the position at the end does not
+	 * hold and the stated size does, the size is the answer.  A source of which neither
+	 * holds is refused: where it does end could only be found by reading through it,
+	 * which is what the reader of a whole file does and is there for.
 	 * @param BinaryReader $reader The reader of the source.
-	 * @throws \RuntimeException When the source neither seeks to its end nor states a size.
+	 * @throws \RuntimeException When the source neither seeks to its end nor states a
+	 *   size, or does not end at either place.
 	 * @return int The position at which the source ends.
 	 */
 	public static function sourceEnd(BinaryReader $reader): int
 	{
+		$refusal = null;
 		try {
 			$reader->seek(0, SEEK_END);
-			return $reader->tell();
+			$places = [$reader->tell(), null];   // and its size, asked only where the position does not hold
 		} catch (\RuntimeException $e) {
-			return $reader->getSize() ?? throw $e;
+			$refusal = $e;
+			$places = [$reader->getSize() ?? throw $e];   // it cannot be measured, and has itself said why
+		}
+		$stated = [];
+		foreach ($places as $place) {
+			$place ??= $reader->getSize();
+			if ($place === null || in_array($place, $stated, true)) {
+				continue;
+			}
+			if (self::endsAt($reader, $place, $refusal)) {
+				return $place;
+			}
+			$stated[] = $place;
+		}
+		throw new \RuntimeException(sprintf('The source stream does not end where it says it does (at %s); a lazy read needs a source that seeks to its end or states its true size.', implode(', and at ', $stated)), 0, $refusal);
+	}
+
+	/**
+	 * Tells whether a source ends at a place: its last byte before the place is there,
+	 * and it gives no byte at it.  A source of no bytes ends at zero.  The source is left
+	 * at the place where that is its end.
+	 * @param BinaryReader $reader The reader of the source.
+	 * @param int $end The place.
+	 * @param ?\RuntimeException $refusal Set to what the source threw, where it refused the
+	 *   seek to the place or a read there.
+	 * @return bool Whether the bytes of the source stop there.
+	 */
+	private static function endsAt(BinaryReader $reader, int $end, ?\RuntimeException &$refusal): bool
+	{
+		if ($end < 0) {
+			return false;
+		}
+		try {
+			$reader->seek(max(0, $end - 1));
+			return ($end === 0 || strlen($reader->readUpTo(1)) === 1) && $reader->readUpTo(1) === '';
+		} catch (\RuntimeException $e) {
+			$refusal = $e;   // a seek or a read the source refuses: the place is not in it
+			return false;
 		}
 	}
 
@@ -671,9 +744,14 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	}
 
 	/**
-	 * Creates a reader from a file path.
+	 * Creates a reader from a file path.  The path names a file of this machine: a plain
+	 * path or a `file://` URL.  One that names a stream wrapper -- `php://`, `data:`,
+	 * `phar://`, `http://` and the rest -- is refused, so a name that comes from elsewhere
+	 * reads no more than a file; a caller who means a stream opens it and hands it to
+	 * {@see fromStream()}.
 	 * @param string $path The file path.
-	 * @throws \RuntimeException When the file cannot be read.
+	 * @throws \RuntimeException When the file cannot be read, or the path names a stream
+	 *   wrapper.
 	 * @throws \UnexpectedValueException When the file is longer than the
 	 *   {@see getMaxFileSize() file ceiling}, or is in no format this library reads.
 	 * @return static The parsed image reader.
@@ -808,6 +886,25 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	}
 
 	/**
+	 * Notes the stream a lazy read left parts of the file in, which {@see streamTo()} then
+	 * refuses as its target ({@see StreamIO::assertNotSource()}).
+	 * @param mixed $source The stream or stream resource the file was read from.
+	 */
+	protected function setSource(mixed $source): void
+	{
+		$this->_source = $source;
+	}
+
+	/**
+	 * Returns the stream a lazy read left parts of the file in.
+	 * @return mixed The stream or stream resource, or null for a file that was read whole.
+	 */
+	protected function getSource(): mixed
+	{
+		return $this->_source;
+	}
+
+	/**
 	 * Tells how many bytes of the file are held: all of it for a file that was read
 	 * whole, which is what a carrier is opened beside and so what the
 	 * {@see allowsCost() cost} of opening one is reckoned with.  A file that was opened
@@ -860,8 +957,14 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 * {@see \Belisoful\Image\Stream\SourceRange} references, via `fromStreamLazy()`), so a
 	 * file too large to hold can still be rewritten around a metadata edit; a fully loaded
 	 * container writes the same bytes {@see toBinary()} would.
+	 *
+	 * The target of a file opened lazily is not the stream it was opened from, nor another
+	 * handle on the same file: the picture data is copied from there as the file is
+	 * written, and is refused before a byte is written ({@see StreamIO::assertNotSource()}).
+	 * {@see save()} over the same file writes beside it and renames.
 	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
-	 * @throws \InvalidArgumentException When the target is neither.
+	 * @throws \InvalidArgumentException When the target is neither, or is the source a lazy
+	 *   read left parts of the file in.
 	 * @throws \RuntimeException When the target stops accepting bytes, or what a lazy read
 	 *   left in its source can no longer be read from it.
 	 * @return int The number of bytes written.
@@ -1077,6 +1180,9 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 				$removed++;
 			}
 		}
+
+		// The text a color profile holds beside its description and its copyright.
+		$removed += $this->clearProfilePrivateData($types);
 
 		// A carrier beside the ones the accessors read is cleaned like them, and written
 		// back in the place it was found.
@@ -1317,21 +1423,49 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	protected function findUnknownProfileData(ICCProfile $profile): array
 	{
-		$tags = $profile->getUnknownTags();
-		$loose = $profile->getLooseLength();
-		if ($tags === [] && $loose === 0) {
+		$what = $profile->describeUnknownData();
+		if ($what === null) {
 			return [];
 		}
-		$bytes = $loose + array_sum(array_map(static fn (string $signature): int => strlen((string) $profile->getTag($signature)), $tags));
 		return ['ICC profile data of unknown purpose' => [
 			PrivacyCategory::UnknownBlock,
-			sprintf('%d tag%s of no registered purpose or form (%s) and %d bytes no tag holds, %d bytes in all', count($tags), count($tags) === 1 ? '' : 's', implode(', ', $tags) ?: 'none', $loose, $bytes),
+			$what,
 			function () use ($profile): void {
 				$profile->removeUnknownData();
-				// A profile left with no tag describes no color, and is no profile to keep.
-				$this->setICCProfile($profile->getTagSignatures() === [] ? null : $profile->toBinary());
+				$this->writeCleanedProfile($profile);
 			},
 		]];
+	}
+
+	/**
+	 * Removes from the color profile the tags a scrub of the given categories takes out
+	 * ({@see ICCProfile::PrivacyTags}): the device it was made for, the text a profiling
+	 * tool was given, when and on what it was calibrated.  The profile stays, written in
+	 * the place it was read from ({@see writeCleanedProfile()}), with its description and
+	 * copyright and every tag that says how colors are shown.
+	 * @param int $types The {@see PrivacyCategory} flags to remove.
+	 * @return int The number of tags removed.
+	 */
+	protected function clearProfilePrivateData(int $types): int
+	{
+		$bytes = $this->getICCProfile();
+		$profile = $bytes === null ? null : static::IccClass::parse($bytes);
+		$removed = $profile === null ? 0 : $profile->removePrivateTags($types);
+		if ($removed > 0) {
+			$this->writeCleanedProfile($profile);
+		}
+		return $removed;
+	}
+
+	/**
+	 * Writes back a color profile a scrub has taken tags out of.  One left with no tag
+	 * describes no color, and is no profile to keep.  A container that keeps its profile
+	 * in a place a setter would not write it back to as it was writes it there itself.
+	 * @param ICCProfile $profile The profile, as cleaned.
+	 */
+	protected function writeCleanedProfile(ICCProfile $profile): void
+	{
+		$this->setICCProfile($profile->getTagSignatures() === [] ? null : $profile->toBinary());
 	}
 
 	/**

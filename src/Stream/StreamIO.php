@@ -36,6 +36,15 @@ class StreamIO
 	public const WriteSize = 0x10000;
 
 	/**
+	 * @var int How many reads running may give nothing from a source that says it has not
+	 *   ended before it is refused.  A read that gives nothing is the end only where the
+	 *   source says so: a pipe, a socket or a stream of another make can have no bytes yet,
+	 *   and taken for the end, the file was read short with nothing to say so.  Nothing is
+	 *   waited on between the reads.
+	 */
+	public const MaxEmptyReads = 16;
+
+	/**
 	 * Tells whether a value is an open PHP stream: a resource, and of the kind the stream
 	 * functions take.  A resource of another kind -- a stream context, a handle of some
 	 * other extension -- is a `TypeError` to every one of them.
@@ -63,12 +72,18 @@ class StreamIO
 	/**
 	 * Reads a byte source in full, from its current position.  A string passes through
 	 * unchanged, so a caller can hand any of the three accepted forms straight in.
+	 *
+	 * A stream is read a piece at a time to its end, which is where a read gives nothing
+	 * and the stream says it has ended ({@see readSome()}): a read that gives nothing from
+	 * a stream that has not ended is asked again, and one that goes on giving nothing is
+	 * refused rather than taken for a file that ends there.
 	 * @param mixed $source A string, {@see StreamInterface}, or PHP stream resource.
 	 * @param ?int $limit The most bytes to read from a stream, or null to read to its end.
 	 *   A caller that must not hold more than a ceiling asks for one byte over it, and
 	 *   getting that many is how it knows the source is longer.
 	 * @throws \InvalidArgumentException When the source is none of those.
-	 * @throws \RuntimeException When the source is a stream resource not opened for reading.
+	 * @throws \RuntimeException When the source is a stream resource not opened for reading,
+	 *   or gives nothing {@see MaxEmptyReads} times running before it has ended.
 	 * @return string The bytes.
 	 */
 	public static function readAll(mixed $source, ?int $limit = null): string
@@ -76,33 +91,45 @@ class StreamIO
 		if (is_string($source)) {
 			return $source;
 		}
-		$isStream = $source instanceof StreamInterface;
-		if ($isStream && $limit === null) {
-			return $source->getContents();
+		if (!$source instanceof StreamInterface && !self::isResource($source)) {
+			throw new \InvalidArgumentException(sprintf('A byte source must be a string, PSR-7 StreamInterface, or PHP stream resource; \'%s\' given.', get_debug_type($source)));
 		}
-		$isResource = self::isResource($source);
-		if ($isResource && !self::allows($source, false)) {
+		if (!$source instanceof StreamInterface && !self::allows($source, false)) {
 			throw new \RuntimeException('The source stream is not open for reading.');
 		}
-		if ($isResource && $limit === null) {
-			$data = @stream_get_contents($source);   // a failed read warns; nothing read is the answer
-			return $data === false ? '' : $data;
+		// Gathered a piece at a time, to the end as well: asked for a length, PHP's own
+		// whole-stream read allocates all of it before it reads any, however short the
+		// stream is, and it and a stream's own reading of the rest stop at the first read
+		// that gives nothing, whether or not the stream has ended.
+		$limit ??= PHP_INT_MAX;
+		$data = '';
+		while (strlen($data) < $limit && ($piece = self::readSome($source, min($limit - strlen($data), self::ReadSize))) !== '') {
+			$data .= $piece;
 		}
-		if ($isStream || $isResource) {
-			// Gathered a piece at a time: asked for a length, PHP's own whole-stream read
-			// allocates all of it before it reads any, however short the stream is.
-			$data = '';
-			while (strlen($data) < $limit) {
-				$want = min($limit - strlen($data), self::ReadSize);
-				$piece = (string) ($isStream ? $source->read($want) : @fread($source, $want));
-				if ($piece === '') {
-					break;   // the end, or a stream that yields nothing: it is not waited on
-				}
-				$data .= $piece;
+		return $data;
+	}
+
+	/**
+	 * Reads up to a number of bytes from a stream, and gives none only at its end.  A read
+	 * that gives nothing from a stream that says it has not ended -- a pipe or a socket
+	 * with no bytes yet, a stream of another make -- is made again, up to
+	 * {@see MaxEmptyReads} times running.
+	 * @param mixed $source A readable {@see StreamInterface} or PHP stream resource.
+	 * @param int $length The most bytes to read; at least one.
+	 * @throws \RuntimeException When the stream goes on giving nothing without ending.
+	 * @return string The bytes read: '' at the end of the stream and nowhere else.
+	 */
+	public static function readSome(mixed $source, int $length): string
+	{
+		$isStream = $source instanceof StreamInterface;
+		for ($empty = 0; $empty < self::MaxEmptyReads; $empty++) {
+			// A failed read of a resource warns as well as answering false, which is no bytes.
+			$piece = (string) ($isStream ? $source->read($length) : @fread($source, $length));
+			if ($piece !== '' || ($isStream ? $source->eof() : feof($source))) {
+				return $piece;
 			}
-			return $data;
 		}
-		throw new \InvalidArgumentException(sprintf('A byte source must be a string, PSR-7 StreamInterface, or PHP stream resource; \'%s\' given.', get_debug_type($source)));
+		throw new \RuntimeException(sprintf('The source stream gave nothing %d times running and does not say it has ended; it is not waited on.', self::MaxEmptyReads));
 	}
 
 	/**
@@ -137,6 +164,55 @@ class StreamIO
 			$total += $written;
 		}
 		return $total;
+	}
+
+	/**
+	 * Refuses a write target that is a source still to be read from: the same stream or
+	 * resource, or a handle on the same file.  A file opened lazily leaves its picture data
+	 * in its source and copies it from there as it is written, so written over that source
+	 * it copies bytes it has already overwritten -- and said nothing, the file it left
+	 * being neither the old one nor the new.  A stream of another make that wraps the same
+	 * handle, other than a file's, cannot be told from another stream and is not refused:
+	 * PSR-7 gives a decorator no way to say which stream it wraps, `detach()` takes the
+	 * handle away from it, and the `uri` of a stream in memory names no one stream.  (The
+	 * sibling sees through its framework's decorators, which say what they wrap; this
+	 * library ships none.)
+	 * @param mixed $target The write target.
+	 * @param mixed $source The source, or null where there is none.
+	 * @throws \InvalidArgumentException When the target is the source.
+	 */
+	public static function assertNotSource(mixed $target, mixed $source): void
+	{
+		if ($source !== null && array_intersect(self::identities($target), self::identities($source)) !== []) {
+			throw new \InvalidArgumentException('The target stream is the source the file was read from lazily, which its picture data is still read from as it is written: write to another stream, or save() over the file.');
+		}
+	}
+
+	/**
+	 * Names what a stream is, for {@see assertNotSource()}: the object or the resource
+	 * itself and, for a file on this machine, the device and the file it is.
+	 * @param mixed $stream A {@see StreamInterface} or PHP stream resource.
+	 * @return string[] Its identities; two streams that share one are one.
+	 */
+	private static function identities(mixed $stream): array
+	{
+		if (self::isResource($stream)) {
+			// A socket states no wrapper at all.
+			$meta = stream_get_meta_data($stream) + ['wrapper_type' => ''];
+			$stat = $meta['wrapper_type'] === 'plainfile' ? fstat($stream) : false;
+			$ids = ['resource ' . get_resource_id($stream)];
+		} elseif ($stream instanceof StreamInterface) {
+			$uri = $stream->getMetadata('uri');
+			// Silenced: a file that is gone says so with a warning as well as with false.
+			$stat = $stream->getMetadata('wrapper_type') === 'plainfile' && is_string($uri) ? @stat($uri) : false;
+			$ids = ['object ' . spl_object_id($stream)];
+		} else {
+			return [];
+		}
+		if ($stat !== false) {
+			$ids[] = 'file ' . $stat['dev'] . ':' . $stat['ino'];
+		}
+		return $ids;
 	}
 
 	/**
