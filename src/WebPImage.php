@@ -10,6 +10,7 @@
 
 namespace Belisoful\Image;
 
+use Belisoful\Image\ICC\ICCProfile;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Stream\SourceRange;
 use Belisoful\Image\Stream\StreamIO;
@@ -661,11 +662,7 @@ class WebPImage extends ImageFile
 		foreach (array_keys($found) as $name) {
 			$found[$name][2] = function () use ($chunk, $parsed): void {
 				$parsed?->removeUnknownData();
-				if ($parsed === null || $parsed->getTagSignatures() === []) {
-					$this->dropChunks([$chunk]);   // no profile, or one that describes no color
-					return;
-				}
-				$chunk->setData($parsed->toBinary());
+				$this->writeProfileChunk($chunk, $parsed);
 			};
 		}
 		$excess = $parsed === null ? 0 : strlen($profile) - self::profileLength($profile);
@@ -679,6 +676,32 @@ class WebPImage extends ImageFile
 			];
 		}
 		return $found;
+	}
+
+	/**
+	 * Writes a color profile a scrub has cleaned into the `ICCP` chunk it was read from
+	 * ({@see writeProfileChunk()}).
+	 * @param ICCProfile $profile The profile, as cleaned.
+	 */
+	protected function writeCleanedProfile(ICCProfile $profile): void
+	{
+		$this->writeProfileChunk($this->_riff->getChunk(RIFFChunkType::ICCProfile), $profile);
+	}
+
+	/**
+	 * Writes a color profile into an `ICCP` chunk, which stays the chunk it is to whatever
+	 * else a scrub found in it.  Bytes that are no profile, or a profile left with no tag,
+	 * describe no color, and go with their chunk.
+	 * @param ImageChunk $chunk The chunk.
+	 * @param ?ICCProfile $profile The profile, or null where the chunk holds none.
+	 */
+	private function writeProfileChunk(ImageChunk $chunk, ?ICCProfile $profile): void
+	{
+		if ($profile === null || $profile->getTagSignatures() === []) {
+			$this->dropChunks([$chunk]);
+			return;
+		}
+		$chunk->setData($profile->toBinary());
 	}
 
 	/**

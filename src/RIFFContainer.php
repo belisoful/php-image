@@ -98,11 +98,27 @@ class RIFFContainer
 	 */
 	private ?ImageChunk $_unpadded = null;
 
+	/**
+	 * @var ?array{0: ImageChunk, 1: int, 2: int} The last chunk as it was read, where it
+	 *   states more than the container holds of it ({@see statedLength()}): the chunk, the
+	 *   size it states and the bytes it held.
+	 */
+	private ?array $_cutShort = null;
+
+	/** @var ?int The size the container's header stated as it was read; null for one built here. */
+	private ?int $_statedSize = null;
+
+	/** @var ?int The length of the container's body as it was read; null for one built here. */
+	private ?int $_readBody = null;
+
 	/** @var ?string The form type of those, or null when none follows. */
 	private ?string $_segmentForm = null;
 
 	/** @var SourceRange|string The bytes after all of that: held, or where a lazy read left them in its source. */
 	private SourceRange|string $_trailing = '';
+
+	/** @var mixed The stream a lazy read left chunks in, which {@see streamTo()} does not write to; null for a container read whole. */
+	private mixed $_source = null;
 
 	/**
 	 * @var array<int, true> The chunks whose headers state the sentinel in the write under
@@ -186,6 +202,8 @@ class RIFFContainer
 		$sizes64 = [];
 		$count = 0;
 		$kept = 0;
+		$stated = 0;
+		$held = 0;
 		$length = ImageFile::sourceEnd($binary);
 		$binary->seek(12);
 		$end = $riff->bodyEnd(substr($header, 4, 4), $sizes64, $length);
@@ -206,6 +224,7 @@ class RIFFContainer
 			// there, and nothing is counted, held or sought by a number no file backs.
 			$room = $end - $start - 8;
 			$held = min($size, $room);
+			$stated = $size;
 			$whole = 8 + $held + (($held & 1) && $held < $room ? 1 : 0); // header + payload + even-length pad
 			$isList = $id === RIFFChunkType::RiffList && $held >= 4;
 			$qualified = $isList ? $id . ':' . $binary->readBytes(4) : $id;
@@ -246,6 +265,8 @@ class RIFFContainer
 		// follow the container, and the rest.
 		$riff->_remainder = $start < $end ? $binary->readBytes($end - $start) : '';
 		$riff->_unpadded = self::findUnpadded($riff->_chunks, $end);
+		$riff->_cutShort = $riff->_chunks !== [] && $stated > $held ? [end($riff->_chunks), $stated, $held] : null;
+		$riff->noteStatedSize(substr($header, 4, 4), $end);
 		$from = $at = max($start, $end);
 		while ($at + 12 <= $length) {
 			$binary->seek($at);
@@ -260,6 +281,7 @@ class RIFFContainer
 		$riff->_segments = $at > $from ? new SourceRange($stream, $from, $at - $from) : '';
 		$riff->_trailing = $length > $at ? new SourceRange($stream, $at, $length - $at) : '';
 		$riff->_held = $kept;
+		$riff->_source = $stream;
 		return $riff;
 	}
 
@@ -549,11 +571,16 @@ class RIFFContainer
 		$parts = [$this->_signature, '', $this->getFormType()];
 		$length = strlen($parts[2]);
 		foreach ($this->getChunks() as $chunk) {
-			$data = $chunk->getData();
-			$parts[] = $chunk->getType() . self::packSize($this->storedSize($chunk, strlen($data)), $big);
-			$parts[] = $data;
-			$parts[] = str_repeat("\0", $pad = $this->padLength($chunk, strlen($data)));   // pad to an even length
-			$length += 8 + strlen($data) + $pad;
+			$held = $chunk->getHeldSize();
+			$parts[] = $chunk->getType() . self::packSize($this->storedSize($chunk, $held), $big);
+			// A list hands back its pieces as they are held, so that no list is composed
+			// into a string of its own before the file is: each such string was one more
+			// copy of everything the list holds.
+			foreach (self::payloadParts($chunk) as $part) {
+				$parts[] = $part;
+			}
+			$parts[] = str_repeat("\0", $pad = $this->padLength($chunk, $held));   // pad to an even length
+			$length += 8 + $held + $pad;
 		}
 		// What the file held past its last chunk goes back where it stood: the bytes the
 		// container counted as its own, the RIFF chunks that follow it, and the rest.
@@ -570,13 +597,15 @@ class RIFFContainer
 	 * source in bounded memory and rebuilding every other (loaded or edited) chunk, so a
 	 * container opened with {@see fromStreamLazy()} is rewritten without holding its large
 	 * payloads.  The RIFF size header is computed from the chunk sizes, deferred included.
+	 * The target is not the source the chunks are copied from ({@see StreamIO::assertNotSource()}).
 	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
-	 * @throws \InvalidArgumentException When the target is neither.
+	 * @throws \InvalidArgumentException When the target is neither, or is the source of a lazy read.
 	 * @throws \RuntimeException When the target stops accepting bytes.
 	 * @return int The number of bytes written.
 	 */
 	public function streamTo(mixed $target): int
 	{
+		StreamIO::assertNotSource($target, $this->_source);
 		$big = $this->getIsBigEndian();
 		$this->updateSize64();
 		$bodyLength = strlen($this->getFormType());
@@ -598,15 +627,29 @@ class RIFFContainer
 				$written += StreamIO::writeAll($target, str_repeat("\0", $this->padLength($chunk, $held)));
 				continue;
 			}
-			$data = $chunk->getData();
-			$bytes = $chunk->getType() . self::packSize($this->storedSize($chunk, strlen($data)), $big) . $data;
-			$written += StreamIO::writeAll($target, $bytes . str_repeat("\0", $this->padLength($chunk, strlen($data))));
+			$held = $chunk->getHeldSize();
+			$written += StreamIO::writeAll($target, $chunk->getType() . self::packSize($this->storedSize($chunk, $held), $big));
+			foreach (self::payloadParts($chunk) as $part) {
+				$written += StreamIO::writeAll($target, $part);
+			}
+			$written += StreamIO::writeAll($target, str_repeat("\0", $this->padLength($chunk, $held)));
 		}
 		$written += StreamIO::writeAll($target, $this->_remainder);
 		foreach ([$this->_segments, $this->_trailing] as $rest) {
 			$written += is_string($rest) ? StreamIO::writeAll($target, $rest) : $rest->writeTo($target);
 		}
 		return $written;
+	}
+
+	/**
+	 * Returns the payload of a chunk as the pieces it is held in: a list's are its own
+	 * ({@see RIFFList::toParts()}), and any other chunk's is its bytes.
+	 * @param ImageChunk $chunk The chunk, which is not left in its source.
+	 * @return array<int, string> The pieces, in order.
+	 */
+	protected static function payloadParts(ImageChunk $chunk): array
+	{
+		return $chunk instanceof RIFFList ? $chunk->toParts() : [$chunk->getData()];
 	}
 
 	/**
@@ -630,8 +673,9 @@ class RIFFContainer
 		$end = $this->bodyEnd(substr($bytes, 4, 4), $sizes64, $len);
 		$count = 0;
 		$total = $len;
-		[$this->_chunks, $this->_remainder] = self::parseChunks($bytes, 12, $end, 0, 0, $this->getIsBigEndian(), $sizes64, $count, $total);
+		[$this->_chunks, $this->_remainder, $this->_cutShort] = self::parseChunks($bytes, 12, $end, 0, 0, $this->getIsBigEndian(), $sizes64, $count, $total);
 		$this->_unpadded = self::findUnpadded($this->_chunks, $end);
+		$this->noteStatedSize(substr($bytes, 4, 4), $end);
 		$big = $this->getIsBigEndian();
 		$this->_plainSize = self::unpackSize(substr($bytes, 4, 4), $big) !== RIFFChunkType::Size64Sentinel;
 		foreach ($this->getIsSize64() ? $this->_chunks : [] as $chunk) {
@@ -652,8 +696,9 @@ class RIFFContainer
 	/**
 	 * Works out where the container ends: eight bytes of header and the size it states,
 	 * with the byte that pads an odd one.  A size that reaches past the end of the file,
-	 * or is too small to hold the form type, says nothing, and the container then runs to
-	 * the end of the file.
+	 * or is too small to hold the form type -- or, in a 64-bit file, its size table
+	 * ({@see readSize64Chunk()}) -- says nothing, and the container then runs to the end
+	 * of the file.
 	 * @param string $stored The four bytes of the size, as stored.
 	 * @param array<string, int> $sizes64 The real sizes of a 64-bit container, from its `ds64` chunk.
 	 * @param int $length The length of the file.
@@ -667,6 +712,22 @@ class RIFFContainer
 		}
 		$end = 8 + $size + ($size & 1);
 		return $size < 4 || $end > $length ? $length : $end;
+	}
+
+	/**
+	 * Notes the size the container's header states and the length of the body it was read
+	 * with.  A size that says nothing ({@see bodyEnd()}) -- one past the end of the file, one
+	 * too small for the form type, an odd one the bytes do not pad -- is the file's own, and
+	 * a write that leaves the body the length it was read with writes it back as it was
+	 * ({@see storedSize()}): a file that was only read is written as the bytes it was read
+	 * from.  A write that changes the length states the length it writes.
+	 * @param string $stored The four bytes of the size, as stored.
+	 * @param int $end Where the container was found to end.
+	 */
+	protected function noteStatedSize(string $stored, int $end): void
+	{
+		$this->_statedSize = self::unpackSize($stored, $this->getIsBigEndian());
+		$this->_readBody = $end - 8;
 	}
 
 	/**
@@ -804,6 +865,28 @@ class RIFFContainer
 	}
 
 	/**
+	 * Tells the size a chunk's header is to state.  The last chunk of a walk may state more
+	 * than the bytes hold of it, as the last chunk of a file cut short does; while it is
+	 * still the last and holds what it held, it is written back stating what it stated, so
+	 * that a file that was only read is written as it was read.  A chunk after it, or a
+	 * change to what it holds, has it state its length: a size reaching past it would take
+	 * in what follows.
+	 * @param ImageChunk $chunk The chunk.
+	 * @param int $length The length of its payload.
+	 * @param array<int, ImageChunk> $chunks The chunks it is written among.
+	 * @param ?array{0: ImageChunk, 1: int, 2: int} $cutShort The chunk of the walk that was
+	 *   cut short, as {@see parseChunks()} gives it; null where none was.
+	 * @return int The size to state.
+	 */
+	public static function statedLength(ImageChunk $chunk, int $length, array $chunks, ?array $cutShort): int
+	{
+		if ($cutShort === null || $chunk !== $cutShort[0] || $length !== $cutShort[2] || $chunk !== end($chunks)) {
+			return $length;
+		}
+		return $cutShort[1];
+	}
+
+	/**
 	 * Tells how many bytes pad a chunk to an even length: one after an odd payload, and
 	 * none after the last chunk of the container where it was read without one.
 	 * @param ImageChunk $chunk The chunk.
@@ -837,13 +920,17 @@ class RIFFContainer
 	 * @param ?int $length The length of the source a lazy read found the data in; null for a
 	 *   read of the whole.
 	 * @throws \UnexpectedValueException When the walk meets more chunks than its ceiling and length allow.
-	 * @return array{0: array<int, ImageChunk>, 1: string} The chunks and the trailing remainder.
+	 * @return array{0: array<int, ImageChunk>, 1: string, 2: ?array{0: ImageChunk, 1: int, 2: int}}
+	 *   The chunks, the trailing remainder, and the last chunk where it states more than the
+	 *   bytes hold of it: the chunk, the size it states and the bytes it holds
+	 *   ({@see statedLength()}).
 	 */
 	public static function parseChunks(string $bytes, int $start, int $end, int $origin = 0, int $depth = 0, bool $bigEndian = false, array $sizes64 = [], int &$count = 0, ?int &$total = null, ?int $length = null): array
 	{
 		$chunks = [];
 		$total ??= strlen($bytes);
 		$i = $start;
+		$cutShort = null;
 		while ($i + 8 <= $end) {
 			$id = substr($bytes, $i, 4);
 			$size = self::unpackSize(substr($bytes, $i + 4, 4), $bigEndian);
@@ -852,6 +939,7 @@ class RIFFContainer
 			}
 			$payload = substr($bytes, $i + 8, max(0, min($size, $end - $i - 8)));
 			ImageFile::assertPartCount(++$count, $total, $length);
+			$held = strlen($payload);
 			if ($id === RIFFChunkType::RiffList && strlen($payload) >= 4 && $depth < RIFFList::MaxDepth) {
 				$list = new (static::ListClass)($id, $size, $origin + $i + 8, $payload, $depth, $bigEndian);
 				$list->sharePartCount($count, $total, $length);
@@ -859,9 +947,10 @@ class RIFFContainer
 			} else {
 				$chunks[] = new (static::ChunkClass)($id, $size, $origin + $i + 8, $payload);
 			}
+			$cutShort = $size > $held ? [end($chunks), $size, $held] : null;
 			$i += 8 + $size + ($size & 1); // payload padded to an even length
 		}
-		return [$chunks, $i < $end ? substr($bytes, $i, $end - $i) : ''];
+		return [$chunks, $i < $end ? substr($bytes, $i, $end - $i) : '', $cutShort];
 	}
 	//
 	// ─── The 64-bit size chunk ───────────────────────────────────────────────
@@ -905,6 +994,12 @@ class RIFFContainer
 				break;
 			}
 			$sizes[substr($payload, $entry, 4)] = self::unpackSize64(substr($payload, $entry + 4, 8));
+		}
+		// A container too short to hold the form type and this table says nothing of where it
+		// ends, as a size under four does ({@see bodyEnd()}): read as the end, the eager
+		// reader found no table and the lazy one a table past the end of its container.
+		if ($sizes[''] < 12 + strlen($payload)) {
+			unset($sizes['']);
 		}
 		// Eight bytes with the top bit set read as a negative number, which is no size: the
 		// chunk is then as long as its own header says, and ends with the file.
@@ -953,6 +1048,7 @@ class RIFFContainer
 			if (!isset($slots[$type])) {
 				continue;
 			}
+			$length = self::statedLength($chunk, $length, $this->_chunks, $this->_cutShort);
 			$first[$type] ??= $length;
 			if (!isset($this->_plainChunks[spl_object_id($chunk)]) && ($taken[$type] ??= $length) === $length) {
 				$this->_sentinelChunks[spl_object_id($chunk)] = true;
@@ -964,7 +1060,9 @@ class RIFFContainer
 				$payload[$slots[$type] + $byte] = $size[$byte];
 			}
 		}
-		$size = self::packSize64($body);
+		// The container's own size as it was read, while the body has the length it was read
+		// with: a size that says nothing is the file's, as the one in the header is.
+		$size = $body === $this->_readBody ? substr($payload, 0, 8) : self::packSize64($body);
 		for ($byte = 0; $byte < 8; $byte++) {
 			$payload[$byte] = $size[$byte];
 		}
@@ -974,7 +1072,9 @@ class RIFFContainer
 
 	/**
 	 * Returns the size to store in a 32-bit header: the sentinel where a 64-bit container
-	 * carries the real size in `ds64`, and the size itself otherwise.  Which headers those
+	 * carries the real size in `ds64`, and the size itself otherwise -- or the size that was
+	 * read, where the chunk is the last of the file cut short ({@see statedLength()}) or the
+	 * container's body has the length it was read with ({@see noteStatedSize()}).  Which headers those
 	 * are is what {@see updateSize64()} found when the write began, so the table is read
 	 * once for the write and not once for every chunk.
 	 * @param ?ImageChunk $chunk The chunk, or null for the container's own size.
@@ -984,7 +1084,13 @@ class RIFFContainer
 	protected function storedSize(?ImageChunk $chunk, int $size): int
 	{
 		$sentinel = $chunk === null ? $this->_sentinelSize : isset($this->_sentinelChunks[spl_object_id($chunk)]);
-		return $sentinel ? RIFFChunkType::Size64Sentinel : $size;
+		if ($sentinel) {
+			return RIFFChunkType::Size64Sentinel;
+		}
+		if ($chunk !== null) {
+			return self::statedLength($chunk, $size, $this->_chunks, $this->_cutShort);
+		}
+		return $size === $this->_readBody ? (int) $this->_statedSize : $size;
 	}
 
 	/**
