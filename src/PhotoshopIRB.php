@@ -10,6 +10,7 @@
 
 namespace Belisoful\Image;
 
+use Belisoful\Image\ICC\ICCProfile;
 use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\XMP;
@@ -61,6 +62,12 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	 *   A subclass names its own here to have that created instead.
 	 */
 	public const XmpClass = XMP::class;
+
+	/**
+	 * @var class-string<ICCProfile> The class created for the copy of the color profile.
+	 *   A subclass names its own here to have that created instead.
+	 */
+	public const IccClass = ICCProfile::class;
 
 	/**
 	 * @var class-string<PhotoshopResource> The class created for Photoshop resources.
@@ -708,6 +715,11 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 				$unread["$name: $inner"] = $what;
 			}
 		}
+		$profile = ($types & PrivacyCategory::UnknownBlock) ? $this->readProfileCopy() : null;
+		$what = $profile?->describeUnknownData();
+		if ($what !== null) {
+			$unread['copy of ICC profile: ICC profile data of unknown purpose'] = $what;
+		}
 		foreach ($this->getIPTC()?->getUnreadData($types) ?? [] as $name => $what) {
 			$unread["IPTC $name"] = $what;
 		}
@@ -773,7 +785,8 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	 * copyright and URL resources, the version info, and the embedded thumbnails — and
 	 * scrubs the embedded IPTC record set and the copies of the Exif block and the XMP
 	 * packet with the same flags, so each is redacted rather than dropped.  Layout,
-	 * resolution, guide, and colour resources are left.  Under
+	 * resolution, guide, and colour resources are left; the copy of the color profile
+	 * loses the tags a scrub takes out of the file's own ({@see ICCProfile::PrivacyTags}).  Under
 	 * {@see PrivacyCategory::UnknownBlock} the bytes that are no resource's are dropped
 	 * as well ({@see getLooseLength()}), counted as one.
 	 * @param int $types The {@see PrivacyCategory} flags to remove. Default {@see PrivacyCategory::All}.
@@ -802,6 +815,22 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 				$removed += $count;
 			}
 		}
+		// The copy of the color profile, held to what a profile is and whose text beside
+		// its description and copyright goes by category, as the file's own is.  One that
+		// is not of the length it states went whole above where a scrub of unknown blocks
+		// was asked for, which is the only one that holds it to what a profile is.
+		$profile = $this->getICCProfile();
+		$parsed = $profile === null ? null : static::IccClass::parse($profile);
+		$count = ($types & PrivacyCategory::UnknownBlock) && $parsed?->removeUnknownData() > 0 ? 1 : 0;
+		$count += (int) $parsed?->removePrivateTags($types);
+		if ($count > 0) {
+			if ($parsed->getTagSignatures() === []) {
+				$this->removeResource(PhotoshopResource::ICCProfile);   // it describes no color
+			} else {
+				$this->getResource(PhotoshopResource::ICCProfile)->setData($parsed->toBinary());
+			}
+			$removed += $count;
+		}
 		foreach (self::PrivacyResources as $flag => $ids) {
 			if (($types & $flag) === 0) {
 				continue;
@@ -829,6 +858,18 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 			}
 		}
 		return $removed;
+	}
+
+	/**
+	 * Reads the copy of the color profile as a profile, where the resource is held to its
+	 * definition ({@see isHeldToDefinition()}): one of a length its header does not state
+	 * is reported whole, as a resource holding more than it is defined to.
+	 * @return ?ICCProfile The profile, or null where there is none to read.
+	 */
+	protected function readProfileCopy(): ?ICCProfile
+	{
+		$resource = $this->getResource(PhotoshopResource::ICCProfile);
+		return $resource === null || !self::isHeldToDefinition($resource) ? null : static::IccClass::parse($resource->getData());
 	}
 
 	/**

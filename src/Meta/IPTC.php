@@ -151,7 +151,12 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 */
 	private ?array $_declared = null;
 
-	/** @var array<string, true> The numeric datasets read from a value that is not the size of their number, by tag id. */
+	/**
+	 * @var array<string, string> The numeric datasets read from a value that is not the
+	 *   size of their number, by tag id, each with the bytes it was read as.  The number
+	 *   is what the first bytes spell; the dataset is written back as the bytes, since a
+	 *   number written in its place cut the text a file held there to two bytes.
+	 */
 	private array $_misfit = [];
 
 	/**
@@ -203,6 +208,8 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	public const PROP_DATE = 1 << 8;
 	public const PROP_TIME = 1 << 9;
 	public const PROP_LEFT_ZERO = 1 << 10;
+	/** A number stated in as few octets as it needs, up to those of its type: IIM's sizes of the object data. */
+	public const PROP_UP_TO_SIZE = 1 << 11;
 
 	/** @var array<string, array{0: int, 1: int, 2: string, 3: int, 4: ?int, 5: ?int, 6: int}> Map of tag id to [Record, TagId, TagName, Type, Min, Max, Properties]. */
 	public const TAG_MAP = [
@@ -324,15 +331,15 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 
 		// IPTC PreObjectData Tags #7
 		IPTCTags::SizeMode => [IPTCRecords::PreObjectData, 10, 'SizeMode', self::TYPE_UINT8, null, null, 0],
-		IPTCTags::MaxSubfileSize => [IPTCRecords::PreObjectData, 20, 'MaxSubfileSize', self::TYPE_UINT16, null, null, 0],
-		IPTCTags::ObjectSizeAnnounced => [IPTCRecords::PreObjectData, 90, 'ObjectSizeAnnounced', self::TYPE_UINT16, null, null, 0],
-		IPTCTags::MaximumObjectSize => [IPTCRecords::PreObjectData, 95, 'MaximumObjectSize', self::TYPE_UINT16, null, null, 0],
+		IPTCTags::MaxSubfileSize => [IPTCRecords::PreObjectData, 20, 'MaxSubfileSize', self::TYPE_UINT32, null, null, self::PROP_UP_TO_SIZE],
+		IPTCTags::ObjectSizeAnnounced => [IPTCRecords::PreObjectData, 90, 'ObjectSizeAnnounced', self::TYPE_UINT32, null, null, self::PROP_UP_TO_SIZE],
+		IPTCTags::MaximumObjectSize => [IPTCRecords::PreObjectData, 95, 'MaximumObjectSize', self::TYPE_UINT32, null, null, self::PROP_UP_TO_SIZE],
 
 		// IPTC ObjectData Tags #8
 		IPTCTags::SubFile => [IPTCRecords::ObjectData, 10, 'SubFile', self::TYPE_UNDEF, null, null, self::PROP_REPEATABLE],
 
 		// IPTC PostObjectData Tags #9
-		IPTCTags::ConfirmedObjectSize => [IPTCRecords::PostObjectData, 10, 'ConfirmedObjectSize', self::TYPE_UINT16, null, null, 0],
+		IPTCTags::ConfirmedObjectSize => [IPTCRecords::PostObjectData, 10, 'ConfirmedObjectSize', self::TYPE_UINT32, null, null, self::PROP_UP_TO_SIZE],
 	];
 
 	/** @var array<string, string> Alternative tag names mapped to their tag id. */
@@ -672,8 +679,8 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 				continue;
 			}
 			$last = $tag;
-			$stored = strlen((string) $value);
-			$value = $this->decodeValue($tag, $value, $record, $tagid, $charset);
+			$bytes = (string) $value;
+			$value = $this->decodeValue($tag, $bytes, $record, $tagid, $charset);
 
 			// Held as it was read, and not as a caller's value is taken: cut to the length
 			// the dataset allows and filtered to the characters it takes, a caption of
@@ -683,11 +690,11 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 				$this->_d[$tag] = [];   // holds the dataset's place in the order of the file
 			} elseif (!$this->contains($tag)) {
 				$this->_d[$tag] = $value;
-				if (is_int($value) && $stored !== self::TAG_MAP[$tag][self::TYPE_KEY]) {
-					$this->_misfit[$tag] = true;   // the three numeric types are named by their sizes: 1, 2 and 4
+				if (is_int($value) && !self::fitsNumber($tag, strlen($bytes))) {
+					$this->_misfit[$tag] = $bytes;
 				}
 			} else {
-				$loose += 5 + $stored;   // the first of a dataset that has one value is the one that is read
+				$loose += 5 + strlen($bytes);   // the first of a dataset that has one value is the one that is read
 			}
 		}
 		foreach ($repeated as $tag => $values) {
@@ -705,6 +712,20 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 		$this->_asRead = true;
 		$this->_raw = substr($iptc_block, $start, $end - $start);
 		return true;
+	}
+
+	/**
+	 * Tells whether a numeric dataset was stored in as many bytes as its number has: the
+	 * three numeric types are named by their sizes, 1, 2 and 4, and the sizes of the
+	 * object data IIM allows in up to four ({@see PROP_UP_TO_SIZE}).
+	 * @param string $tag The canonical tag id of a numeric dataset.
+	 * @param int $length The bytes it was stored in.
+	 * @return bool Whether they are a number of its type.
+	 */
+	protected static function fitsNumber(string $tag, int $length): bool
+	{
+		$size = self::TAG_MAP[$tag][self::TYPE_KEY];
+		return self::TAG_MAP[$tag][self::PROPERTY_KEY] & self::PROP_UP_TO_SIZE ? $length >= 1 && $length <= $size : $length === $size;
 	}
 
 	/**
@@ -758,8 +779,13 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 * Where there is nothing to convert with, text beyond ASCII in any set but UTF-8 is
 	 * held as what its bytes spell in another set, and that is not what it says.  The
 	 * bytes are noted, so that a write of the set puts them back and not the misreading
-	 * of them.  Where there is, a conversion that fails says the bytes are not of the set,
-	 * and the reading of last resort is all they have.
+	 * of them.  So are they where the conversion from the set the block declares fails:
+	 * an iconv that converts Latin-1 need not know every set -- the one of macOS and the
+	 * one of musl know neither CSN 369103 nor JIS X 0201 -- and whether it is the set the
+	 * iconv lacks or the bytes that are not of the set, the reading of last resort is not
+	 * shown to be what they say, so that an edit wrote the misreading as UTF-8 under a
+	 * declaration that said so.  A conversion that hands back the bytes it was given
+	 * beyond ASCII was not made, whatever they read as.
 	 * @param string $tag The canonical tag id.
 	 * @param string $value The value bytes.
 	 * @param ?string $charset The character set they are declared to be in, or null
@@ -768,17 +794,18 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 */
 	private function decodeText(string $tag, string $value, ?string $charset): string
 	{
+		$declared = $charset !== null && strcasecmp($charset, 'UTF-8') !== 0;
 		if ($charset !== null) {
 			$text = static::convertText($value, $charset, true);
 			if (preg_match('//u', $text) === 1) {
-				if (!$this->_converts && strcasecmp($charset, 'UTF-8') !== 0 && preg_match('/[\x80-\xFF]/', $value) === 1) {
+				if ($declared && ($text === $value || !$this->_converts) && preg_match('/[\x80-\xFF]/', $value) === 1) {
 					$this->_unconverted[$tag][$text] = $value;
 				}
 				return $text;
 			}
 		}
 		$text = static::decodeUndeclared($value);
-		if (!$this->_converts && $text !== $value && !static::readsAsLatin1($value, $charset)) {
+		if (($declared || !$this->_converts) && $text !== $value && !static::readsAsLatin1($value, $charset)) {
 			$this->_unconverted[$tag][$text] = $value;
 		}
 		return $text;
@@ -866,10 +893,12 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 * fallback character set — or, where that is the ASCII or the UTF-8 it cannot be, as
 	 * Windows-1252, which is what software that declared nothing most often wrote.  Read
 	 * as ASCII instead, such text failed to convert and was then lost to the first edit.
+	 * It is how any text of a file that names no character set is read: {@see PhotoshopFileInfo}
+	 * reads the EXIF and Photoshop fields it gathers by it.
 	 * @param string $value The value bytes.
 	 * @return string The text as UTF-8.
 	 */
-	protected static function decodeUndeclared(string $value): string
+	public static function decodeUndeclared(string $value): string
 	{
 		if (preg_match('//u', $value) === 1) {
 			return $value;
@@ -1176,6 +1205,9 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			foreach (is_array($values) ? $values : [$values] as $index => $value) {
 				if ($id === IPTCTags::CodedCharacterSet) {
 					$result .= self::datasetBinary(1, 90, $escape);
+				} elseif (isset($this->_misfit[$id])) {
+					// A number held as the bytes it was read as, which spell more than one.
+					$result .= self::datasetBinary(self::TAG_MAP[$id][self::RECORD_KEY], self::TAG_MAP[$id][self::TAGID_KEY], $this->_misfit[$id]);
 				} else {
 					$result .= self::tagBinary($id, $text[$id][$index] ?? $value, 'UTF-8');
 				}
@@ -1423,31 +1455,41 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	/**
 	 * Replaces every dataset with those of the given data.  Existing datasets are cleared
 	 * first, then each pair goes through {@see add()}, so names resolve and values coerce
-	 * as usual.
-	 * @param mixed $data The datasets to copy in.
-	 * @throws \InvalidArgumentException When the data is not iterable.
+	 * as usual, and text another set read unconverted is written as the bytes it read,
+	 * as {@see mergeWith()} writes it.  The replacement is whole or not at all: where a
+	 * pair is refused, the set is put back as it was before it was cleared.  Null leaves
+	 * the set as it is.
+	 * @param mixed $data The datasets to copy in: an array, a {@see \Traversable} or null.
+	 * @throws \InvalidArgumentException When the data is neither iterable nor null, or a
+	 *   key of the data is not a dataset.
 	 */
 	public function copyFrom(mixed $data): void
 	{
-		// mergeWith() rejects a non-iterable, so check before clearing: a bad argument
-		// must leave the existing datasets untouched.
-		if (!is_iterable($data)) {
-			throw new \InvalidArgumentException(sprintf('IPTC datasets must be merged from an array or a Traversable; \'%s\' given.', get_debug_type($data)));
-		}
-		if ($this->getCount() > 0) {
-			$this->clear();
-		}
-		$this->mergeWith($data);
+		$this->changeWhole(function () use ($data): bool {
+			// mergeWith() rejects a non-iterable, so only what it takes clears the set: a
+			// bad argument must leave the existing datasets untouched.
+			if (is_iterable($data) && $this->getCount() > 0) {
+				$this->clear();
+			}
+			$this->mergeWith($data);
+			return true;
+		});
 	}
 
 	/**
 	 * Merges datasets in, keeping existing ones and overwriting on a repeated key.  Each
-	 * pair goes through {@see add()}, so names resolve and values coerce as usual.
-	 * @param mixed $data The datasets to merge in: an array or a {@see \Traversable}.
-	 * @throws \InvalidArgumentException When the data is neither.
+	 * pair goes through {@see add()}, so names resolve and values coerce as usual.  A
+	 * merge that is refused -- a key that is no dataset -- leaves the set as it was, and
+	 * null leaves it as it is.
+	 * @param mixed $data The datasets to merge in: an array, a {@see \Traversable} or null.
+	 * @throws \InvalidArgumentException When the data is neither iterable nor null, or a
+	 *   key of the data is not a dataset.
 	 */
 	public function mergeWith(mixed $data): void
 	{
+		if ($data === null) {
+			return;
+		}
 		if (!is_iterable($data)) {
 			throw new \InvalidArgumentException(sprintf('IPTC datasets must be merged from an array or a Traversable; \'%s\' given.', get_debug_type($data)));
 		}
@@ -1461,6 +1503,14 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 				foreach ((array) ($this->_d[$id] ?? []) as $value) {
 					if (isset($texts[(string) $value])) {
 						$this->_unconverted[$id][(string) $value] = $texts[(string) $value];
+					}
+				}
+			}
+			// So is a number another set read from bytes that spell more than it.
+			if ($data instanceof self) {
+				foreach ($data->_misfit as $id => $bytes) {
+					if (($this->_d[$id] ?? null) === ($data->_d[$id] ?? false)) {
+						$this->_misfit[$id] = $bytes;
 					}
 				}
 			}

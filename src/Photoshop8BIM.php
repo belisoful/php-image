@@ -54,7 +54,7 @@ class Photoshop8BIM
 				throw new \InvalidArgumentException('Photoshop8BIM cannot look at the start of a stream that does not seek.');
 			}
 			$place = ftell($data);
-			$id = fread($data, strlen(self::PHOTOSHOP_HEADER));
+			$id = self::readFully($data, strlen(self::PHOTOSHOP_HEADER));
 			fseek($data, $place);
 			return $id === self::PHOTOSHOP_HEADER;
 		}
@@ -69,6 +69,45 @@ class Photoshop8BIM
 	private static function isSeekable(mixed $stream): bool
 	{
 		return stream_get_meta_data($stream)['seekable'];
+	}
+
+	/**
+	 * Reads bytes from a stream until there are as many as asked for or it ends.  A
+	 * stream may hand back fewer than it is asked for and still hold more -- PHP's own
+	 * read of a stream another wrapper serves returns after one read of that wrapper --
+	 * so a single read was not the bytes there are, and a header split across two was
+	 * taken for no header.
+	 * @param resource $stream The stream.
+	 * @param int $length The bytes wanted.
+	 * @return string The bytes read: fewer only where the stream ended.
+	 */
+	private static function readFully(mixed $stream, int $length): string
+	{
+		$bytes = '';
+		while (strlen($bytes) < $length && !feof($stream)) {
+			$part = fread($stream, $length - strlen($bytes));
+			if ($part === false || $part === '') {
+				break;
+			}
+			$bytes .= $part;
+		}
+		return $bytes;
+	}
+
+	/**
+	 * Skips the bytes of a stream up to and past the next zero byte, as long as it comes
+	 * within a number of bytes from a place.
+	 * @param resource $stream The stream.
+	 * @param int $from The place the bound is counted from.
+	 * @param int $within The bytes from that place the zero must lie within.
+	 * @return bool Whether the zero byte was found there.
+	 */
+	private static function skipPastZero(mixed $stream, int $from, int $within): bool
+	{
+		do {
+			$byte = self::readFully($stream, 1);
+		} while ($byte !== '' && $byte !== "\0" && (int) ftell($stream) - $from < $within);
+		return $byte === "\0";
 	}
 
 	/**
@@ -166,40 +205,43 @@ class Photoshop8BIM
 
 	/**
 	 * Positions a Photoshop stream at its IPTC payload and returns the payload length.
+	 * Each part is read whole however few bytes a read of the stream hands back, and a
+	 * stream that does not begin with the Photoshop header is no Photoshop block, as a
+	 * string that does not is: taken for one, the bytes of any other block were read
+	 * as a payload.
 	 * @param resource $stream The Photoshop resource stream.
-	 * @return false|int The payload length, or false on a malformed block.
+	 * @return null|false|int The payload length, null when not Photoshop, or false on a malformed block.
 	 */
-	private static function iptcDecodeStream(mixed $stream): false|int
+	private static function iptcDecodeStream(mixed $stream): false|null|int
 	{
 		$startPosition = (int) ftell($stream);
-		$i = 0;
-		while (!feof($stream) && (fgetc($stream) !== "\0") && $i++ < 20) {
+		if (self::readFully($stream, strlen(self::PHOTOSHOP_HEADER)) !== self::PHOTOSHOP_HEADER) {
+			self::giveBack($stream, $startPosition);
+			return null;
 		}
-		if ($i >= 20) {
+		if (!self::skipPastZero($stream, $startPosition, 21)) {
 			return self::giveBack($stream, $startPosition);
 		}
-		if (fread($stream, 4) !== self::PHOTOSHOP_8BIM_TYPE) {
+		$type = self::readFully($stream, 4);
+		if ($type !== self::PHOTOSHOP_8BIM_TYPE) {
 			return self::giveBack($stream, $startPosition);
 		}
-		$tag = fread($stream, 2);
+		$tag = self::readFully($stream, 2);
 		if (strlen($tag) !== 2 || unpack('n', $tag)[1] !== self::IPTCData) {
 			return self::giveBack($stream, $startPosition);
 		}
-		$i = 0;
-		while (!feof($stream) && (fgetc($stream) !== "\0") && $i++ <= 256) {
-		}
-		if ($i > 256) {
+		if (!self::skipPastZero($stream, (int) ftell($stream), 257)) {
 			return self::giveBack($stream, $startPosition);
 		}
 		if (((int) ftell($stream) - $startPosition) & 1) {
-			if (strlen((string) fread($stream, 1)) !== 1) {
+			if (strlen(self::readFully($stream, 1)) !== 1) {
 				return self::giveBack($stream, $startPosition);
 			}
 		}
-		$length = fread($stream, 4);
-		if (strlen($length) !== 4) {
+		$size = self::readFully($stream, 4);
+		if (strlen($size) !== 4) {
 			return self::giveBack($stream, $startPosition);
 		}
-		return unpack('N', $length)[1];
+		return unpack('N', $size)[1];
 	}
 }
