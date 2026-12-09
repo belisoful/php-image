@@ -44,6 +44,13 @@ class APNGFrame
 	/** @var int Blend: composite the frame over the region using its alpha. */
 	public const BlendOver = 1;
 
+	/**
+	 * @var int The largest number a PNG's four-byte unsigned field holds: the
+	 *   specification limits each to 2^31 - 1, so that a reader in a language with no
+	 *   unsigned integers can read it.
+	 */
+	public const MaxFourByte = 0x7FFFFFFF;
+
 	/** @var float The longest delay {@see setDelaySeconds()} can state: 65,535 hundredths of a second. */
 	public const MaxDelaySeconds = 655.35;
 
@@ -83,10 +90,14 @@ class APNGFrame
 		return $this->_width;
 	}
 
-	/** @param int $value The frame width in pixels. */
+	/**
+	 * @param int $value The frame width in pixels (0-2147483647, the most a PNG's four-byte number holds).
+	 * @throws \InvalidArgumentException When the number is outside that range.
+	 */
 	public function setWidth(int $value): void
 	{
-		$this->_width = max(0, $value);
+		static::assertFieldRange('frame width', $value, self::MaxFourByte);
+		$this->_width = $value;
 	}
 
 	/** @return int The frame height in pixels. */
@@ -95,10 +106,14 @@ class APNGFrame
 		return $this->_height;
 	}
 
-	/** @param int $value The frame height in pixels. */
+	/**
+	 * @param int $value The frame height in pixels (0-2147483647, the most a PNG's four-byte number holds).
+	 * @throws \InvalidArgumentException When the number is outside that range.
+	 */
 	public function setHeight(int $value): void
 	{
-		$this->_height = max(0, $value);
+		static::assertFieldRange('frame height', $value, self::MaxFourByte);
+		$this->_height = $value;
 	}
 
 	/** @return int The x offset of the frame on the canvas. */
@@ -107,10 +122,14 @@ class APNGFrame
 		return $this->_xOffset;
 	}
 
-	/** @param int $value The x offset of the frame on the canvas. */
+	/**
+	 * @param int $value The x offset of the frame on the canvas (0-2147483647, the most a PNG's four-byte number holds).
+	 * @throws \InvalidArgumentException When the number is outside that range.
+	 */
 	public function setXOffset(int $value): void
 	{
-		$this->_xOffset = max(0, $value);
+		static::assertFieldRange('frame x offset', $value, self::MaxFourByte);
+		$this->_xOffset = $value;
 	}
 
 	/** @return int The y offset of the frame on the canvas. */
@@ -119,10 +138,14 @@ class APNGFrame
 		return $this->_yOffset;
 	}
 
-	/** @param int $value The y offset of the frame on the canvas. */
+	/**
+	 * @param int $value The y offset of the frame on the canvas (0-2147483647, the most a PNG's four-byte number holds).
+	 * @throws \InvalidArgumentException When the number is outside that range.
+	 */
 	public function setYOffset(int $value): void
 	{
-		$this->_yOffset = max(0, $value);
+		static::assertFieldRange('frame y offset', $value, self::MaxFourByte);
+		$this->_yOffset = $value;
 	}
 
 	/** @return int The delay numerator. */
@@ -131,10 +154,14 @@ class APNGFrame
 		return $this->_delayNum;
 	}
 
-	/** @param int $value The delay numerator. */
+	/**
+	 * @param int $value The delay numerator (0-65535).
+	 * @throws \InvalidArgumentException When the number does not fit its two bytes.
+	 */
 	public function setDelayNum(int $value): void
 	{
-		$this->_delayNum = max(0, $value) & 0xFFFF;
+		static::assertFieldRange('delay numerator', $value, 0xFFFF);
+		$this->_delayNum = $value;
 	}
 
 	/** @return int The delay denominator (0 means 100). */
@@ -143,10 +170,14 @@ class APNGFrame
 		return $this->_delayDen;
 	}
 
-	/** @param int $value The delay denominator (0 means 100). */
+	/**
+	 * @param int $value The delay denominator (0 means 100) (0-65535).
+	 * @throws \InvalidArgumentException When the number does not fit its two bytes.
+	 */
 	public function setDelayDen(int $value): void
 	{
-		$this->_delayDen = max(0, $value) & 0xFFFF;
+		static::assertFieldRange('delay denominator', $value, 0xFFFF);
+		$this->_delayDen = $value;
 	}
 
 	/**
@@ -183,9 +214,13 @@ class APNGFrame
 		return $this->_disposeOp;
 	}
 
-	/** @param int $value The disposal operation (a `Dispose*` constant). */
+	/**
+	 * @param int $value The disposal operation (a `Dispose*` constant), or any other number its byte holds.
+	 * @throws \InvalidArgumentException When the number does not fit its byte.
+	 */
 	public function setDisposeOp(int $value): void
 	{
+		static::assertFieldRange('disposal operation', $value, 0xFF);
 		$this->_disposeOp = $value;
 	}
 
@@ -195,9 +230,13 @@ class APNGFrame
 		return $this->_blendOp;
 	}
 
-	/** @param int $value The blend operation (a `Blend*` constant). */
+	/**
+	 * @param int $value The blend operation (a `Blend*` constant), or any other number its byte holds.
+	 * @throws \InvalidArgumentException When the number does not fit its byte.
+	 */
 	public function setBlendOp(int $value): void
 	{
+		static::assertFieldRange('blend operation', $value, 0xFF);
 		$this->_blendOp = $value;
 	}
 
@@ -238,7 +277,24 @@ class APNGFrame
 	{
 		return pack('NNNN', $this->_width, $this->_height, $this->_xOffset, $this->_yOffset)
 			. pack('nn', $this->_delayNum, $this->_delayDen)
-			. chr($this->_disposeOp & 0xFF) . chr($this->_blendOp & 0xFF);
+			. chr($this->_disposeOp) . chr($this->_blendOp);
+	}
+
+	/**
+	 * Refuses a number a field of a frame control or an animation control cannot hold.  A
+	 * field is written in the bytes the format gives it, and a number past them, or
+	 * under zero, would be written as another number: masked, a play count of 2^32 was
+	 * written as 0, which loops forever.
+	 * @param string $field What the field is, for the message.
+	 * @param int $value The number.
+	 * @param int $max The largest number the field holds; the smallest is zero.
+	 * @throws \InvalidArgumentException When the number is outside 0 to the largest.
+	 */
+	public static function assertFieldRange(string $field, int $value, int $max): void
+	{
+		if ($value < 0 || $value > $max) {
+			throw new \InvalidArgumentException(sprintf('PNG %s \'%s\' must be a whole number from 0 to %d.', $field, $value, $max));
+		}
 	}
 
 	/**

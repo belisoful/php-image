@@ -69,12 +69,14 @@ class GIFExtension
 	private bool $_isRaw = false;
 
 	/**
-	 * @param int $label The extension label. Default {@see GIFBlockType::CommentLabel}.
+	 * @param int $label The extension label (0-255). Default {@see GIFBlockType::CommentLabel}.
 	 * @param array<int, string> $subBlocks The data sub-blocks. Default none.
+	 * @throws \InvalidArgumentException When the label does not fit its byte.
 	 */
 	final public function __construct(int $label = GIFBlockType::CommentLabel, array $subBlocks = [])
 	{
-		$this->_label = $label & 0xFF;
+		GIFFrame::assertFieldRange('extension label', $label, 0xFF);
+		$this->_label = $label;
 		$this->_subBlocks = array_values($subBlocks);
 	}
 
@@ -89,11 +91,13 @@ class GIFExtension
 
 	/**
 	 * Sets the extension label.
-	 * @param int $value The label.
+	 * @param int $value The label (0-255).
+	 * @throws \InvalidArgumentException When the label does not fit its byte.
 	 */
 	public function setLabel(int $value): void
 	{
-		$this->_label = $value & 0xFF;
+		GIFFrame::assertFieldRange('extension label', $value, 0xFF);
+		$this->_label = $value;
 	}
 
 	/**
