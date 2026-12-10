@@ -181,29 +181,6 @@ class WebPImage extends ImageFile
 	}
 
 	/**
-	 * Returns the XMP packet parsed as a {@see \Belisoful\Image\Meta\XMP} DOM.
-	 * @return ?\Belisoful\Image\Meta\XMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?\Belisoful\Image\Meta\XMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.
-	 * @param ?\Belisoful\Image\Meta\XMP $xmp The XMP, or null to drop the chunk.
-	 */
-	public function setXMP(?\Belisoful\Image\Meta\XMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
-	}
-
-	/**
 	 * Returns the EXIF metadata of the `EXIF` chunk, whose payload is bare TIFF bytes
 	 * (WebP carries no `Exif\0\0` segment signature).
 	 * @return ?\Belisoful\Image\Meta\EXIF The EXIF, or null when absent or unparsable.

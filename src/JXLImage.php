@@ -14,7 +14,6 @@ use Belisoful\Image\BMFF\BMFFBox;
 use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\JUMBF\JUMBFBox;
-use Belisoful\Image\Meta\XMP;
 use Belisoful\Image\Stream\BinaryReader;
 use Belisoful\Image\Stream\SourceRange;
 use Belisoful\Image\Stream\StreamIO;
@@ -759,29 +758,6 @@ class JXLImage extends ImageFile
 	public function setXmpText(?string $xmp): void
 	{
 		$this->setMetaBox(self::XmlBox, $xmp);
-	}
-
-	/**
-	 * Returns the parsed XMP packet.
-	 * @return ?XMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?XMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.
-	 * @param ?XMP $xmp The XMP, or null to drop the box.
-	 */
-	public function setXMP(?XMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
 	}
 
 	/**

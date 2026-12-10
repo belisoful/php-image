@@ -288,6 +288,15 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 	}
 
 	/**
+	 * Makes the copy a packet of its own: the document is copied with it, so that a change
+	 * made to one is not made to the other.
+	 */
+	public function __clone()
+	{
+		$this->_dom = clone $this->_dom;
+	}
+
+	/**
 	 * Indicates whether ext-dom, which is suggested rather than required, is loaded.
 	 * Without it a packet reads as absent, as one that does not parse does, and making one
 	 * throws.
@@ -2183,7 +2192,9 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 	{
 		$loose = 0;
 		$wrappers = 0;
-		for ($outer = $this->getRdf()->parentNode; $outer instanceof \DOMElement; $outer = $outer->parentNode) {
+		$top = $this->getRdf();
+		for ($outer = $top->parentNode; $outer instanceof \DOMElement; $outer = $outer->parentNode) {
+			$top = $outer;
 			if ($outer->namespaceURI !== self::NS_X || $outer->localName !== 'xmpmeta' || ++$wrappers > 1) {
 				$loose++;
 			}
@@ -2191,7 +2202,7 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 		$xpath = new \DOMXPath($this->_dom);
 		$declared = [];
 		$used = [];
-		foreach ($this->_dom->getElementsByTagName('*') as $element) {
+		foreach (static::elementsOf($top) as $element) {
 			foreach ([$element, ...iterator_to_array($element->attributes, false)] as $node) {
 				if ($node->namespaceURI !== null) {
 					$used[$node->prefix . ' ' . $node->namespaceURI] = true;
@@ -2209,6 +2220,29 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 			$loose += (int) (isset($known[$namespace]) ? $known[$namespace] !== $prefix : !isset($used[$pair]));
 		}
 		return $loose;
+	}
+
+	/**
+	 * The elements of a tree, its root first and the rest in document order, gone through
+	 * by their children.  A list by tag name, the obvious way, is walked from its start
+	 * again for each element it hands out on PHP 8.2: twenty thousand keywords took a
+	 * second and a half to report on.
+	 * @param \DOMElement $root The root.
+	 * @return \Generator<int, \DOMElement> The elements.
+	 */
+	protected static function elementsOf(\DOMElement $root): \Generator
+	{
+		$pending = [$root];
+		while (($element = array_pop($pending)) !== null) {
+			yield $element;
+			$children = [];
+			foreach ($element->childNodes as $child) {
+				if ($child instanceof \DOMElement) {
+					$children[] = $child;
+				}
+			}
+			array_push($pending, ...array_reverse($children));
+		}
 	}
 
 	/**
@@ -2903,7 +2937,7 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 				// The first of a property is the one that is read, here as in a packet.
 				$wanted = !isset($taken[$key]) && ($overwrite || !isset($held[$key]));
 				foreach ($wanted ? array_slice($nodes, 1) : $nodes as $node) {
-					$left->attach($node);
+					$left[$node] = true;   // attach() is deprecated as of PHP 8.5
 				}
 				if ($wanted && isset($held[$key])) {
 					$replaced[$key] = true;
@@ -2969,7 +3003,7 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 		$attributes = '';
 		foreach ([$description, ...iterator_to_array($description->attributes, false)] as $node) {
 			if ($node !== $description) {
-				if ($left->contains($node)) {
+				if (isset($left[$node])) {
 					continue;
 				}
 				$attributes .= ' ' . $node->nodeName . '="' . $escape($node->value) . '"';
@@ -2979,13 +3013,16 @@ class XMP implements PrivacyScrubbableInterface, ConformableInterface
 			}
 		}
 		$content = [];
+		$xpath = new \DOMXPath($description->ownerDocument);
 		foreach ($description->childNodes as $child) {
-			if ($left->contains($child)) {
+			if (isset($left[$child])) {
 				continue;
 			}
 			$content[] = $description->ownerDocument->saveXML($child);
 			if ($child instanceof \DOMElement) {
-				foreach ([$child, ...iterator_to_array($child->getElementsByTagName('*'), false)] as $element) {
+				// Asked of XPath, which hands back a list: a list by tag name is walked from
+				// its start again for each element on PHP 8.2, the square of their number.
+				foreach ([$child, ...iterator_to_array($xpath->query('.//*', $child), false)] as $element) {
 					foreach ([$element, ...iterator_to_array($element->attributes, false)] as $node) {
 						if ($node->namespaceURI !== null) {
 							$used[$node->prefix . ' ' . $node->namespaceURI] = [(string) $node->prefix, $node->namespaceURI];

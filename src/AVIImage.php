@@ -11,7 +11,6 @@
 namespace Belisoful\Image;
 
 use Belisoful\Image\Meta\IPTC;
-use Belisoful\Image\Meta\XMP;
 use Belisoful\Image\Stream\SourceRange;
 use Belisoful\Image\Stream\StreamIO;
 
@@ -387,29 +386,6 @@ class AVIImage extends ImageFile
 	public function setXmpText(?string $xmp): void
 	{
 		$this->setMetaChunk(RIFFChunkType::XmpRiff, $xmp);
-	}
-
-	/**
-	 * Returns the parsed XMP packet of the `_PMX` chunk.
-	 * @return ?XMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?XMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.
-	 * @param ?XMP $xmp The XMP, or null to drop the chunk.
-	 */
-	public function setXMP(?XMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
 	}
 
 	/**
