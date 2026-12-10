@@ -931,29 +931,6 @@ class JPEGImage extends ImageFile
 	}
 
 	/**
-	 * Returns the XMP packet parsed as a {@see XMP} DOM.
-	 * @return ?XMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?XMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or clears, when null) the XMP packet written on {@see compose()}.
-	 * @param ?XMP $xmp The XMP, or null to drop the segment.
-	 */
-	public function setXMP(?XMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
-	}
-
-	/**
 	 * Returns the JUMBF boxes carried in the APP11 segments (Exif 3.0 annotation data
 	 * and other box-structured metadata), reassembled across segment fragments.  The
 	 * boxes of another standard that shares the framing ({@see XtBoxTypes}) are not among
@@ -3036,7 +3013,7 @@ class JPEGImage extends ImageFile
 	 */
 	protected function mergeExtendedXmp(array $places): array
 	{
-		$main = $this->getXMP();
+		$main = $this->readXmp();
 		$wanted = $main?->getProperty(XMP::NS_NOTE, 'HasExtendedXMP');
 		if (!is_string($wanted)) {
 			return [];
@@ -3870,6 +3847,7 @@ class JPEGImage extends ImageFile
 				continue;
 			}
 			$picture = $this->readMultiPictureImage($start, $length);
+			$picture->setClearProfileHeader($this->getClearProfileHeader());
 			$count = $picture->clearPrivateData($types);
 			if ($count > 0) {
 				$bytes[$image] = $picture->toBinary();
@@ -4059,6 +4037,26 @@ class JPEGImage extends ImageFile
 			}
 		}
 		return $unread;
+	}
+
+	/**
+	 * Reports the fields of the header of each color profile the file holds that a scrub
+	 * asked to clears ({@see ImageFile::getProfileHeaderFields()}): the first image's, and
+	 * those of the further images of a Multi-Picture file, each under its number, which a
+	 * scrub cleans with the same setting.
+	 * @param int $types The {@see PrivacyCategory} flags to report. Default {@see PrivacyCategory::All}.
+	 * @return array<string, array<string, string>> By the place of each profile that holds
+	 *   any, what each field says, by its name.
+	 */
+	public function getProfileHeaderFields(int $types = PrivacyCategory::All): array
+	{
+		$found = parent::getProfileHeaderFields($types);
+		foreach ($this->findMultiPictureImages()['images'] ?? [] as $image => [$start, $length]) {
+			foreach ($this->readMultiPictureImage($start, $length)->getProfileHeaderFields($types) as $place => $fields) {
+				$found[sprintf('image %d: %s', $image + 1, $place)] = $fields;
+			}
+		}
+		return $found;
 	}
 
 	/**
