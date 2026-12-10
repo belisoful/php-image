@@ -16,7 +16,6 @@ use Belisoful\Image\BMFF\BMFFItem;
 use Belisoful\Image\ICC\ICCProfile;
 use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\IPTC;
-use Belisoful\Image\Meta\XMP;
 use Belisoful\Image\Stream\BinaryReader;
 use Belisoful\Image\Stream\SourceRange;
 use Belisoful\Image\Stream\StreamIO;
@@ -694,6 +693,9 @@ class BMFFFile extends ImageFile
 
 	/** @var bool Whether a scrub removes the references a movie makes to media in other files. */
 	private bool $_removeDataReferences = false;
+
+	/** @var ?array<string, array> What a pass that changes nothing has found so far, by what found it; null outside one ({@see inPass()}). */
+	private ?array $_pass = null;
 
 	/**
 	 * Returns the format name, from the `ftyp` brand.
@@ -1500,7 +1502,7 @@ class BMFFFile extends ImageFile
 	 * ({@see ImageFile::clearProfilePrivateData()}) from every profile the file holds, the
 	 * first and the profiles of the other pictures alike, each written back where it lay.
 	 * @param int $types The {@see PrivacyCategory} flags to remove.
-	 * @return int The number of tags removed.
+	 * @return int The number of tags and fields removed.
 	 */
 	protected function clearProfilePrivateData(int $types): int
 	{
@@ -1510,13 +1512,37 @@ class BMFFFile extends ImageFile
 		// By the place each has among the properties, as findUnreadProfile() finds them.
 		foreach ($this->getPropertyContainer()?->getChildren() ?? [] as $place => $property) {
 			$parsed = $property === $first || !in_array($property, $colours, true) ? null : static::IccClass::parse(substr($property->getPayload(), 4));
-			$count = (int) $parsed?->removePrivateTags($types);
+			$count = (int) $parsed?->removePrivateData($types, $this->getClearProfileHeader());
 			if ($count > 0) {
 				$this->writeColourAt($place, $parsed);
 				$removed += $count;
 			}
 		}
 		return $removed;
+	}
+
+	/**
+	 * Finds what the fields of the header of the color profiles the file holds say
+	 * ({@see ImageFile::getProfileHeaderFields()}): the first picture's, as any
+	 * container's, and those of the other pictures, each under the place of its `colr`
+	 * property among the properties, from zero, as the scrub finds them.
+	 * @param int $types The {@see PrivacyCategory} flags to report.
+	 * @return array<string, array<string, string>> By the place of each profile that holds
+	 *   any, what each field says.
+	 */
+	protected function findProfileHeaderFields(int $types): array
+	{
+		$found = parent::findProfileHeaderFields($types);
+		$first = $this->findColourBox();
+		$colours = $this->findColourBoxes();
+		foreach ($this->getPropertyContainer()?->getChildren() ?? [] as $place => $property) {
+			$parsed = $property === $first || !in_array($property, $colours, true) ? null : static::IccClass::parse(substr($property->getPayload(), 4));
+			$fields = $parsed?->getPrivateHeaderFields($types) ?? [];
+			if ($fields !== []) {
+				$found["ICC profile of property $place"] = $fields;
+			}
+		}
+		return $found;
 	}
 
 	/**
@@ -1598,29 +1624,6 @@ class BMFFFile extends ImageFile
 			return;
 		}
 		$this->setUuidBox(self::XmpUuid, $xmp);
-	}
-
-	/**
-	 * Returns the parsed XMP packet.
-	 * @return ?XMP The XMP, or null when absent or unparsable.
-	 */
-	public function getXMP(): ?XMP
-	{
-		$text = $this->getXmpText();
-		if ($text === null) {
-			return null;
-		}
-		$xmp = static::XmpClass::parse($text, $this->getHeldSize());
-		return $xmp === false ? null : $xmp;
-	}
-
-	/**
-	 * Sets (or removes, when null) the XMP packet.
-	 * @param ?XMP $xmp The XMP, or null to drop it.
-	 */
-	public function setXMP(?XMP $xmp): void
-	{
-		$this->setXmpText($xmp?->toPacketText());
 	}
 
 	/**
@@ -2131,6 +2134,16 @@ class BMFFFile extends ImageFile
 	 */
 	protected function classifyBoxes(): array
 	{
+		return $this->remember('boxes', fn (): array => $this->sortBoxes());
+	}
+
+	/**
+	 * Sorts the boxes of the file as {@see classifyBoxes()} says.
+	 * @return array{further: BMFFBox[], packets: BMFFBox[], unknown: BMFFBox[], uuid: BMFFBox[], free: BMFFBox[], tails: BMFFBox[], meta: BMFFBox[], udta: BMFFBox[]}
+	 *   The boxes, as {@see classifyBoxes()} gives them.
+	 */
+	private function sortBoxes(): array
+	{
 		$found = ['further' => [], 'packets' => [], 'unknown' => [], 'uuid' => [], 'free' => [], 'tails' => [], self::MetaBox => [], self::UserDataBox => []];
 		$storage = $this->findStorageBoxes();
 		$hasPacket = false;
@@ -2177,6 +2190,50 @@ class BMFFFile extends ImageFile
 			}
 		}
 		return $found;
+	}
+
+	/**
+	 * Runs a pass over the file that changes nothing -- a report, or the finding of what a
+	 * scrub may remove -- and keeps what its readers find for as long as it runs
+	 * ({@see remember()}): the boxes sorted ({@see classifyBoxes()}), the further copies
+	 * ({@see findFurtherCopies()}) and which of them read ({@see findReadCopies()}).  Each
+	 * reader asked for them again: a report or a scrub sorted the boxes twenty to thirty
+	 * times, and read every further copy two to four.  Nothing is kept past the pass, so whatever
+	 * changes the file after it -- a setter, a removal the pass handed back, a write -- is
+	 * seen by the next reader, and no setter has a record to clear.  A pass begun inside
+	 * a pass is the same pass.
+	 * @param \Closure $work The pass, which must not change the file.
+	 * @return mixed What the pass returns.
+	 */
+	private function inPass(\Closure $work): mixed
+	{
+		if ($this->_pass !== null) {
+			return $work();
+		}
+		$this->_pass = [];
+		try {
+			return $work();
+		} finally {
+			$this->_pass = null;
+		}
+	}
+
+	/**
+	 * Finds something once for a pass ({@see inPass()}), and every time outside one.
+	 * @param string $name What it is, among the things a pass keeps.
+	 * @param \Closure $find What finds it.
+	 * @return array What was found.
+	 */
+	private function remember(string $name, \Closure $find): array
+	{
+		if ($this->_pass === null) {
+			return $find();
+		}
+		if (!isset($this->_pass[$name])) {
+			$found = $find();
+			$this->_pass[$name] = $found;
+		}
+		return $this->_pass[$name];
 	}
 
 	/**
@@ -3846,7 +3903,8 @@ class BMFFFile extends ImageFile
 		$own = [$this->getUserDataBox(), $this->getItemListBox()];
 		$edits = [];
 		$removed = 0;
-		foreach ([...$this->classifyBoxes()[self::UserDataBox], ...$this->findTagLists()] as $holder) {
+		$holders = $this->inPass(fn (): array => [...$this->classifyBoxes()[self::UserDataBox], ...$this->findTagLists()]);
+		foreach ($holders as $holder) {
 			$isOwn = in_array($holder, $own, true);
 			$kept = [];
 			foreach ($holder->getChildren() as $atom) {
@@ -4291,6 +4349,16 @@ class BMFFFile extends ImageFile
 	 */
 	protected function findUnreadData(): array
 	{
+		return $this->inPass(fn (): array => $this->gatherUnreadData());
+	}
+
+	/**
+	 * Finds what {@see findUnreadData()} finds, in a pass of its own ({@see inPass()}).
+	 * @return array<string, array{0: int, 1: string, 2: \Closure}> What it found, as
+	 *   {@see findUnreadData()} gives it.
+	 */
+	private function gatherUnreadData(): array
+	{
 		$found = [];
 		$boxes = $this->classifyBoxes();
 		$size = static fn (array $list): int => array_sum(array_map([self::class, 'lengthOf'], $list));
@@ -4384,6 +4452,16 @@ class BMFFFile extends ImageFile
 	 */
 	public function getUnreadData(int $types = PrivacyCategory::Unread): array
 	{
+		return $this->inPass(fn (): array => $this->listUnreadData($types));
+	}
+
+	/**
+	 * Reports what {@see getUnreadData()} reports, in a pass of its own ({@see inPass()}).
+	 * @param int $types The {@see PrivacyCategory::Unread} kinds to report.
+	 * @return array<string, string> What is unread, by name, with what it is and its size.
+	 */
+	private function listUnreadData(int $types): array
+	{
 		$unread = parent::getUnreadData($types);
 		$kept = $types & PrivacyCategory::Unread ? $this->locateTracks(self::TrackCategories)[2] : [];
 		if ($kept !== []) {
@@ -4427,7 +4505,7 @@ class BMFFFile extends ImageFile
 	 */
 	public function getDataReferenceLength(): int
 	{
-		return array_sum(array_column(array_merge(...array_values($this->findDataReferences($this->findBoxesThatGo())[1])), 2));
+		return $this->inPass(fn (): int => array_sum(array_column(array_merge(...array_values($this->findDataReferences($this->findBoxesThatGo())[1])), 2)));
 	}
 
 	/**
@@ -4979,6 +5057,16 @@ class BMFFFile extends ImageFile
 	 */
 	protected function findFurtherCopies(): array
 	{
+		return $this->inPass(fn (): array => $this->remember('copies', fn (): array => $this->listFurtherCopies()));
+	}
+
+	/**
+	 * Lists the further copies as {@see findFurtherCopies()} says.
+	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure, 3: BMFFBox|BMFFItem}> The
+	 *   copies, as {@see findFurtherCopies()} gives them.
+	 */
+	private function listFurtherCopies(): array
+	{
 		$copies = [];
 		// The file as it would be written, laid out when the first copy is read and kept
 		// for the ones after it, until one of them is written.
@@ -5025,6 +5113,16 @@ class BMFFFile extends ImageFile
 			}, $atom];
 		}
 		return $copies;
+	}
+
+	/**
+	 * Tells which of the further copies read ({@see ImageFile::findReadCopies()}), reading
+	 * them once for a pass ({@see inPass()}) however many of its readers ask.
+	 * @return array<int, true> The place of each in the container.
+	 */
+	protected function findReadCopies(): array
+	{
+		return $this->remember('read', fn (): array => parent::findReadCopies());
 	}
 
 	/**
