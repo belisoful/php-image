@@ -654,6 +654,24 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertTrue($bare->getIsWritable());
 	}
 
+	public function testAMergeRaisesNoDeprecation()
+	{
+		// The nodes a description is written without were kept through attach() and
+		// contains(), which PHP 8.5 deprecates: under a handler that turns every notice into
+		// an exception, as PRADO's does, a merge that left any node behind threw.
+		$other = XMP::parse('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			. '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5">'
+			. '<dc:format>image/new</dc:format><dc:source>first</dc:source><dc:source>second</dc:source></rdf:Description></rdf:RDF></x:xmpmeta>');
+		$merged = TestErrors::during(static function () use ($other): array {
+			$xmp = XMP::blank();
+			$xmp->setProperty(XMP::NS_XMP, 'Rating', '1');
+			$xmp->setProperty(XMP::NS_DC, 'format', 'image/old');
+			$xmp->merge($other, false);
+			return [$xmp->getProperty(XMP::NS_XMP, 'Rating'), $xmp->getProperty(XMP::NS_DC, 'format'), $xmp->getProperty(XMP::NS_DC, 'source')];
+		});
+		self::assertSame(['1', 'image/old', 'first'], $merged);
+	}
+
 	public function testMergeCopiesEachDescriptionWithTheNamespacesItDeclares()
 	{
 		$open = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"';

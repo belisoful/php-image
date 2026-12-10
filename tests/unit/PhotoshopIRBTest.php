@@ -2,6 +2,7 @@
 
 use Belisoful\Image\ICC\ICCProfile;
 use Belisoful\Image\ImageFile;
+use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\IPTCTags;
 use Belisoful\Image\JPEGImage;
@@ -185,6 +186,45 @@ class PhotoshopIRBTest extends PHPUnit\Framework\TestCase
 		// A profile that held nothing else describes no color, and goes.
 		$irb->setResource(new PhotoshopResource(PhotoshopResource::ICCProfile, ICCProfileBuilder::build(['dmnd' => ICCProfileBuilder::descTag('SECRET-maker')])));
 		self::assertSame([1, null], [$irb->clearPrivateData(PrivacyCategory::CameraModel), $irb->getICCProfile()]);
+	}
+
+	public function testTheHeaderOfTheCopyOfTheColorProfileIsClearedWhereTheBlockIsAsked()
+	{
+		// The block's copy of the color profile, and the copy inside a block held by the
+		// block's copy of the Exif block: each is reported, kept by a scrub, and cleared
+		// by category where the block is asked to, which it hands to what it holds.
+		$profile = ICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setManufacturer('SECm');
+		$profile->setCreator('SECc');
+		$inner = new PhotoshopIRB();
+		$inner->setResource(new PhotoshopResource(PhotoshopResource::ICCProfile, $profile->toBinary()));
+		$exif = new EXIF();
+		$exif->setIRB($inner);
+		$irb = new PhotoshopIRB();
+		$irb->setResource(new PhotoshopResource(PhotoshopResource::ICCProfile, $profile->toBinary()));
+		$irb->setEXIF($exif);
+		$bytes = $irb->toBinary();
+		$fields = ['DateTime' => '2026-01-01 00:00:00', 'Manufacturer' => 'SECm', 'Creator' => 'SECc'];
+
+		$irb = PhotoshopIRB::parse($bytes);
+		self::assertSame([
+			'copy of ICC profile' => $fields,
+			'copy of Exif: field holding a Photoshop resource block: copy of ICC profile' => $fields,
+		], $irb->getProfileHeaderFields());
+		self::assertSame(['copy of ICC profile' => ['Creator' => 'SECc']], array_slice($irb->getProfileHeaderFields(PrivacyCategory::Software), 0, 1));
+		self::assertSame([false, 0, $bytes], [$irb->getClearProfileHeader(), $irb->clearPrivateData(PrivacyCategory::Timestamp | PrivacyCategory::CameraModel | PrivacyCategory::Software), $irb->toBinary()]);
+
+		$irb->setClearProfileHeader(true);
+		self::assertSame([4, 2], [$irb->clearPrivateData(PrivacyCategory::CameraModel | PrivacyCategory::Software), $irb->clearPrivateData(PrivacyCategory::Timestamp)]);
+		self::assertSame([[], true, true], [$irb->getProfileHeaderFields(), $irb->getEXIF()->getClearProfileHeader(), $irb->getEXIF()->getIRB()->getClearProfileHeader()]);
+		$again = PhotoshopIRB::parse($irb->toBinary());
+		$again->setClearProfileHeader(true);
+		self::assertSame([0, []], [$again->clearPrivateData(), $again->getProfileHeaderFields()]);
+		// No profile, and bytes that are no profile, say nothing.
+		$broken = new PhotoshopIRB();
+		$none = $broken->getProfileHeaderFields();
+		$broken->setResource(new PhotoshopResource(PhotoshopResource::ICCProfile, 'not a profile'));
+		self::assertSame([[], []], [$none, $broken->getProfileHeaderFields()]);
 	}
 
 	public function testTheCopyOfTheColorProfileIsHeldToWhatAProfileIs()

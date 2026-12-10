@@ -709,6 +709,24 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 		self::assertStringNotContainsString('SECRET', $bmff->toBinary());
 	}
 
+	public function testWhatOneReportFindsIsNotKeptForTheNext(): void
+	{
+		// A report or a scrub sorts the boxes and reads the further copies once, and keeps
+		// what it found only while it runs: a box changed in place between two, which no
+		// setter of the file is told of, is seen by the second.
+		$xmp = new XMP();
+		$xmp->setProperty(XMP::NS_DC, 'creator', 'SECRET');
+		$bmff = BMFFFile::fromString($this->movie($this->box('uuid', BMFFFile::XmpUuid . $xmp->toPacketText()), $this->box('uuid', BMFFFile::XmpUuid . $xmp->toPacketText())));
+		self::assertSame([], $bmff->getUnreadData());
+		$boxes = $bmff->getBoxes();
+		end($boxes)->setPayload(BMFFFile::XmpUuid . 'SECRET that is no packet');
+		self::assertSame(['boxes after the first of their kind'], array_keys($bmff->getUnreadData()));
+		$bmff->setBoxes([...$boxes, BMFFFileBox::uuidBox(str_repeat("\x01", 16), 'SECRET')]);
+		self::assertSame(['boxes after the first of their kind', 'uuid boxes of unknown purpose'], array_keys($bmff->getUnreadData()));
+		self::assertSame(2, $bmff->clearPrivateData(PrivacyCategory::Unread));
+		self::assertSame([], $bmff->getUnreadData());
+	}
+
 	public function testAProfileIsHeldToWhatAProfileIs(): void
 	{
 		// A profile stayed whole through every scrub, a writer's own tag with it.  The tag
@@ -808,6 +826,33 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 		self::assertSame(ICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures(), ICCProfile::parse((string) $again->getICCProfile())->getTagSignatures());
 		self::assertSame([1, 1], [substr_count($out, 'colrprof'), substr_count($out, 'colrrICC')], 'the second stays, and the third, which held nothing else, is free space');
 		self::assertSame([[], 0], [$again->getUnreadData(), $again->clearPrivateData(PrivacyCategory::CameraModel)]);
+	}
+
+	public function testTheHeaderOfEveryProfileIsClearedWhereItLiesWhereAsked(): void
+	{
+		// The device a profile names in its header, in the profile of the picture and in
+		// those of the others: reported, kept by a scrub, and cleared where the file is
+		// asked to, each profile written where it lay.
+		$named = static function (string $model): string {
+			$profile = ICCProfile::parse(ICCProfileBuilder::sRgb());
+			$profile->setModel($model);
+			return $profile->toBinary();
+		};
+		$bytes = $this->heifWithProperties([
+			$this->colr('prof', $named('SEC1')),
+			$this->fullBox('ispe', pack('NN', 6, 4)),
+			$this->colr('rICC', $named('SEC2')),
+		]);
+		$bmff = BMFFFile::fromString($bytes);
+		self::assertSame(['ICC profile' => ['Model' => 'SEC1'], 'ICC profile of property 2' => ['Model' => 'SEC2']], $bmff->getProfileHeaderFields(PrivacyCategory::CameraModel));
+		self::assertSame([0, $bytes], [$bmff->clearPrivateData(PrivacyCategory::CameraModel), $bmff->toBinary()]);
+		$bmff->setClearProfileHeader(true);
+		self::assertSame(2, $bmff->clearPrivateData(PrivacyCategory::CameraModel));
+		$out = $bmff->toBinary();
+		self::assertSame([strlen($bytes), strpos($bytes, 'item bytes'), false], [strlen($out), strpos($out, 'item bytes'), strpos($out, 'SEC')]);
+		$again = BMFFFile::fromString($out);
+		$again->setClearProfileHeader(true);
+		self::assertSame([[], 0], [$again->getProfileHeaderFields(PrivacyCategory::CameraModel), $again->clearPrivateData(PrivacyCategory::CameraModel)]);
 	}
 
 	public function testAKeyThatDescribesTheVideoIsKeptForTheNumberItSays(): void

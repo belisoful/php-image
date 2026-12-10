@@ -593,8 +593,8 @@ class TIFFImageTest extends PHPUnit\Framework\TestCase
 		$colour = ICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures();
 
 		$few = TFewCopiesTIFF::fromString($bytes);
-		$past = 'ICC profiles of other pages past those read';
-		self::assertSame([$past => '1 profile, ' . strlen($profile('past')) . ' bytes: ICC profile fields of the pages after the first, past the 2 different ones that are read'], $few->getUnreadData());
+		$past = 'ICC profile fields past those read';
+		self::assertSame([$past => '1 profile, ' . strlen($profile('past')) . ' bytes: ICC profile fields of the directories of the file beside its own profile, past the 2 different ones that are read'], $few->getUnreadData());
 		// A scrub of one category takes its tags out of every profile that is read, each
 		// written to its own field in the type it had, and leaves and reports the rest.
 		self::assertSame(4, $few->clearPrivateData(PrivacyCategory::CameraModel));
@@ -618,6 +618,106 @@ class TIFFImageTest extends PHPUnit\Framework\TestCase
 		$tiff = TIFFImage::fromString($exif->toBinary());
 		self::assertSame(1 + 2 * 4, $tiff->clearPrivateData(PrivacyCategory::CameraModel | PrivacyCategory::Timestamp));
 		self::assertSame(null, $tags($tiff->toBinary())[1]);
+	}
+
+	public function testTheColorProfilesOfThePicturesUnderAPageLoseTheirTextByCategory()
+	{
+		// The profiles of the pages after the first were cleaned by category, and those of
+		// the pictures under a page, at any depth, and DNG's of the page itself were held
+		// to the form of a profile and kept the device and the dates they named.
+		$profile = static function (string $name): string {
+			$profile = ICCProfile::parse(ICCProfileBuilder::sRgb());
+			$profile->setTag('dmnd', ICCProfileBuilder::descTag("SECRET-maker-$name"));
+			$profile->setTag('calt', 'dtim' . "\0\0\0\0" . pack('n6', 2026, 1, strlen($name), 3, 4, 5));
+			return $profile->toBinary();
+		};
+		$exif = new EXIF();
+		$exif->setSignature('');
+		$exif->getIfd0()->setTagValues(TIFFImage::WidthTag, TIFFDataType::ULong, [1]);
+		$exif->getIfd0()->setTagValues(TIFFImage::ICCTag, TIFFDataType::Undefined, $profile('file'));
+		$exif->getIfd0()->setTagValues(50831, TIFFDataType::UByte, $profile('as shot'));
+		$under = new TIFFIfd();
+		$exif->getIfd0()->setTagValues(TIFFDocument::SubIfdsTag, TIFFDataType::ULong, [0])->setSubIfd($under);
+		$under->setTagValues(TIFFImage::WidthTag, TIFFDataType::ULong, [1]);
+		$under->setTagValues(TIFFImage::ICCTag, TIFFDataType::Undefined, $profile('under'));
+		$deeper = new TIFFIfd();
+		$under->setTagValues(TIFFDocument::SubIfdsTag, TIFFDataType::ULong, [0])->setSubIfd($deeper);
+		$deeper->setTagValues(TIFFImage::WidthTag, TIFFDataType::ULong, [1]);
+		$deeper->setTagValues(TIFFImage::ICCTag, TIFFDataType::UByte, $profile('deeper'));
+		$bytes = $exif->toBinary();
+		$tags = static function (string $tiff): array {
+			$found = [];
+			foreach (TIFFImage::fromString($tiff)->getTiff()->getAllIfds() as $directory) {
+				foreach ([TIFFImage::ICCTag, 50831] as $id) {
+					$tag = $directory->getTag($id);
+					if ($tag !== null) {
+						$found[] = [$id, $tag->getType(), ICCProfile::parse($tag->getBytes())?->getTagSignatures()];
+					}
+				}
+			}
+			return $found;
+		};
+		$colour = ICCProfile::parse(ICCProfileBuilder::sRgb())->getTagSignatures();
+
+		// Each is cleaned by category where it lies, in the type its field had.
+		$tiff = TIFFImage::fromString($bytes);
+		self::assertSame([], $tiff->getUnreadData());
+		self::assertSame(4, $tiff->clearPrivateData(PrivacyCategory::CameraModel));
+		$out = $tiff->toBinary();
+		self::assertStringNotContainsString('SECRET', $out);
+		self::assertSame([
+			[TIFFImage::ICCTag, TIFFDataType::Undefined, [...$colour, 'calt']], [50831, TIFFDataType::UByte, [...$colour, 'calt']],
+			[TIFFImage::ICCTag, TIFFDataType::Undefined, [...$colour, 'calt']], [TIFFImage::ICCTag, TIFFDataType::UByte, [...$colour, 'calt']],
+		], $tags($out));
+		self::assertSame(0, TIFFImage::fromString($out)->clearPrivateData(PrivacyCategory::CameraModel));
+
+		// Past the profiles that are read, the deepest is an unread carrier, reported and
+		// removed on request; a second scrub finds nothing.
+		$few = TFewCopiesTIFF::fromString($bytes);
+		$past = '1 profile, ' . strlen($profile('deeper')) . ' bytes: ICC profile fields of the directories of the file beside its own profile, past the 2 different ones that are read';
+		self::assertSame(['ICC profile fields past those read' => $past], $few->getUnreadData());
+		self::assertSame(1 + 3 * 2, $few->clearPrivateData(PrivacyCategory::UnreadCarrier | PrivacyCategory::CameraModel | PrivacyCategory::Timestamp));
+		$out = $few->toBinary();
+		self::assertSame([[TIFFImage::ICCTag, TIFFDataType::Undefined, $colour], [50831, TIFFDataType::UByte, $colour], [TIFFImage::ICCTag, TIFFDataType::Undefined, $colour]], $tags($out));
+		$round = TFewCopiesTIFF::fromString($out);
+		self::assertSame([[], 0], [$round->getUnreadData(), $round->clearPrivateData()]);
+	}
+
+	public function testTheHeaderOfTheColorProfileOfEveryPageIsClearedWhereAsked()
+	{
+		// Each page's profile names in its header the device and when it was made: kept by
+		// a scrub, reported, and cleared by category in every page where the file is asked.
+		$profile = static function (string $model): string {
+			$profile = ICCProfile::parse(ICCProfileBuilder::sRgb());
+			$profile->setModel($model);
+			return $profile->toBinary();
+		};
+		$exif = new EXIF();
+		$exif->setSignature('');
+		$exif->getIfd0()->setTagValues(TIFFImage::WidthTag, TIFFDataType::ULong, [1]);
+		$exif->getIfd0()->setTagValues(TIFFImage::ICCTag, TIFFDataType::Undefined, $profile('SEC1'));
+		// Two pages hold the same profile, reported once; one a profile whose header says
+		// nothing; and the last one more than a file that reads two different ones reads.
+		foreach (['SEC2', 'SEC2', '', 'SEC5'] as $model) {
+			$page = new TIFFIfd();
+			$exif->getTiff()->addIfd($page);
+			$page->setTagValues(TIFFImage::WidthTag, TIFFDataType::ULong, [1]);
+			$page->setTagValues(TIFFImage::ICCTag, TIFFDataType::Undefined, $model === '' ? ICCProfileBuilder::build(['wtpt' => ICCProfileBuilder::xyzTag(0.9642, 1.0, 0.8249)], ['date' => [0, 0, 0, 0, 0, 0]]) : $profile($model));
+		}
+		$bytes = $exif->toBinary();
+		$tiff = TIFFImage::fromString($bytes);
+		self::assertSame(
+			['ICC profile' => ['Model' => 'SEC1'], 'ICC profile 1 (field 34675)' => ['Model' => 'SEC2'], 'ICC profile 3 (field 34675)' => ['Model' => 'SEC5']],
+			$tiff->getProfileHeaderFields(PrivacyCategory::CameraModel),
+		);
+		self::assertSame([0, $bytes], [$tiff->clearPrivateData(PrivacyCategory::CameraModel), $tiff->toBinary()]);
+		$tiff->setClearProfileHeader(true);
+		self::assertSame([4, 4], [$tiff->clearPrivateData(PrivacyCategory::CameraModel), $tiff->clearPrivateData(PrivacyCategory::Timestamp)]);
+		$again = TIFFImage::fromString($tiff->toBinary());
+		$again->setClearProfileHeader(true);
+		self::assertSame([[], 0], [$again->getProfileHeaderFields(), $again->clearPrivateData()]);
+		// A profile past those read is an unread carrier, and not reported here.
+		self::assertSame(['ICC profile', 'ICC profile 1 (field 34675)'], array_keys(TFewCopiesTIFF::fromString($bytes)->getProfileHeaderFields()));
 	}
 
 	public function testAFileThatNamesStripsItCannotTellApartIsNotWrittenWithoutThem()

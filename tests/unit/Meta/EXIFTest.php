@@ -423,6 +423,7 @@ class EXIFTest extends PHPUnit\Framework\TestCase
 		// The carrier tags are present but hold bytes none of the parsers accept: the
 		// accessors answer null rather than handing back a broken object.
 		$exif = new EXIF();
+		self::assertNull($exif->getXMP(), 'no field, no packet');
 		$exif->getIfd0()->setTagValues(EXIF::IptcTag, TIFFDataType::Undefined, 'not an IIM record at all');
 		$exif->getIfd0()->setTagValues(EXIF::XmpTag, TIFFDataType::UByte, array_map('ord', str_split('<not-well-formed')));
 		$exif->getIfd0()->setTagValues(EXIF::PimTag, TIFFDataType::Undefined, 'NotPrintIM entries');

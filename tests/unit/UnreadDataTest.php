@@ -1291,12 +1291,15 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 	public function testAWaveFileHoldsNothingAScrubDoesNotKnow()
 	{
 		// An Exif audio file: its two lists of tags are cleaned by category as an AVI's are,
-		// and so are its broadcast extension, cart chunk, iXML and aXML documents, ID3 tag
-		// and labels of cue points.  What it holds that does not read, of no known purpose,
+		// and so are its broadcast extension, cart chunk, iXML and aXML documents, ID3 tag,
+		// the picture that tag holds, and labels of cue points.  What it holds that does not read, of no known purpose,
 		// past what a chunk of the sound is defined to hold or after the container is
 		// reported and removed on request.
 		$chunk = [ContainerFixtures::class, 'chunk'];
 		$list = static fn (string $type, string ...$chunks): string => $chunk('LIST', $type . implode('', $chunks));
+		$jpeg = $this->jpeg($this->segment(0xE1, $this->exif('SECRET-picartist', true)) . $this->segment(0xE9, 'SECRET-picsegment'));
+		$picture = "\x00image/jpeg\x00\x03SECRET-cover\x00" . $jpeg;
+		$picture = 'APIC' . pack('N', strlen($picture)) . "\0\0" . $picture;
 		$body = 'WAVE'
 			. $chunk('fmt ', pack('vvVVvvv', 1, 1, 8000, 16000, 2, 16, 0) . 'SECRET-fmttail')
 			. $chunk('data', str_repeat("\x11", 32))
@@ -1310,6 +1313,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			. $chunk('iXML', '<BWFXML><ZZZ>SECRET-ixmlunknown</ZZZ><SPEED><MASTER_SPEED>SECRET-ixmlheld</MASTER_SPEED></SPEED></BWFXML>')
 			. $chunk('axml', '<ebuCoreMain><coreMetadata><format><fileName>SECRET-axmlunknown</fileName></format></coreMetadata></ebuCoreMain>')
 			. $chunk('id3 ', 'ID3' . "\4\0\0\0\0\0\x4F" . 'PRIV' . pack('N', 17) . "\0\0SECRET-id3private" . 'APIC' . pack('N', 17) . "\0\0SECRET-id3picture" . 'TLEN' . pack('N', 15) . "\0\0\0SECRET-id3held")
+			. $chunk('ID3 ', 'ID3' . "\3\0\0" . pack('C4', strlen($picture) >> 21 & 0x7F, strlen($picture) >> 14 & 0x7F, strlen($picture) >> 7 & 0x7F, strlen($picture) & 0x7F) . $picture)
 			. $list('adtl', $chunk('labl', "SECRET-label\0"), $chunk('file', pack('V', 1) . 'WAVESECRET-adtlfile'), $chunk('zzzz', 'SECRET-adtlunknown'))
 			. $list('zzzz', $chunk('note', 'SECRET-list'))
 			. $chunk('zzzz', 'SECRET-chunk')
@@ -1337,6 +1341,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 			'ID3 fields of unknown purpose' => $unknown,
 			'ID3 pictures and files not read' => PrivacyCategory::UnreadCarrier,
 			'ID3 fields holding other than they are defined to' => $unknown,
+			'attached picture: application segments of unknown purpose' => $unknown,
 			'adtl files not read' => PrivacyCategory::UnreadCarrier,
 			'adtl chunks of unknown purpose' => $unknown,
 			'XMP packet not read' => PrivacyCategory::UnreadCarrier,

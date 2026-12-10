@@ -1,5 +1,6 @@
 <?php
 
+use Belisoful\Image\ICC\ICCProfile;
 use Belisoful\Image\ImageGraphics;
 use Belisoful\Image\Meta\JUMBF\JUMBFBox;
 use Belisoful\Image\ConformanceCategory;
@@ -1140,6 +1141,27 @@ class JPEGSegmentsTest extends PHPUnit\Framework\TestCase
 			$jpeg = $read($file);
 			self::assertSame(1, $jpeg->clearPrivateData(), $how);
 			self::assertSame(bin2hex($this->minimalJpeg()), bin2hex($this->written($jpeg)), $how);
+		}
+	}
+
+	public function testTheHeaderOfTheProfileOfAFurtherImageIsClearedWhereAsked()
+	{
+		// The profile of the second image of a stereo pair names the device in its header:
+		// reported under the image's number, and cleared with the first image's only where
+		// the file is asked to.
+		$profile = ICCProfile::parse(ICCProfileBuilder::sRgb());
+		$profile->setModel('SEC2');
+		$icc = $this->segment(0xE2, "ICC_PROFILE\0\x01\x01" . $profile->toBinary());
+		$file = $this->multiPicture([[$this->minimalJpeg($icc)]], ['head' => $icc]);
+		foreach ($this->readers() as $how => $read) {
+			$jpeg = $read($file);
+			self::assertSame(['ICC profile' => ['Model' => 'SEC2'], 'image 2: ICC profile' => ['Model' => 'SEC2']], $jpeg->getProfileHeaderFields(PrivacyCategory::CameraModel), $how);
+			self::assertSame([0, bin2hex($file)], [$jpeg->clearPrivateData(PrivacyCategory::CameraModel), bin2hex($this->written($jpeg))], $how);
+			$jpeg->setClearProfileHeader(true);
+			self::assertSame(2, $jpeg->clearPrivateData(PrivacyCategory::CameraModel), $how);
+			$out = $this->written($jpeg);
+			self::assertSame([strlen($file), false], [strlen($out), strpos($out, 'SEC2')], $how);
+			self::assertSame([], JPEGImage::fromString($out)->getProfileHeaderFields(PrivacyCategory::CameraModel), $how);
 		}
 	}
 

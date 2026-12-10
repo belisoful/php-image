@@ -1,6 +1,7 @@
 <?php
 
 use Belisoful\Image\Meta\EXIF;
+use Belisoful\Image\Meta\EXIFAudio;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\IPTCTags;
 use Belisoful\Image\Meta\PictureInfo;
@@ -214,7 +215,7 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 		$slow = new TChunkedWriteStream(4000);
 		self::assertSame(strlen($long->toBinary()), $long->writeTo($slow));
 		self::assertSame(bin2hex($long->toBinary()), bin2hex($slow->buffer));
-		self::assertSame([strlen($long->toBinary()), 0x10000], [$slow->largest, $slow->largestAfterFirst]);
+		self::assertSame([strlen($long->toBinary()), StreamIO::WriteSize], [$slow->largest, $slow->largestAfterFirst]);
 
 		// A stream that stops accepting bytes raises rather than looping forever.
 		$stalled = new TChunkedWriteStream(0);
@@ -571,8 +572,51 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 				self::assertTrue(is_dir($dir));
 				self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
 			}
-			// A stream wrapper has no rename to rely on and is written directly.
-			self::assertSame(strlen($jpeg->toBinary()), $jpeg->save('php://memory'));
+			// A device is no file to replace either, and is written directly.
+			self::assertSame(strlen($jpeg->toBinary()), $jpeg->save('/dev/null'));
+		});
+	}
+
+	public function testSaveRefusesAStreamWrapperBeforeAnythingIsWritten()
+	{
+		// A wrapper has no file to write beside and rename over, and a write to it that
+		// failed had already destroyed what it was replacing: the one thing save() says it
+		// never does.  The stream is the caller's to open and hand to writeTo().
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			$wrapped = [
+				'php://memory',
+				'PHP://temp',
+				'php://filter/write=string.rot13/resource=' . $path,
+				'compress.zlib://' . $path,
+				'data://text/plain,' . $path,
+			];
+			$jpeg = $this->editedJpeg($path);
+			$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($original));
+			$lazy->setEXIF($this->sampleExif());
+			$audio = EXIFAudio::fromString(ContainerFixtures::wave());
+			$written = [];
+			foreach ($wrapped as $name) {
+				foreach (['an image' => $jpeg, 'a lazily opened image' => $lazy, 'a sound' => $audio] as $what => $file) {
+					try {
+						$file->save($name);
+						$written[] = "$what to $name";
+					} catch (\RuntimeException $e) {
+						if (!str_contains($e->getMessage(), "Image file '$name' cannot be written: it names a stream wrapper") || !str_contains($e->getMessage(), 'open a handle on it and hand it to writeTo()')) {
+							$written[] = "$what to $name: " . $e->getMessage();
+						}
+					}
+				}
+			}
+			self::assertSame([], $written);
+			self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)), 'nothing was written');
+			self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
+
+			// The handle the message points at is written, and so is the file by its long name.
+			$handle = fopen('php://memory', 'w+b');
+			self::assertSame(strlen($jpeg->toBinary()), $jpeg->writeTo($handle));
+			fclose($handle);
+			self::assertSame(strlen($jpeg->toBinary()), $jpeg->save('file://' . $path));
 		});
 	}
 
@@ -782,8 +826,8 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 				self::assertSame(bin2hex($expected), bin2hex((string) file_get_contents($path)));
 				self::assertSame(['picture.jpg'], array_values(array_diff((array) scandir($dir), ['.', '..'])));
 
-				// To a wrapper there is nothing to rename over, and it is streamed there.
-				self::assertSame(strlen($expected), $jpeg->save('php://memory'));
+				// To a device there is nothing to rename over, and it is streamed there.
+				self::assertSame(strlen($expected), $jpeg->save('/dev/null'));
 				self::assertSame(2, TStreamWatchingJpeg::$streamed);
 			} finally {
 				fclose($source);
