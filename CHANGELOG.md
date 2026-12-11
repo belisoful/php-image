@@ -207,9 +207,9 @@ so.
   `TIFFDataType::MaxUnpackedBytes`: a longer BYTE field is held as a string and not as an array of
   numbers. `ImageFile::assertHeldSize()`: what a lazy reader reads whole, beside the picture data it
   leaves in its source, counts against the file ceiling.
-- **A reserve in the memory budget**: `ImageFile::BudgetReserve`, 8 MiB, which is what PHP and the
-  classes of the library hold before a file is read. A share of the memory limit is taken of
-  what the limit leaves after it.
+- **A reserve in the memory budget**: `ImageFile::BudgetReserve`, 9 MiB, which is what PHP and the
+  classes of the library hold before a file is read and while one is. A share of the memory
+  limit is taken of what the limit leaves after it.
 - **Conformance of two formats themselves**: `validate()` reports a GIF87a that holds
   extension blocks, a PNG with an `sRGB` chunk beside an ICC profile, and PNG chunks that were
   read stating a checksum that was not theirs — the one place a damaged PNG can be told from
@@ -615,11 +615,14 @@ Passing the memory limit is a fatal error that no caller can catch.
   (`TPNG::getMaxInflatedSize()`, named by the filter's `PngClass`) and throws `TIOException`
   for data that goes on past it.
 - **Under a small memory limit a file within every ceiling could still run the process out of
-  memory** (prado-image only). `TImageFile::BudgetReserve`, what the budget leaves aside for
-  what is held before a file is read, was 8 MiB, this library's measure; the framework holds
-  about 1.3 MiB more, and under a limit of 16 MB a TIFF of 1 MB was a fatal error. The reserve
-  there is 10 MiB, measured, and that file is refused with `TIOException`; here it stays
-  8 MiB.
+  memory.** `ImageFile::BudgetReserve`, what the budget leaves aside for what is held before a
+  file is read and while one is, was 8 MiB, measured before the library grew; with every
+  source file loaded it holds 10.7 to 11.3 MiB, and under a limit of 17 MB a TIFF the ceilings
+  allowed was a fatal error (PHP takes memory in chunks of 2 MiB, so an odd limit holds what
+  the even one under it does). The reserve is 9 MiB, the least that left no fatal error at
+  16, 17, 19 and 21 MB on PHP 8.2, 8.4 and 8.5. In prado-image, where the framework holds
+  about 1 MiB more and a call 0.6 MiB more again, a TIFF of 1 MB was a fatal error at 16 MB
+  under the sibling's 8 MiB and one of 0.6 MB under 10 MiB; the reserve there is 12 MiB.
 
 #### A small file could hold the processor
 
@@ -1705,7 +1708,7 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **`EXIF::PrivacyTags` lists tag ids by flag**, where it listed pairs of group and id: a field
   is removed from whichever directory holds it.
 - **The default memory budget is half of what the limit leaves after `ImageFile::BudgetReserve`.**
-  Under the stock 128M that is 60 MiB where it was 64: a file of 15 MiB, 30,720 parts. Under a
+  Under the stock 128M that is 59.5 MiB where it was 64: a file of 14.875 MiB, 30,464 parts. Under a
   limit of 16M a file at its ceiling had run out of memory for want of the room the library
   itself stands in.
 - **A lazy read refuses a file whose parts beside the picture data pass the file ceiling**,

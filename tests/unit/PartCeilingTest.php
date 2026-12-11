@@ -107,16 +107,16 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 		// Half of what the limit leaves after the room PHP and the library's own classes
 		// stand in, which no ratio has a term for: the limits set here are that much over
 		// a round number.
-		self::assertSame(8 << 20, ImageFile::BudgetReserve);
+		self::assertSame(9 << 20, ImageFile::BudgetReserve);
 
-		ini_set('memory_limit', '16392M');
+		ini_set('memory_limit', '16393M');
 		self::assertSame(8 * $gib, ImageFile::getMemoryBudget());
 		self::assertSame(intdiv(8 * $gib, ImageFile::BudgetBytesPerPart), ImageFile::getMaxParts());
 		self::assertSame($gib, PNGImage::getMaxInflatedSize());
 		self::assertSame(intdiv($gib, 2), ImageGraphics::getMaxPixels());
 
 		// The limit is read each time, in whichever way PHP was given it.
-		ini_set('memory_limit', '32776m');
+		ini_set('memory_limit', '32777m');
 		self::assertSame(16 * $gib, ImageFile::getMemoryBudget());
 		ini_set('memory_limit', (string) (64 * $gib + ImageFile::BudgetReserve));
 		self::assertSame(32 * $gib, ImageFile::getMemoryBudget());
@@ -137,10 +137,10 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 	public function testTheMemoryLimitIsReadAsPhpReadsIt()
 	{
 		$gib = 1 << 30;
-		// Every one of these is 16,392 MiB to PHP, the last three with a warning as it is
+		// Every one of these is 16,393 MiB to PHP, the last three with a warning as it is
 		// set.  Read by a pattern of the library's own, each but the first was no limit:
 		// no file ceiling at all, in a process that had a limit to run out of.
-		foreach (['16392M', '+16392M', '0x400800000', '0b10000000000100000000000000000000000', '040010M', '16392.5M', ' 16392M'] as $text) {
+		foreach (['16393M', '+16393M', '0x400900000', '0b10000000000100100000000000000000000', '040011M', '16393.5M', ' 16393M'] as $text) {
 			@ini_set('memory_limit', $text);
 			self::assertSame($text, ini_get('memory_limit'));
 			self::assertSame(8 * $gib, ImageFile::getMemoryBudget(), "'$text'");
@@ -178,14 +178,14 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 		})());
 
 		// A share is of the limit the process runs under, read when it is asked for.
-		ini_set('memory_limit', '16392M');
+		ini_set('memory_limit', '16393M');
 		$gib = 1 << 30;
 		foreach (['25%' => 4 * $gib, '12.5%' => 2 * $gib, ' 100 % ' => 16 * $gib, '0%' => 0] as $text => $bytes) {
 			ImageFile::setMemoryBudget($text);
 			self::assertSame($bytes, ImageFile::getMemoryBudget(), "'$text'");
 		}
 		ImageFile::setMemoryBudget('25%');
-		ini_set('memory_limit', '32776M');
+		ini_set('memory_limit', '32777M');
 		self::assertSame(8 * $gib, ImageFile::getMemoryBudget());
 		self::assertSame($gib, PNGImage::getMaxInflatedSize());
 
@@ -305,7 +305,7 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 		// Reading and saving a file peaks at up to 3.8 times its length, so a budget allows
 		// a quarter of itself.  (The limit set here is one the suite's own memory fits under
 		// however it is run: PHP refuses a limit below what is already in use.)
-		ini_set('memory_limit', '16392M');
+		ini_set('memory_limit', '16393M');
 		self::assertSame(4, ImageFile::BudgetBytesPerFileByte);
 		self::assertSame(2 << 30, ImageFile::getMaxFileSize());
 		ImageFile::setMemoryBudget('100M');

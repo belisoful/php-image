@@ -205,14 +205,23 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	/**
 	 * What a share of the memory limit is taken of: the limit less this much, which is
 	 * what PHP, the autoloader and the classes of this library hold before a file is read
-	 * and while one is.  Measured on PHP 8.2 without opcache, the classes loaded: 1.2 MiB
-	 * once the autoloader is in, 5.0 MiB through the read, scrub and write of a JPEG and
-	 * 6.1 MiB of a TIFF, 9.8 MiB with every source file loaded.  The ratios have no term
-	 * for it, so under a limit of 16 MiB a file at its ceiling otherwise ran out of memory
-	 * for want of the room the library itself stands in.  The PRADO edition of this
-	 * library reserves 10 MiB: the framework its classes stand on holds some 1.3 MiB more.
+	 * and while one is.  Measured without opcache on PHP 8.2 and 8.5, the classes loaded:
+	 * 1.2 to 1.3 MiB once the autoloader is in, 4.1 MiB through the read, scrub and write
+	 * of a JPEG, 6.6 to 6.9 MiB of a TIFF, 8.0 to 8.3 MiB of a file of each of the nine
+	 * containers in one process, and 10.7 to 11.3 MiB with every source file loaded.  The
+	 * ratios have no term for it, so under a small limit a file at its ceiling otherwise
+	 * ran out of memory for want of the room the library itself stands in: with every
+	 * source file loaded, a reserve of 8 MiB left a TIFF the ceilings allowed a fatal
+	 * error at 17 MiB on each of those versions -- PHP takes memory in chunks of 2 MiB, so
+	 * an odd limit holds what the even one under it does while the budget is a share of
+	 * more.  This is the least that left none at 16, 17, 19 and 21 MiB on PHP 8.2, 8.4 and
+	 * 8.5; under 16 MiB, every class loaded is past the limit with nothing read.  The
+	 * PRADO edition of this library reserves 12 MiB: the framework its classes stand on
+	 * holds some 1 MiB more, and a call some 0.6 MiB more again.  Opcache keeps the
+	 * classes in shared memory, where they cost some 0.7 to 1.9 MiB of the limit, so there
+	 * this leaves room to spare.
 	 */
-	public const BudgetReserve = 0x800000;
+	public const BudgetReserve = 0x900000;
 
 	/** @var ?int The part ceiling set at run time, or null for the budget's. */
 	private static ?int $_maxParts = null;
