@@ -2488,7 +2488,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 				return $pim !== false && $pim->getLooseLength() === 0;
 			case 'profile':
 				$profile = static::IccClass::parse($bytes);
-				return $profile !== null && $profile->getUnknownTags() === [] && $profile->getLooseLength() === 0;
+				return $profile !== null && $profile->getUnknownTags() === [] && $profile->getLooseLength() + $profile->getReservedLength() === 0;
 			case 'palette':
 				$bits = static::wholeNumber($directory, 258, 1);
 				return (static::wholeNumber($directory, 262, -1) === 3 || static::wholeNumber($directory, 346, 0) === 1)

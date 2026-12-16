@@ -623,6 +623,15 @@ Passing the memory limit is a fatal error that no caller can catch.
   16, 17, 19 and 21 MB on PHP 8.2, 8.4 and 8.5. In prado-image, where the framework holds
   about 1 MiB more and a call 0.6 MiB more again, a TIFF of 1 MB was a fatal error at 16 MB
   under the sibling's 8 MiB and one of 0.6 MB under 10 MiB; the reserve there is 12 MiB.
+- **An ICC profile's tag table cost forty times its length.** A table of 65,535 entries is
+  under a megabyte, and every entry became arrays of its own, sorted by a function: a JPEG of
+  853 KB holding one peaked at 40 MB and a PNG of 285 KB at 36 MB, a fatal error under a
+  limit of 32 MB. The places of the tags are now integers sorted as a list, copies are shared
+  by their order and not through a map, and the entries count against the part ceiling at
+  what each costs parsed (`ICCProfile::UnpackedEntrySize`, measured at 136 to 297 bytes,
+  beside the bytes of the profile): a profile of more reads as absent and is reported as
+  `ICC profile not read`. Under 64 MB the same files are read, scrubbed and written back at
+  15 to 24 MB.
 
 #### A small file could hold the processor
 
@@ -1031,7 +1040,13 @@ Passing the memory limit is a fatal error that no caller can catch.
   `attached picture: …`, and one that does not open stays an unread carrier, as
   `ID3 pictures and files not read`; a picture that would leave its frame, or a tag, longer
   than its header can state is refused with `\RuntimeException` before anything
-  changes. Fixed-layout chunks keep their length, and what the audio needs
+  changes. The frames of numbers that describe the sound — the adjustments of volume
+  and equalization, the timing codes and the tables a player seeks by — are held to their
+  layouts (`WAVEMetadata::readId3Layout()`): one that holds other than its layout, text after
+  its events or a compressed form, is reported as
+  `ID3 fields holding other than they are defined to`, and an adjustment named by words of
+  its writer's rather than none, `track` or `album` (`Id3AdjustmentNames`) goes with
+  `Description`. Fixed-layout chunks keep their length, and what the audio needs
   is kept and held to its form: the time reference, loudness, rates, track layout and the ADM
   model. One that does not read is reported as `metadata chunks that do not read` and removed
   whole. A second `INFO`, `exif` or `_PMX`, unknown chunks and tags, padding that holds data
@@ -1042,7 +1057,16 @@ Passing the memory limit is a fatal error that no caller can catch.
   product it was made for (`CameraModel`); the viewing and screening conditions, the target it
   was measured from, a localized description of Apple's and the metadata dictionary
   (`Description`); the calibration date (`Timestamp`); and Apple's display make, model and
-  serial (`SerialNumber`). These now go by their category (`ICCProfile::PrivacyTags`). The
+  serial (`SerialNumber`). The tags that hold names beside their numbers go with
+  `Description` — the names of a printer's colorants (`clrt`, `clot`), named colors with
+  their prefix and suffix (`ncl2`, and `ncol` of version 2) and the account of how the
+  under-color removal and black generation were made (`bfd `) — and the identifiers and
+  descriptions of a sequence of profiles (`psid`) with `CameraModel`, beside the sequence
+  itself. These now go by their category (`ICCProfile::PrivacyTags`). The reserved field at
+  the end of the header (also in v0.1.0), which holds zeros, kept whatever was put there
+  through every scrub, header fields cleared or not: what it holds is reported with
+  `ICC profile data of unknown purpose` and zeroed by `UnknownBlock`
+  (`ICCProfile::getReservedLength()`; the last four bytes in a profile of version 5). The
   profile stays, written where it lay, with its description, copyright and color tags, in
   every container and in the Photoshop block's copy; one left with no tag is removed. The
   profiles a TIFF or an Exif block holds as fields are cleaned the same way, each where it

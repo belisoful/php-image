@@ -1184,9 +1184,9 @@ class ICCProfileTest extends PHPUnit\Framework\TestCase
 			$found[$category] = $profile->getPrivateTags($category);
 		}
 		self::assertSame(ICCProfile::PrivacyTags, $found);
-		self::assertSame([0, 4], [$profile->removePrivateTags(PrivacyCategory::Location), $profile->removePrivateTags(PrivacyCategory::CameraModel)]);
+		self::assertSame([0, 5], [$profile->removePrivateTags(PrivacyCategory::Location), $profile->removePrivateTags(PrivacyCategory::CameraModel)]);
 		self::assertSame([], $profile->getPrivateTags(PrivacyCategory::CameraModel));
-		self::assertSame(7, $profile->removePrivateTags());
+		self::assertSame(12, $profile->removePrivateTags());
 		self::assertSame(['desc', 'wtpt', 'cprt'], $profile->getTagSignatures());
 		self::assertStringNotContainsString('SECRET', $profile->toBinary());
 		self::assertSame(0, $profile->removePrivateTags(), 'and a second pass finds nothing');
@@ -1269,6 +1269,36 @@ class ICCProfileTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0, $profile->getLooseLength());
 		self::assertStringNotContainsString('SECRET', $profile->toBinary());
 		self::assertSame(['wtpt', 'rXYZ'], ICCProfile::parse($profile->toBinary())->getTagSignatures());
+	}
+
+	public function testTheReservedFieldOfTheHeaderIsHeldToZeros()
+	{
+		// The last 28 bytes of the header are reserved, and zeros: text put there lasted
+		// through every scrub, the header's fields cleared too, and nothing reported it.
+		$bytes = substr_replace(ICCProfileBuilder::sRgb(), 'SECRET-reserved', 100, 15);
+		$profile = ICCProfile::parse($bytes);
+		self::assertSame([28, 0], [$profile->getReservedLength(), ICCProfile::parse(ICCProfileBuilder::sRgb())->getReservedLength()]);
+		self::assertSame('0 tags of no registered purpose or form (none) and 28 bytes no tag holds, 28 bytes in all', $profile->describeUnknownData());
+		$profile->removePrivateData(PrivacyCategory::All, true);
+		self::assertStringContainsString('SECRET', $profile->toBinary(), 'it is no field a category names');
+		self::assertSame(1, $profile->removeUnknownData());
+		$written = $profile->toBinary();
+		self::assertSame([str_repeat("\0", 28), null, 0], [substr($written, 100, 28), ICCProfile::parse($written)->describeUnknownData(), ICCProfile::parse($written)->removeUnknownData()]);
+
+		// A profile of version 5 defines the fields of a spectral connection space there,
+		// and keeps the last four bytes reserved.
+		$five = substr_replace($bytes, "\x05\x00\x00\x00", 8, 4);
+		self::assertSame([0, 4], [ICCProfile::parse($five)->getReservedLength(), ICCProfile::parse(substr_replace($five, 'SECR', 124, 4))->getReservedLength()]);
+
+		// A file reports it and a scrub of unknown blocks takes it out.
+		$exif = new EXIF();
+		$exif->setSignature('');
+		$exif->getIfd0()->setTagValues(256, TIFFDataType::UShort, [1]);
+		$tiff = TIFFImage::fromString($exif->toBinary());
+		$tiff->setICCProfile($bytes);
+		self::assertSame(['ICC profile data of unknown purpose'], array_keys($tiff->getUnreadData()));
+		self::assertSame(1, $tiff->clearPrivateData(PrivacyCategory::UnknownBlock));
+		self::assertStringNotContainsString('SECRET', $tiff->toBinary());
 	}
 
 	public function testAProfileHeldByAFileIsHeldToItsDefinitionByAScrub()

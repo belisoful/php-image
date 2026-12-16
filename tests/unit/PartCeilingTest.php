@@ -4,6 +4,7 @@ use Belisoful\Image\AVIImage;
 use Belisoful\Image\BMFF\BMFFBox;
 use Belisoful\Image\BMFFFile;
 use Belisoful\Image\GIFImage;
+use Belisoful\Image\ICC\ICCProfile;
 use Belisoful\Image\ImageFile;
 use Belisoful\Image\ImageGraphics;
 use Belisoful\Image\JPEGImage;
@@ -1087,6 +1088,37 @@ class PartCeilingTest extends PHPUnit\Framework\TestCase
 		self::assertInstanceOf(TIFFDocument::class, TIFFDocument::fromString($tiff(1, $count)));
 		$this->assertRefused(fn () => TIFFDocument::fromString($tiff(300, $count)), 'the fields and the values together');
 		$this->assertRefused(fn () => TIFFDocument::scanStream(TestIOHelper::dataResource($tiff(300, $count))), 'the same, scanned');
+	}
+
+	public function testTheEntriesOfAProfilesTagTableAreCountedAgainstTheBudget(): void
+	{
+		// A table of 65,535 entries is under a megabyte, and parsed it was forty times
+		// that: an uncatchable fatal error under a limit of 32 MiB.  Each entry is counted
+		// at what it costs parsed, beside the bytes of the profile, and a profile of more
+		// reads as absent, as a JPEG holding it reports.
+		ImageFile::setMemoryBudget(1 << 20);
+		$profile = static function (int $count): string {
+			$table = '';
+			for ($i = 0; $i < $count; $i++) {
+				$table .= pack('NNN', 0x41000000 + $i, 132 + 12 * $count + $i, 1);
+			}
+			$body = pack('N', $count) . $table . str_repeat('x', $count);
+			$bytes = ICCProfileBuilder::build([]);
+			return pack('N', 128 + strlen($body)) . substr($bytes, 4, 124) . $body;
+		};
+		$allowed = $profile(1000);
+		$over = $profile(4000);
+		self::assertSame([true, false], [
+			intdiv(1000 * ICCProfile::UnpackedEntrySize, ImageFile::BudgetBytesPerPart) <= ImageFile::getPartAllowance(strlen($allowed)),
+			intdiv(4000 * ICCProfile::UnpackedEntrySize, ImageFile::BudgetBytesPerPart) <= ImageFile::getPartAllowance(strlen($over)),
+		]);
+		self::assertSame([1000, null], [count((array) ICCProfile::parse($allowed)?->getTagSignatures()), ICCProfile::parse($over)]);
+		$jpeg = "\xFF\xD8";
+		foreach (str_split($over, 65519) as $at => $part) {
+			$jpeg .= "\xFF\xE2" . pack('n', 2 + 14 + strlen($part)) . "ICC_PROFILE\0" . chr($at + 1) . chr((int) ceil(strlen($over) / 65519)) . $part;
+		}
+		$jpeg .= "\xFF\xD9";
+		self::assertSame(['ICC profile not read'], array_keys(JPEGImage::fromString($jpeg)->getUnreadData()));
 	}
 
 	public function testALargeFileOfOrdinaryPartsIsNotRefused(): void
