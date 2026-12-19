@@ -82,13 +82,18 @@ class PhotoshopResource
 
 	/**
 	 * Constructs a resource.
-	 * @param int $id The resource id.
+	 * @param int $id The resource id, from 0 to {@see PhotoshopIRB::MaxResourceId}.
 	 * @param string $data The payload bytes.
 	 * @param string $name The resource name. Default ''.
-	 * @throws \InvalidArgumentException When the name is longer than a resource can state.
+	 * @throws \InvalidArgumentException When the id is not one two bytes can state, or the
+	 *   name is longer than a resource can state.
 	 */
 	public function __construct(int $id, string $data = '', string $name = '')
 	{
+		if ($id < 0 || $id > PhotoshopIRB::MaxResourceId) {
+			// Written anyway, the id was cut to its last two bytes and named another resource.
+			throw new \InvalidArgumentException(sprintf('A Photoshop resource id is a number from 0 to %d, and %d was given.', PhotoshopIRB::MaxResourceId, $id));
+		}
 		$this->_id = $id;
 		$this->_data = $data;
 		$this->setName($name);

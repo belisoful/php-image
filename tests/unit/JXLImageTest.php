@@ -1159,6 +1159,48 @@ class JXLImageTest extends PHPUnit\Framework\TestCase
 		$this->expectExceptionMessage('Nothing can be written after the jxlc box');
 		$jxl->setBoxes([...$jxl->getBoxes(), new BMFFBox('free')]);
 	}
+
+	public function testAnExifBoxTheBudgetHasNoRoomToCleanIsAnUnreadCarrier(): void
+	{
+		// Read, parsed and written back beside the file, a block as long as the file held
+		// more copies of itself than the budget has room for: one 15 MB long, with the
+		// packet a Photoshop block inside it held, ran out of memory.
+		$exif = new EXIF();
+		$exif->setSignature('');
+		$exif->setValueByName('Artist', 'SECRET-artist');
+		$block = pack('N', 0) . $exif->toBinary();
+		$bytes = ContainerFixtures::jxl($this->box('Exif', $block), $this->box('Exif', $block));
+		ImageFile::setMemoryBudget((strlen($bytes) + strlen($block)) * ImageFile::BudgetBytesPerFileByte - 1);
+		ImageFile::setMaxParts(1000);
+		try {
+			$file = JXLImage::fromString($bytes);
+			self::assertNull($file->getEXIF());
+			$unread = $file->getUnreadData();
+			self::assertArrayHasKey('metadata boxes not read', $unread);
+			self::assertSame(0, $file->clearPrivateData(PrivacyCategory::Author));
+			self::assertSame(2, substr_count($file->toBinary(), 'SECRET-artist'), 'neither copy is read, and neither is changed');
+			$file->clearPrivateData();
+			self::assertStringNotContainsString('SECRET', $file->toBinary());
+		} finally {
+			ImageFile::setMemoryBudget(null);
+			ImageFile::setMaxParts(null);
+		}
+		self::assertSame('SECRET-artist', JXLImage::fromString($bytes)->getEXIF()?->getValueByName('Artist'));
+	}
+
+	public function testTheFileIsNotHeldBesideItsBoxes(): void
+	{
+		// The boxes hold what they were read from: kept beside them, the file was one
+		// more copy of every byte through every edit and write.
+		$file = JXLImage::fromString(ContainerFixtures::jxl());
+		$file->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>');
+		self::assertSame($file->toBinary(), $file->getBytes());
+		// A file read lazily is not held, and its media data is not read for it.
+		$stream = fopen('php://memory', 'w+b');
+		fwrite($stream, ContainerFixtures::jxl());
+		rewind($stream);
+		self::assertSame('', JXLImage::fromStreamLazy($stream)->getBytes());
+	}
 }
 
 /** The beginning of a stream, as the stand-in for the brotli extension gives it. */

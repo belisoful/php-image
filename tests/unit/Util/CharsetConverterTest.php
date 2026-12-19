@@ -58,6 +58,21 @@ class CharsetConverterTest extends PHPUnit\Framework\TestCase
 		self::assertSame("\x1B\x28\x42", EscCharsetConverter::encodeEscapeCharset('ASCII.en_US'));
 	}
 
+	public function testTheRegisteredPartsOfIso8859AreNamedByTheirDesignations()
+	{
+		// The register gives each part of ISO 8859 a final byte: those with none here were
+		// read as no set and written under none.  ESC - E is the ECMA Cyrillic set, read
+		// as ISO 8859-5 still, and never what ISO 8859-5 is written as.
+		$named = [];
+		foreach (['L' => 'ISO-8859-5', 'M' => 'ISO-8859-9', 'V' => 'ISO-8859-10', 'T' => 'ISO-8859-11', 'Y' => 'ISO-8859-13', '_' => 'ISO-8859-14', 'b' => 'ISO-8859-15', 'f' => 'ISO-8859-16'] as $final => $set) {
+			$named[] = [EscCharsetConverter::decodeEscapeCharset("\x1B-$final"), EscCharsetConverter::encodeEscapeCharset($set)];
+			$expected[] = [$set, "\x1B-$final"];
+		}
+		self::assertSame($expected, $named);
+		self::assertSame('ISO-8859-5', EscCharsetConverter::decodeEscapeCharset("\x1B-E"));
+		self::assertTrue(EscCharsetConverter::isEscapeCharset("\x1B(B\x1B-M"));
+	}
+
 	public function testToUTF8PassThroughAndConversion()
 	{
 		TestExtensions::requireIconv();

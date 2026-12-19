@@ -22,6 +22,7 @@ use Belisoful\Image\TIFF\TIFFDocument;
 use Belisoful\Image\TIFF\TIFFIfd;
 use Belisoful\Image\TIFF\TIFFTag;
 use Belisoful\Image\Stream\BinaryReader;
+use Belisoful\Image\Stream\SourceRange;
 use Belisoful\Image\Stream\StreamIO;
 
 /**
@@ -62,6 +63,13 @@ use Belisoful\Image\Stream\StreamIO;
 class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 {
 	use \Belisoful\Image\StreamIOTrait;
+
+	/**
+	 * @var class-string<ImageFile> The class whose rules a preview this carrier keeps is
+	 *   judged by ({@see ImageFile::findPreviewMetadata()}), and so its JPEG and color-profile
+	 *   classes.  A subclass names its own here to have that used instead.
+	 */
+	public const ImageClass = ImageFile::class;
 
 	/**
 	 * @var class-string<ICCProfile> The class color profiles are read with.
@@ -122,6 +130,9 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 
 	/** The IFD0 XMP packet tag. */
 	public const XmpTag = 700;
+
+	/** @var int The denominator of the seconds of a GPS coordinate written: ten-thousandths of a second. */
+	public const GpsSecondDivisor = 10000;
 
 	/**
 	 * @var array<string, int> How a packet that is not UTF-8 begins, and the bytes of one
@@ -213,12 +224,14 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	private ?string $_rawTiff = null;
 
 	/**
-	 * Constructs an EXIF over a TIFF structure (an empty one by default).
+	 * Constructs an EXIF over a TIFF structure (an empty one by default).  One made while
+	 * a change is in progress is not kept by it ({@see TIFFDocument::noteMade()}).
 	 * @param ?TIFFDocument $tiff The TIFF structure, or null to start empty.
 	 */
 	final public function __construct(?TIFFDocument $tiff = null)
 	{
 		$this->_tiff = $tiff ?? new (static::TiffDocumentClass)();
+		$this->_tiff::noteMade($this);
 	}
 
 	/**
@@ -250,15 +263,25 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 
 	/**
 	 * Parses a TIFF structure (a TIFF file's bytes, or an EXIF block without signature).
+	 * The second directory of an Exif block is its thumbnail, and the JPEG stream it names
+	 * is held as that ({@see getThumbnail()}); the second directory of a TIFF file is its
+	 * second page, and the stream is that page's -- its picture, or a preview of it --
+	 * carried with the page as the strips of any page are.  Read as a thumbnail, it was
+	 * kept by a scrub that removed the field that named it, and left for the next.
 	 * @param string $bytes The TIFF bytes.
+	 * @param bool $isTiffFile Whether the bytes are a TIFF file. Default false.
 	 * @return static The parsed EXIF.
 	 */
-	public static function fromTiffString(string $bytes): static
+	public static function fromTiffString(string $bytes, bool $isTiffFile = false): static
 	{
-		$exif = new static(static::TiffDocumentClass::fromString($bytes, static::subIfdTags()));
+		$exif = new static(static::TiffDocumentClass::fromString($bytes, static::subIfdTags(), null, $isTiffFile));
 		$exif->_signature = '';
 		$exif->_rawTiff = $bytes;
-		$exif->captureThumbnail($bytes);
+		if ($isTiffFile) {
+			$exif->setIsTiffFile(true);
+		} else {
+			$exif->captureThumbnail($bytes);
+		}
 		$exif->pinMakernote();
 		return $exif;
 	}
@@ -301,21 +324,28 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	 * large file loads without materializing it.
 	 *
 	 * A scanned EXIF has no raw TIFF bytes, so a makernote whose format addresses the
-	 * surrounding file absolutely (e.g. Canon) decodes only its inline values; the
-	 * self-contained makernote forms decode fully.
+	 * surrounding file absolutely (e.g. Canon) decodes the values that lie inside the
+	 * note, read from its own bytes; the self-contained makernote forms decode fully.
 	 * @param mixed $stream The seekable {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @param bool $deferStrips Whether to capture strip/tile data as deferred ranges (for {@see streamTo()}). Default false.
+	 * @param bool $isTiffFile Whether the JPEG stream the second directory names is the
+	 *   second page's, carried with it as its strips are, rather than a thumbnail
+	 *   ({@see fromTiffString()}). Default false.
 	 * @throws \UnexpectedValueException When the stream is not a TIFF structure, or its
 	 *   thumbnail is longer than may be {@see ImageFile::assertHeldSize() read whole}.
 	 * @return static The scanned EXIF.
 	 */
-	public static function scanStream(mixed $stream, bool $deferStrips = false): static
+	public static function scanStream(mixed $stream, bool $deferStrips = false, bool $isTiffFile = false): static
 	{
 		$io = new BinaryReader($stream);
 		$base = $io->tell();
-		$exif = new static(static::TiffDocumentClass::scanStream($stream, static::subIfdTags(), deferStrips: $deferStrips));
+		$exif = new static(static::TiffDocumentClass::scanStream($stream, static::subIfdTags(), deferStrips: $deferStrips, isFile: $isTiffFile));
 		$exif->_signature = '';
 		$exif->pinMakernote();
+		if ($isTiffFile) {
+			$exif->setIsTiffFile(true);
+			return $exif;
+		}
 
 		// The IFD1 JPEG thumbnail is picked up with one more seek, where it lies inside the
 		// stream as the in-memory parse requires.  It is read whole and written back by
@@ -390,13 +420,20 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	}
 
 	/**
-	 * Pins the makernote value area at its original offset for the rewrite safeguard.
+	 * Pins the makernote value area at its original offset for the rewrite safeguard: the
+	 * note of every Exif directory, wherever it lies.  In a TIFF file each page may have
+	 * one, and only the first page's was pinned: the note of the second moved, and its
+	 * camera's pointers into it named other bytes.
 	 */
 	protected function pinMakernote(): void
 	{
-		$note = $this->getExifIfd()?->getTag(self::MakerNoteTag);
-		if ($note !== null && $note->getOffset() !== null) {
-			$note->setPreserveOffset(true);
+		foreach ($this->_tiff->getAllIfds() as $directory) {
+			foreach ($directory->getTag(TIFFDocument::ExifIfdTag)?->getNamedIfds() ?? [] as $exifIfd) {
+				$note = $exifIfd->getTag(self::MakerNoteTag);
+				if ($note !== null && $note->getOffset() !== null) {
+					$note->setPreserveOffset(true);
+				}
+			}
 		}
 	}
 
@@ -916,13 +953,15 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	}
 
 	/**
-	 * Returns the raw bytes of a tag value, repacking numeric sets in document order.
+	 * Returns the raw bytes of a tag value, repacking numeric sets in document order.  A
+	 * value a lazy read left in its source that is longer than may be read whole gives
+	 * none, and the carrier it is reads as absent.
 	 * @param TIFFTag $tag The tag.
 	 * @return string The value bytes.
 	 */
 	protected function tagBytes(TIFFTag $tag): string
 	{
-		return TIFFDataType::pack($tag->getType(), $tag->getValues(), $this->_tiff->getIsBigEndian());
+		return $tag->canBeRead() ? TIFFDataType::pack($tag->getType(), $tag->getValues(), $this->_tiff->getIsBigEndian()) : '';
 	}
 
 	/**
@@ -932,7 +971,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	public function getIPTC(): ?IPTC
 	{
 		$tag = $this->getIfd0()->getTag(self::IptcTag);
-		if ($tag === null) {
+		if ($tag === null || !$tag->canBeRead()) {
 			return null;
 		}
 		$bytes = $this->tagBytes($tag);
@@ -964,14 +1003,15 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	}
 
 	/**
-	 * Writes IPTC datasets into tag 33723 as LONG.
+	 * Writes IPTC datasets into tag 33723 as LONG.  The field is given the bytes and holds
+	 * them as they are, to be written as they are whatever the byte order of the file:
+	 * unpacked into numbers, a set of nine megabytes was a list of two million of them,
+	 * and its copy, and no edit of the file ended in less than a fatal memory error.
 	 * @param string $bytes The datasets.
 	 */
 	private function writeIptcBytes(string $bytes): void
 	{
-		$bytes .= str_repeat("\0", -strlen($bytes) & 3);
-		$longs = unpack($this->_tiff->getIsBigEndian() ? 'N*' : 'V*', $bytes);
-		$this->getIfd0()->setTagValues(self::IptcTag, TIFFDataType::ULong, array_values((array) $longs));
+		$this->getIfd0()->setTagValues(self::IptcTag, TIFFDataType::ULong, $bytes . str_repeat("\0", -strlen($bytes) & 3));
 	}
 
 	//
@@ -1045,7 +1085,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	{
 		$problems = [];
 		$iptc = $this->getIfd0()->getTag(self::IptcTag);
-		if (($types & ConformanceCategory::Type) && $iptc !== null && $iptc->getType() !== TIFFDataType::ULong) {
+		if (($types & ConformanceCategory::Type) && $iptc !== null && $iptc->getType() !== TIFFDataType::ULong && $iptc->canBeRead()) {
 			$problems['IFD0:IPTC-NAA'] = 'expected type LONG';
 		}
 		if ($types & ConformanceCategory::Required) {
@@ -1070,7 +1110,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	{
 		$corrected = 0;
 		$iptc = $this->getIfd0()->getTag(self::IptcTag);
-		if (($types & ConformanceCategory::Type) && $iptc !== null && $iptc->getType() !== TIFFDataType::ULong) {
+		if (($types & ConformanceCategory::Type) && $iptc !== null && $iptc->getType() !== TIFFDataType::ULong && $iptc->canBeRead()) {
 			$this->writeIptcBytes($this->tagBytes($iptc));
 			$corrected++;
 		}
@@ -1092,7 +1132,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	public function getXmpText(): ?string
 	{
 		$tag = $this->getIfd0()->getTag(self::XmpTag);
-		return $tag === null ? null : static::trimPacket($this->tagBytes($tag));
+		return $tag === null || !$tag->canBeRead() ? null : static::trimPacket($this->tagBytes($tag));
 	}
 
 	/**
@@ -1175,7 +1215,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	public function getIrbData(): ?string
 	{
 		$tag = $this->getIfd0()->getTag(self::IrbTag);
-		return $tag === null ? null : $this->tagBytes($tag);
+		return $tag === null || !$tag->canBeRead() ? null : $this->tagBytes($tag);
 	}
 
 	/**
@@ -1481,16 +1521,16 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			return;
 		}
 		$gps = $this->gpsIfdForWrite();
-		$absolute = abs($degrees);
-		$wholeDegrees = (int) floor($absolute);
-		$minutesFloat = ($absolute - $wholeDegrees) * 60;
-		$wholeMinutes = (int) floor($minutesFloat);
-		$seconds = ($minutesFloat - $wholeMinutes) * 60;
+		// Rounded to the smallest unit written first, and only then divided: the minutes
+		// and seconds taken from what floor() left of the degrees came to 59.99999 seconds,
+		// which rounded to 60 -- 10.1 was written as 10 degrees, 5 minutes, 60 seconds.
+		$units = (int) round(abs($degrees) * 3600 * self::GpsSecondDivisor);
+		$perMinute = 60 * self::GpsSecondDivisor;
 		$gps->setTagValues($refTag, TIFFDataType::Ascii, ($degrees < 0 ? $negativeRef : $positiveRef) . "\0");
 		$gps->setTagValues($valueTag, TIFFDataType::URational, [
-			[$wholeDegrees, 1],
-			[$wholeMinutes, 1],
-			[(int) round($seconds * 10000), 10000],
+			[intdiv($units, 60 * $perMinute), 1],
+			[intdiv($units, $perMinute) % 60, 1],
+			[$units % $perMinute, self::GpsSecondDivisor],
 		]);
 	}
 
@@ -1509,11 +1549,24 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	}
 
 	/**
-	 * Returns the IFD1 JPEG thumbnail bytes.
+	 * Returns the IFD1 JPEG thumbnail bytes.  In a TIFF file read as one
+	 * ({@see fromTiffString()}) the JPEG stream the second directory names is that page's
+	 * and is carried with it, as its strips are: it is read from there, where one was set
+	 * no other way.
+	 * @throws \UnexpectedValueException When the stream was left in the source by a lazy
+	 *   read and is longer than may be {@see ImageFile::assertHeldSize() read whole}.
 	 * @return ?string The thumbnail JPEG, or null when absent.
 	 */
 	public function getThumbnail(): ?string
 	{
+		if ($this->_thumbnail === null) {
+			$block = $this->_tiff->getIfd(1)?->getTag(self::ThumbnailOffsetTag)?->getExternalData()[0] ?? null;
+			if ($block instanceof SourceRange) {
+				ImageFile::assertHeldSize($block->getLength());
+				return $block->read();
+			}
+			return $block;
+		}
 		return $this->_thumbnail;
 	}
 
@@ -1654,16 +1707,24 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	];
 
 	/**
+	 * @var int[] The fields that name the strips and tiles of a picture and their lengths
+	 *   (StripOffsets, StripByteCounts, TileOffsets, TileByteCounts): kept in a TIFF file,
+	 *   and in an Exif block only in the directory of its thumbnail ({@see classifyFields()}).
+	 */
+	protected const BlockTags = [273, 279, 324, 325];
+
+	/**
 	 * @var int[] The fields that describe the picture and stay through a scrub, beside the
 	 *   ones {@see EXIFTags} defines: the fields of TIFF 6.0 and its supplements that say
 	 *   how the raster is stored and read, those of TIFF/EP, and those of DNG that a raw
 	 *   converter develops the picture from.  With the fields of {@see PrivacyTags} they
 	 *   are every field this class knows: any other is of unknown purpose, reported as
-	 *   such and removed when that is asked for.
+	 *   such and removed when that is asked for.  FreeOffsets and FreeByteCounts are not
+	 *   among them ({@see UnvouchedTags}).
 	 */
 	protected const PictureTags = [
 		// TIFF 6.0: the raster, its layout and its color
-		254, 255, 263, 264, 265, 266, 280, 281, 286, 287, 288, 289, 290, 291, 292, 293, 297,
+		254, 255, 263, 264, 265, 266, 280, 281, 286, 287, 290, 291, 292, 293, 297,
 		317, 320, 321, 322, 323, 324, 325, 330, 332, 333, 334, 336, 338, 342,
 		346, 347, 512, 515, 517, 518, 519, 520, 521, 559,
 		34675,   // the ICC profile
@@ -1682,12 +1743,13 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	/**
 	 * @var int[] The fields this class has a name for and can say nothing more of: the
 	 *   exposure times of a composite's source images, bytes whose layout nothing here can
-	 *   check, and the two calibration signatures of DNG, text of the writer's choosing that
-	 *   a converter only ever compares one with the other ({@see CalibrationTags}).  They
-	 *   are of unknown purpose like a field with no definition, reported as such and removed
-	 *   when that is asked for.
+	 *   check, the two calibration signatures of DNG, text of the writer's choosing that
+	 *   a converter only ever compares one with the other ({@see CalibrationTags}), and
+	 *   FreeOffsets and FreeByteCounts, which name bytes the file does not use.  They are
+	 *   of unknown purpose like a field with no definition, reported as such and removed
+	 *   when that is asked for -- the free bytes with them.
 	 */
-	protected const UnvouchedTags = [42082, 50931, 50932];
+	protected const UnvouchedTags = [288, 289, 42082, 50931, 50932];
 
 	/** The CameraCalibrationSignature field of DNG. */
 	protected const CameraSignatureTag = 50931;
@@ -1769,7 +1831,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 				40963, 41488, 41495, 41985, 41986, 41987, 41989, 41990, 41991, 41992, 41993, 41994,
 				41996, 41997, 41999, 42000, 42001, 42002, 42080,
 				50711, 50733, 50741, 50778, 50779, 50879, 50941, 50970, 50975, 51107, 51108, 51110,
-				TIFFDocument::ExifIfdTag, 50030, 50031,   // a pointer whose directory was not read
+				TIFFDocument::ExifIfdTag, 50030, 50031,   // pointers, where one is set by its number
 			]],
 			// A few whole numbers: a pair, a triple, an area.
 			[self::FormInteger, 2, 2, [297, 321, 530, 33421, 41492, 42081, 50713, 50974, 51089, 51090]],
@@ -1779,7 +1841,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			[self::FormInteger, 6, 6, [342]],
 			// Whole numbers, as many as the picture has samples, strips, tiles or table entries.
 			[self::FormInteger, 1, PHP_INT_MAX, [
-				258, 273, 279, 280, 281, 288, 289, 291, 301, 324, 325, 338, 339, 517, 518, 519, 520,
+				258, 273, 279, 280, 281, 291, 301, 324, 325, 338, 339, 517, 518, 519, 520,
 				521, 559, 32996, 34855, 50712, 50717, 50830, TIFFDocument::SubIfdsTag,
 			]],
 			// One number: a resolution, an exposure, a level.
@@ -1957,22 +2019,26 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			'profile' => [PrivacyCategory::UnreadCarrier, 'ICC profile fields past those read', sprintf('color profiles past the %d different ones that are read and cleaned by category', static::MaxFurtherCopies)],
 		];
 		// A field that points at directories takes them with it when it goes, so what they
-		// hold is not counted beside it: a scrub does not count it either.
+		// hold is not counted beside it, unless a field that stays names them as well: a
+		// scrub does not count it either.  A field is counted once, whatever roles its
+		// directory is named in.
 		$found = [];
-		$under = [];
+		$reported = [];
 		foreach ($this->classifyFields() as [$directory, $tag, $category, $misheld]) {
-			$below = isset($under[spl_object_id($directory)]);
 			$kind = match ($category) {
 				PrivacyCategory::UnknownBlock => $misheld ? 'misheld' : 'unknown',
 				PrivacyCategory::UnreadCarrier => in_array($tag->getId(), static::ProfileTags, true) ? 'profile' : 'carrier',
 				default => null,
 			};
-			if ($kind !== null && !$below) {
+			if ($kind !== null) {
+				$reported[spl_object_id($tag)] ??= [$directory, $tag, $kind];
+			}
+		}
+		$reached = $this->reachedDirectories($reported);
+		foreach ($reported as [$directory, $tag, $kind]) {
+			if (isset($reached[spl_object_id($directory)])) {
 				$found[$kind][0] = ($found[$kind][0] ?? 0) + 1;
 				$found[$kind][1] = ($found[$kind][1] ?? 0) + TIFFDataType::getSize($tag->getType()) * $tag->getCount();
-			}
-			foreach ($below || $kind !== null ? $tag->getSubIfds() : [] as $child) {
-				$under[spl_object_id($child)] = true;
 			}
 		}
 		foreach ($kinds as $kind => [$category, $name, $what]) {
@@ -1981,6 +2047,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 				$unread[$name] = sprintf('%d field%s, %d bytes: %s', $count, $count === 1 ? '' : 's', $bytes, $what);
 			}
 		}
+		$unread += static::ImageClass::reportPreviewMetadata($this->findPreviewMetadata($types), 'thumbnail', 'the thumbnail');
 		$runs = $this->_tiff->getUnownedRanges();
 		if (($types & PrivacyCategory::UnknownBlock) && $runs !== []) {
 			$unread['bytes no field owns'] = sprintf('%d run%s, %d bytes: what no directory, value or block accounts for, and a write that lays the fields out afresh does not carry', count($runs), count($runs) === 1 ? '' : 's', array_sum(array_column($runs, 1)));
@@ -2155,10 +2222,51 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	 * {@see PrivacyCategory::UnreadCarrier}.  A container's other carriers — its XMP, IPTC,
 	 * Photoshop IRB, and a JPEG's comment — can hold the same facts and are the caller's
 	 * to clear.
+	 *
+	 * A scrub of a lazily read block that is refused part of the way through -- a value
+	 * it cleans that the document has no room to hold ({@see TIFFDocument::holdValue()}), a
+	 * carrier it cannot write back -- leaves the block as it was
+	 * ({@see TIFFDocument::keepChanges()}); so does one of a block read whole inside the
+	 * scrub of a lazily read file.
 	 * @param int $types The {@see PrivacyCategory} flags to remove. Default {@see PrivacyCategory::All}.
+	 * @throws \UnexpectedValueException When the document has no room to hold what the
+	 *   scrub cleans, once the block is as it was.
 	 * @return int The number of tags and directories removed.
 	 */
 	public function clearPrivateData(int $types = PrivacyCategory::All): int
+	{
+		return $this->_tiff::keepChanges(function () use ($types): int {
+			$this->keepState();
+			$removed = $this->clearFields($types);
+			$this->_tiff->settleHeld();
+			return $removed;
+		}, $this->_tiff->getIsScanned());
+	}
+
+	/**
+	 * Keeps the block as it is for a change in progress to put back
+	 * ({@see TIFFDocument::keepChanges()}), and its document with it.
+	 */
+	public function keepState(): void
+	{
+		if ($this->_tiff::keeps($this)) {
+			$state = get_object_vars($this);
+			$this->_tiff::kept(function () use ($state): void {
+				foreach ($state as $name => $value) {
+					$this->$name = $value;
+				}
+			});
+		}
+		$this->_tiff->keepState();
+	}
+
+	/**
+	 * Removes identifying information from the block ({@see clearPrivateData()}), which
+	 * undoes it where it throws.
+	 * @param int $types The {@see PrivacyCategory} flags to remove.
+	 * @return int The number of tags and directories removed.
+	 */
+	protected function clearFields(int $types): int
 	{
 		$removed = 0;
 		foreach ($this->findNestedCarriers() as [$tag, $carrier, $set]) {
@@ -2179,50 +2287,93 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 
 		$this->getIfd0();   // a block with no directory yet has its first
 		if ($types & PrivacyCategory::Thumbnail) {
-			// A thumbnail set and not yet given its directory is one too.
-			$pending = $this->_tiff->getIfd(1) === null && $this->_thumbnail !== null;
-			$thumbnails = [];
-			for ($index = count($this->_tiff->getIfds()) - 1; $index > 0; $index--) {
-				if ($this->isThumbnailIfd($index)) {
-					$thumbnails[] = $index;
-				}
-			}
-			// The whole directories, not just the pointer pairs, and all of them at once: the
-			// chain taken apart one at a time was laid out again for each.
-			$gone = $this->_tiff->removeIfds($thumbnails);
-			$firstGone = in_array(1, $thumbnails, true);
-			if ($firstGone || $pending) {
-				$this->_thumbnail = null;
-			}
-			if ($gone > 0 || $pending) {
-				$removed++;
-			}
+			$removed += $this->removeThumbnails();
+			$removed += $this->removeReducedSubIfds();
+		}
+		// A thumbnail that stays keeps its picture, without what it holds of its own; one
+		// that went is not counted again, and one that cannot be made again within the
+		// memory budget goes whole.
+		$preview = $this->findPreviewMetadata($types);
+		if (isset($preview[ImageFile::PreviewNotCut])) {
+			$removed += $this->removeThumbnails();
+		} elseif ($preview !== []) {
+			$this->_thumbnail = static::ImageClass::cleanPreviewMetadata((string) $this->_thumbnail, $preview, $types, $removed);
 		}
 
 		// Every directory is gone through, the ones after the first as well: the other
 		// pages of a TIFF file, the pictures under a page, and a thumbnail that was not
 		// asked to go each hold fields of their own.  A field that is removed takes the
-		// directories it points at with it, and what they hold is not counted again.
-		$gone = [];
-		$emptied = [];
-		foreach ($this->classifyFields() as [$directory, $tag, $category, , $keep]) {
-			$lost = isset($gone[spl_object_id($directory)]) || ($category & $types) !== 0;
-			if ($lost && $keep !== null && !isset($gone[spl_object_id($directory)])) {
-				// The values its definition takes are the picture's: only those past them go.
-				$values = $tag->getValues();
-				$tag->setValues(is_string($values) ? substr($values, 0, $keep) : array_slice($values, 0, $keep));
-				$removed++;
+		// directories it points at with it, and what they hold is not counted again --
+		// unless a field that stays names them too, and then they stay, and are cleaned.
+		// A field of a directory named in several roles goes where any of them takes it.
+		$lost = [];
+		$corrected = [];
+		$pointers = [];
+		$fields = $this->classifyFields();
+		foreach ($fields as [$directory, $tag, $category, , $keep, $space]) {
+			$id = spl_object_id($tag);
+			if ($space === self::MainSpace) {
+				$pointers[$id] = true;   // a field of the main run, where a pointer has its role
+			}
+			if (($category & $types) === 0 || isset($lost[$id])) {
 				continue;
 			}
-			if ($lost) {
-				foreach ($tag->getSubIfds() as $child) {
-					$gone[spl_object_id($child)] = true;
-				}
+			if ($keep !== null) {
+				$corrected[$id] ??= [$directory, $tag, $keep, $space];
+				continue;
 			}
-			if ($lost && !isset($gone[spl_object_id($directory)])) {
+			$lost[$id] = [$directory, $tag];
+			unset($corrected[$id]);
+		}
+		$reached = $this->reachedDirectories($lost);
+		$emptied = [];
+		// What stays is corrected.  Values a lazy read left in the source are held once
+		// they are: refused together before any is, where the file ceiling has no room.
+		$corrected = array_filter($corrected, static fn (array $field): bool => isset($reached[spl_object_id($field[0])]));
+		$holding = array_sum(array_map(static fn (array $field): int => $field[2][2] ?? 0, $corrected));
+		if ($holding > 0) {
+			$this->_tiff->assertHolds($holding);
+		}
+		foreach ($corrected as [$directory, $tag, $keep, $space]) {
+			// What its definition takes is the picture's: only what is past it goes.
+			[$type, $values] = $keep[1] === null ? $this->keptValues($space, $directory, $tag) : $keep;
+			$tag->setValues([]);
+			$tag->setType($type);
+			$tag->setValues($values);
+			$removed++;
+		}
+		foreach ($lost as [$directory, $tag]) {
+			if (isset($reached[spl_object_id($directory)])) {
 				$directory->removeTag($tag->getId());
 				$emptied[spl_object_id($directory)] = true;
 				$removed++;
+			}
+		}
+		// A directory a pointer that goes names, which stays because a field that stays
+		// names it too, loses what it holds in the role of the pointer: the fields that
+		// role defines -- unless a pointer that stays names it in that role as well.  A
+		// position that was the Interoperability directory as well was kept whole by a
+		// scrub of the places.
+		$roles = [];
+		foreach ($fields as [$directory, $tag]) {
+			$role = isset($pointers[spl_object_id($tag)]) ? (self::PointerSpaces[$tag->getId()] ?? '') : '';
+			if ($role !== '' && !isset($lost[spl_object_id($tag)]) && isset($reached[spl_object_id($directory)])) {
+				foreach ($tag->getNamedIfds() as $child) {
+					$roles[spl_object_id($child)][$role] = true;
+				}
+			}
+		}
+		foreach ($lost as $gone => [, $tag]) {
+			$role = isset($pointers[$gone]) ? (self::PointerSpaces[$tag->getId()] ?? '') : '';
+			foreach (isset(EXIFTags::Definitions[$role]) ? $tag->getNamedIfds() : [] as $child) {
+				$stays = isset($reached[spl_object_id($child)]) && !isset($roles[spl_object_id($child)][$role]);
+				foreach ($stays ? $child->getTags() : [] as $id => $field) {
+					if (isset(EXIFTags::Definitions[$role][$id])) {
+						$child->removeTag($id);
+						$emptied[spl_object_id($child)] = true;
+						$removed++;
+					}
+				}
 			}
 		}
 		// The color profiles the block holds as fields lose their text by category, as any
@@ -2239,7 +2390,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 		// file for.  Deepest first, so a directory left holding only such a pointer goes
 		// too; one the file already had empty is the file's, and stays.
 		foreach ($emptied === [] ? [] : array_reverse($this->classifyFields()) as [$directory, $tag]) {
-			$children = $tag->getSubIfds();
+			$children = $tag->getNamedIfds();
 			$kept = array_filter($children, static fn (TIFFIfd $child): bool => $child->getTags() !== [] || !isset($emptied[spl_object_id($child)]));
 			if ($children !== [] && $kept === []) {
 				$directory->removeTag($tag->getId());
@@ -2251,9 +2402,37 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	}
 
 	/**
+	 * Lists the directories a walk from the pages reaches without going through the
+	 * given fields: those that stay once the fields go.  A directory that only they name
+	 * goes with them, and one that a field that stays names as well stays.
+	 * @param array<int, mixed> $without The fields, by object id.
+	 * @return array<int, true> The directories reached, by object id.
+	 */
+	protected function reachedDirectories(array $without): array
+	{
+		$reached = [];
+		$pending = $this->_tiff->getIfds();
+		while ($pending !== []) {
+			$directory = array_pop($pending);
+			if (isset($reached[spl_object_id($directory)])) {
+				continue;
+			}
+			$reached[spl_object_id($directory)] = true;
+			foreach ($directory->getTags() as $tag) {
+				if (!isset($without[spl_object_id($tag)])) {
+					array_push($pending, ...$tag->getNamedIfds());
+				}
+			}
+		}
+		return $reached;
+	}
+
+	/**
 	 * Says what every field of the block is to a scrub: the fields of each directory of
 	 * the chain and of the directories under it, a directory always after the field that
-	 * points at it.  A field that describes the picture is kept only as what its
+	 * points at it.  A directory named in more than one role -- one that is the GPS
+	 * directory and the Interoperability directory both -- is judged in each, and its
+	 * fields listed once for each; one named by many fields in one role, once.  A field that describes the picture is kept only as what its
 	 * definition makes it ({@see keptCategory()}).
 	 *
 	 * One of those held at more values than its definition takes, in a type it does take,
@@ -2261,27 +2440,41 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	 * reader of the picture reads, and what the other fields are judged by
 	 * ({@see wholeNumber()}).  A Compression field of two values was removed whole, and
 	 * a JPEG-coded TIFF lost how its strips are coded -- and the next scrub, finding the
-	 * picture no longer JPEG, removed its tables as well.
-	 * @return array<int, array{0: TIFFIfd, 1: TIFFTag, 2: int, 3: bool, 4: ?int}> For each
+	 * picture no longer JPEG, removed its tables as well.  So are whole numbers stored in
+	 * bytes, which are written as SHORT, and JPEG tables beside segments that are no
+	 * tables, which are cut out of them: other readers take either, and the picture is
+	 * decoded by both.
+	 * @return array<int, array{0: TIFFIfd, 1: TIFFTag, 2: int, 3: bool, 4: ?array{0: int, 1: null|array|string, 2?: int}, 5: string}> For each
 	 *   field: the directory holding it, the field, and what it is -- 0 for one that
 	 *   describes the picture and is kept, the {@see PrivacyCategory} flag that removes it,
 	 *   {@see PrivacyCategory::UnknownBlock} for one of no known purpose, or
 	 *   {@see PrivacyCategory::UnreadCarrier} for a {@see CarrierTags carrier} in a
 	 *   directory it is not read from -- whether it is of unknown purpose only for the
-	 *   form it is held in, its number being one that is kept, and for such a field the
-	 *   values it keeps where it is cut rather than removed.
+	 *   form it is held in, its number being one that is kept, for such a field the
+	 *   type and the values it keeps where it is corrected rather than removed -- for a
+	 *   value a lazy read left in the source, the type, no values and the length they
+	 *   come to, the values being read again when they are kept -- and the role the
+	 *   directory is judged in: the run of tag ids it holds there.
 	 */
 	protected function classifyFields(): array
 	{
 		$fields = [];
 		$pending = [];
 		// The carriers of the first directory are read by this class or by the container
-		// of a TIFF file, which reads those of its other pages as well.
+		// of a TIFF file, which reads those of its other pages as well, wherever a page is
+		// held.
 		$pages = $this->describesTiffFile();
 		$first = $this->_tiff->getIfd(0);
+		$carriers = [];
 		foreach (array_reverse($this->_tiff->getIfds(), true) as $index => $ifd) {
-			$pending[] = [$ifd, self::MainSpace, $index === 0 || $pages];
+			$pending[] = [$ifd, self::MainSpace];
+			if ($index === 0 || $pages) {
+				$carriers[spl_object_id($ifd)] = true;
+			}
 		}
+		$judged = [];
+		$roles = [];
+		$undefined = [];
 		// The color profiles of an Exif block past those that are read are unread
 		// carriers; those of a TIFF file are its container's to read and report.
 		$past = [];
@@ -2291,12 +2484,19 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			}
 		}
 		while ($pending !== []) {
-			[$directory, $space, $read] = array_pop($pending);
+			[$directory, $space] = array_pop($pending);
+			if (isset($judged[spl_object_id($directory) . ":$space"])) {
+				continue;
+			}
+			$judged[spl_object_id($directory) . ":$space"] = true;
+			$roles[spl_object_id($directory)] = ($roles[spl_object_id($directory)] ?? 0) + 1;
+			$read = isset($carriers[spl_object_id($directory)]);
 			// Calibrations the two signatures withhold from the picture are no part of it.
 			$unused = $space === self::MainSpace
 				&& static::signatureOf($directory, self::CameraSignatureTag) !== static::signatureOf($directory, self::ProfileSignatureTag);
 			foreach ($directory->getTags() as $id => $tag) {
 				$category = static::fieldCategory($space, $id);
+				$undefined[] = $category === PrivacyCategory::UnknownBlock;
 				$kept = $category === 0;
 				$misheld = false;
 				$keep = null;
@@ -2304,20 +2504,47 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 					$category = PrivacyCategory::UnreadCarrier;
 				} elseif ($kept && $unused && in_array($id, static::CalibrationTags, true)) {
 					$category = PrivacyCategory::UnknownBlock;
+				} elseif ($kept && !$pages && $space === self::MainSpace && in_array($id, static::BlockTags, true) && $directory !== $this->_tiff->getIfd(1)) {
+					// Strips and tiles are a picture in a TIFF file, and in an Exif block only in
+					// its second directory, the thumbnail stored uncompressed: anywhere else in a
+					// block they name bytes of it that no reader of the picture reads.
+					$category = PrivacyCategory::UnknownBlock;
 				} elseif ($kept && !($pages && $directory === $first && $id === self::IccTag)) {
 					// The color profile of a TIFF file is the file's: its container reads it,
 					// reports on it and cleans it, whatever the field holds.
 					$category = $this->keptCategory($space, $directory, $tag, $pages);
 					$misheld = $category === PrivacyCategory::UnknownBlock;
-					$keep = $misheld ? static::keptValues($space, $tag) : null;
+					$keep = $misheld ? $this->keptValues($space, $directory, $tag) : null;
+					if ($keep !== null && $tag->getDeferredValue() !== null) {
+						// A value a lazy read left in the source is read again when it is
+						// corrected: kept here, every such value was held at once.
+						$keep = [$keep[0], null, TIFFDataType::countOf($keep[0], $keep[1]) * TIFFDataType::getSize($keep[0])];
+					}
 				}
-				$fields[] = [$directory, $tag, $category, $misheld, $keep];
-				foreach ($tag->getSubIfds() as $child) {
-					$pending[] = [$child, $space === self::MainSpace ? (self::PointerSpaces[$id] ?? '') : '', false];
+				$fields[] = [$directory, $tag, $category, $misheld, $keep, $space];
+				foreach ($tag->getNamedIfds() as $child) {
+					$pending[] = [$child, $space === self::MainSpace ? (self::PointerSpaces[$id] ?? '') : ''];
 				}
 			}
 		}
-		return $fields;
+		// A directory named in several roles holds what each role defines: a field is of
+		// no known purpose there only where no role defines it.  Judged in each, the Exif
+		// fields of a directory that is the GPS directory as well were unknown to the one,
+		// and the positions unknown to the other.
+		if (max([0, ...$roles]) > 1) {
+			$defined = [];
+			foreach ($fields as $at => [, $tag]) {
+				if (!$undefined[$at]) {
+					$defined[spl_object_id($tag)] = true;
+				}
+			}
+			foreach ($fields as $at => [, $tag]) {
+				if ($undefined[$at] && isset($defined[spl_object_id($tag)])) {
+					unset($fields[$at]);
+				}
+			}
+		}
+		return array_values($fields);
 	}
 
 	/**
@@ -2356,8 +2583,14 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			&& !($pages && static::wholeNumber($directory, self::CompressionTag, 1) === self::CompressionOldJpeg)) {
 			return PrivacyCategory::Thumbnail;
 		}
-		if ($tag->getSubIfds() !== []) {
+		if ($tag->getNamesIfds()) {
 			return 0;   // a pointer is the directories it leads to, whose fields are judged each
+		}
+		if ($space === self::MainSpace && isset(self::PointerSpaces[$id])) {
+			// One that leads to no directory -- one of zero, one past the data, one at a
+			// directory that does not read -- says nothing of the picture, and written back
+			// it names a place in a file that holds something else there.
+			return PrivacyCategory::UnknownBlock;
 		}
 		$form = static::fieldForm($space, $id);
 		$count = $tag->getCount();
@@ -2392,21 +2625,126 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	}
 
 	/**
-	 * Returns how many values a field kept for the picture keeps where it holds more than
-	 * its definition takes: as many as that takes, where it is held in a type the
-	 * definition takes, is a field of numbers or bytes and not of text, and has no layout
-	 * of its own.  The rest are of no known purpose, and are what a scrub removes of it.
+	 * Returns what a field kept for the picture keeps where it is held in a form its
+	 * definition does not take, and the picture is still decoded by it: the type and the
+	 * values it is written with, the rest being of no known purpose and what a scrub
+	 * removes of it.  Three forms are corrected rather than removed:
+	 *
+	 * - Whole numbers stored in bytes, where the definition takes whole numbers and not
+	 *   bytes: the same numbers as SHORT (SSHORT for signed bytes).  Other readers take a
+	 *   BitsPerSample stored so; removed, the picture was read as one bit a sample.
+	 * - More values than the definition takes, of numbers or bytes in a type it takes and
+	 *   with no layout of its own: as many as it takes.
+	 * - JPEG tables of a JPEG-coded picture that hold more than tables: the tables alone
+	 *   ({@see jpegTables()}).  Removed for an Adobe segment or a zero byte beside them,
+	 *   no strip of the picture decoded.
 	 * @param string $space The run of tag ids the directory holds.
+	 * @param TIFFIfd $directory The directory holding the field.
 	 * @param TIFFTag $tag The field, held in a form its definition does not take.
-	 * @return ?int The values kept; null for a field that is removed whole.
+	 * @return ?array{0: int, 1: array|string} The type and the values kept; null for a
+	 *   field that is removed whole.
 	 */
-	protected static function keptValues(string $space, TIFFTag $tag): ?int
+	protected function keptValues(string $space, TIFFIfd $directory, TIFFTag $tag): ?array
 	{
-		$form = static::fieldForm($space, $tag->getId());
-		$held = self::TypeForms[$tag->getType()] ?? 0;
-		return $form !== null && $form[3] === null && ($form[0] & $held) !== 0 && $held !== self::FormText && $tag->getCount() > $form[2]
-			? $form[2]
-			: null;
+		if (($space === self::MainSpace && isset(self::PointerSpaces[$tag->getId()])) || !$tag->canBeRead()) {
+			// A pointer that leads to no directory keeps nothing, and neither does a value
+			// a lazy read left in its source that is too long to read: what it keeps is
+			// not known.  One that can be read is read, as a held one is.
+			return null;
+		}
+		// A field with no form takes no type, and keeps nothing.
+		$form = array_replace([0, 0, 0, null], (array) static::fieldForm($space, $tag->getId()));
+		$type = $tag->getType();
+		$values = $tag->getValues();
+		if (static::isWholeInBytes($form[0], $tag)) {
+			$type = $type === TIFFDataType::SByte ? TIFFDataType::SShort : TIFFDataType::UShort;
+		}
+		$held = self::TypeForms[$type] ?? 0;
+		if (($form[0] & $held) === 0 || $held === self::FormText) {
+			return null;
+		}
+		if ($form[3] === 'tables') {
+			$tables = static::jpegTables($tag->getBytes());
+			return $tables !== null && in_array(static::wholeNumber($directory, self::CompressionTag, 1), static::JpegCompressions, true)
+				? [$type, $tables]
+				: null;
+		}
+		$count = $tag->getCount();
+		if ($form[3] !== null || $count < $form[1] || ($count <= $form[2] && $type === $tag->getType())) {
+			return null;
+		}
+		return [$type, is_string($values) ? substr($values, 0, $form[2] * TIFFDataType::getSize($type)) : array_slice($values, 0, $form[2])];
+	}
+
+	/**
+	 * Tells whether a field holds whole numbers stored in bytes where its definition takes
+	 * whole numbers and not bytes: a field a scrub writes as SHORT, and that is read as
+	 * those numbers meanwhile.  One too long to be held as numbers
+	 * ({@see TIFFDataType::isHeldAsBytes()}) is not, and is of unknown purpose.
+	 * @param int $forms The forms the definition takes.
+	 * @param TIFFTag $tag The field.
+	 * @return bool Whether it is.
+	 */
+	protected static function isWholeInBytes(int $forms, TIFFTag $tag): bool
+	{
+		return ($forms & (self::FormInteger | self::FormByte)) === self::FormInteger
+			&& (self::TypeForms[$tag->getType()] ?? 0) === self::FormByte
+			&& is_array($tag->getValues());
+	}
+
+	/**
+	 * Gives the JPEG tables a field holds, and nothing else: the start of an image, the
+	 * quantization and Huffman tables and the restart interval, Adobe's segment and a bare
+	 * JFIF header, which a decoder may take the colors of the picture from as it does in a
+	 * strip ({@see isPictureSegment()}), and the end of an image.  Other application
+	 * segments and comments, the fill before a marker and whatever follows the tables are
+	 * no part of them.  Given what it gives, it gives the same: a field that holds tables
+	 * alone is kept as it is.
+	 * @param string $bytes The bytes of the field.
+	 * @return ?string The tables, or null for bytes that do not begin a JPEG stream.
+	 */
+	protected static function jpegTables(string $bytes): ?string
+	{
+		if (!str_starts_with($bytes, "\xFF\xD8")) {
+			return null;
+		}
+		$tables = "\xFF\xD8";
+		$length = strlen($bytes);
+		$size = 0;
+		for ($at = 2; $at + 4 <= $length && $bytes[$at] === "\xFF"; $at += 2 + $size) {
+			$marker = ord($bytes[$at + 1]);
+			if ($marker === 0xFF) {
+				$size = -1;   // fill: the next byte is the marker
+				continue;
+			}
+			$size = unpack('n', $bytes, $at + 2)[1];
+			if ($marker === 0xD9 || $size < 2 || $at + 2 + $size > $length) {
+				break;
+			}
+			if ($marker === 0xDB || $marker === 0xC4 || $marker === 0xDD || static::isPictureSegment($marker, substr($bytes, $at + 4, $size - 2))) {
+				$tables .= substr($bytes, $at, 2 + $size);
+			} elseif (($marker & 0xF0) !== 0xE0 && $marker !== 0xFE) {
+				break;   // a segment that ends the tables: a frame, a scan
+			}
+		}
+		return $tables . "\xFF\xD9";
+	}
+
+	/**
+	 * Tells whether a segment among JPEG tables is one a decoder may read for the picture:
+	 * Adobe's APP14, which says how the colors of the scan are stored, and a JFIF header
+	 * that holds nothing past its densities.  The segments of a strip are held to the same.
+	 * @param int $marker The marker byte.
+	 * @param string $payload The segment's payload.
+	 * @return bool Whether the segment is the picture's.
+	 */
+	protected static function isPictureSegment(int $marker, string $payload): bool
+	{
+		return match ($marker) {
+			0xEE => strlen($payload) >= 12 && str_starts_with($payload, 'Adobe'),
+			0xE0 => strlen($payload) === 14 && str_starts_with($payload, "JFIF\0") && substr($payload, 12, 2) === "\0\0",
+			default => false,
+		};
 	}
 
 	/**
@@ -2424,7 +2762,8 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	protected static function wholeNumber(TIFFIfd $directory, int $id, int $default): int
 	{
 		$tag = $directory->getTag($id);
-		if ($tag === null || ((self::TypeForms[$tag->getType()] ?? 0) & (static::fieldForm(self::MainSpace, $id)[0] ?? 0)) === 0) {
+		$forms = static::fieldForm(self::MainSpace, $id)[0] ?? 0;
+		if ($tag === null || (((self::TypeForms[$tag->getType()] ?? 0) & $forms) === 0 && !static::isWholeInBytes($forms, $tag))) {
 			return $default;
 		}
 		return $tag->getIntegers()[0] ?? $default;
@@ -2451,7 +2790,16 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	protected function keepsRule(string $rule, TIFFIfd $directory, TIFFTag $tag): bool
 	{
 		// The two rules that count values look at no bytes, and theirs are not bytes to pack.
-		$bytes = $rule === 'samples' || $rule === 'palette' ? '' : $tag->getBytes();
+		$counts = $rule === 'samples' || $rule === 'palette';
+		if (!$counts && !$tag->canBeRead()) {
+			// A value a lazy read left in its source that is too long to read whole is
+			// judged by its type and length alone, and never removed for what it holds,
+			// which is not known; a color profile is a carrier, which its container reports
+			// as one not read.  One that can be read is read, judged as a held one is, and
+			// let go.
+			return true;
+		}
+		$bytes = $counts ? '' : $tag->getBytes();
 		$length = strlen($bytes);
 		$size = 0;
 		switch ($rule) {
@@ -2496,20 +2844,9 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 			case 'inks':
 				return static::wholeNumber($directory, 262, -1) === 5 && static::wholeNumber($directory, 332, 1) === 2
 					&& str_ends_with($bytes, "\0") && substr_count($bytes, "\0") === static::wholeNumber($directory, 334, 4);
-			default:   // 'tables'
-				if (!in_array(static::wholeNumber($directory, self::CompressionTag, 1), static::JpegCompressions, true)
-					|| !str_starts_with($bytes, "\xFF\xD8") || !str_ends_with($bytes, "\xFF\xD9")) {
-					return false;
-				}
-				// Between the two markers, tables and a restart interval: each a marker, its
-				// length and that many bytes, to the byte before the last marker.
-				for ($at = 2; $at + 4 <= $length - 2; $at += 2 + $size) {
-					$size = unpack('n', $bytes, $at + 2)[1];
-					if ($bytes[$at] !== "\xFF" || !in_array($bytes[$at + 1], ["\xDB", "\xC4", "\xDD"], true) || $size < 2) {
-						return false;
-					}
-				}
-				return $at === $length - 2;
+			default:   // 'tables': tables and nothing else, between the two markers
+				return in_array(static::wholeNumber($directory, self::CompressionTag, 1), static::JpegCompressions, true)
+					&& static::jpegTables($bytes) === $bytes;
 		}
 	}
 
@@ -2602,9 +2939,11 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	 * bytes of a field are had by asking: listed with its bytes, every field was held
 	 * twice for as long as the list was.
 	 * @param int $limit The most fields to list. Default all of them.
-	 * @return array<int, array{0: string, 1: \Closure, 2: \Closure}> For each field: `XMP`,
-	 *   `IPTC` or `Photoshop`, a function that returns its bytes, and a function that
-	 *   writes new bytes to the field in the type it had or, given null or none, removes it.
+	 * @return array<int, array{0: string, 1: \Closure, 2: \Closure, 3: ?int}> For each
+	 *   field: `XMP`, `IPTC` or `Photoshop`, a function that returns its bytes, a function
+	 *   that writes new bytes to the field in the type it had or, given null or none,
+	 *   removes it, and, for a field a lazy read left in its source that is longer than may
+	 *   be read whole -- whose bytes are none -- its length.
 	 */
 	public function getPageCarriers(int $limit = PHP_INT_MAX): array
 	{
@@ -2626,6 +2965,7 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 					$bytes .= str_repeat("\0", ($size - strlen($bytes) % $size) % $size);
 					$page->setTagValues($id, $tag->getType(), TIFFDataType::unpack($tag->getType(), $bytes, $this->_tiff->getIsBigEndian()));
 				},
+				$tag->canBeRead() ? null : $tag->getCount() * TIFFDataType::getSize($tag->getType()),
 			];
 		}
 		return $carriers;
@@ -2689,19 +3029,25 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 		$read = [];
 		$first = $this->describesTiffFile() ? $this->_tiff->getIfd(0) : null;
 		$pending = array_reverse($this->_tiff->getIfds());
+		$seen = [];
 		while ($pending !== []) {
 			$directory = array_pop($pending);
+			if (isset($seen[spl_object_id($directory)])) {
+				continue;   // a directory several fields name, or a page one names
+			}
+			$seen[spl_object_id($directory)] = true;
 			$children = [];
 			foreach ($directory->getTags() as $id => $tag) {
 				if (in_array($id, static::ProfileTags, true) && !($directory === $first && $id === self::IccTag)) {
-					$bytes = $tag->getBytes();
+					// One too long to be read whole is among those not read.
+					$bytes = $tag->canBeRead() ? $tag->getBytes() : '';
 					$key = sha1($bytes, true);
-					if (!isset($read[$key]) && count($read) < $limit) {
+					if ($bytes !== '' && !isset($read[$key]) && count($read) < $limit) {
 						$read[$key] = true;
 					}
 					yield [$directory, $tag, $bytes, isset($read[$key])];
 				}
-				foreach ((self::PointerSpaces[$id] ?? '') === self::MainSpace ? $tag->getSubIfds() : [] as $child) {
+				foreach ((self::PointerSpaces[$id] ?? '') === self::MainSpace ? $tag->getNamedIfds() : [] as $child) {
 					$children[] = $child;
 				}
 			}
@@ -2780,6 +3126,44 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 	}
 
 	/**
+	 * Removes the thumbnails: the directories after the first that hold one, whole, and
+	 * the picture of the first.  A thumbnail set and not yet given its directory is one
+	 * too.
+	 * @return int One where any went, otherwise none.
+	 */
+	protected function removeThumbnails(): int
+	{
+		$pending = $this->_tiff->getIfd(1) === null && $this->_thumbnail !== null;
+		$thumbnails = [];
+		for ($index = count($this->_tiff->getIfds()) - 1; $index > 0; $index--) {
+			if ($this->isThumbnailIfd($index)) {
+				$thumbnails[] = $index;
+			}
+		}
+		// The whole directories, not just the pointer pairs, and all of them at once: the
+		// chain taken apart one at a time was laid out again for each.
+		$gone = $this->_tiff->removeIfds($thumbnails);
+		if (in_array(1, $thumbnails, true) || $pending) {
+			$this->_thumbnail = null;
+		}
+		return $gone > 0 || $pending ? 1 : 0;
+	}
+
+	/**
+	 * Finds the segments of the thumbnail that hold metadata of its own
+	 * ({@see ImageFile::findPreviewMetadata()}): the thumbnail of an Exif block is a JPEG
+	 * like any other.  In a TIFF file the stream the second directory names is the
+	 * picture of a page, whose segments are its image data's.
+	 * @param int $types The {@see PrivacyCategory} flags asked for.
+	 * @return array<int, array{0: int, 1: int}> What was found, by the category, or the
+	 *   thumbnail under {@see ImageFile::PreviewNotCut}; none where there is no thumbnail.
+	 */
+	protected function findPreviewMetadata(int $types): array
+	{
+		return $this->_thumbnail === null || $this->describesTiffFile() ? [] : static::ImageClass::findPreviewMetadata($this->_thumbnail, $types);
+	}
+
+	/**
 	 * Indicates whether this is the directory of a TIFF file rather than an Exif block
 	 * inside another format: what its holder {@see setIsTiffFile() said}, and otherwise
 	 * whether it is a bare TIFF whose first directory holds a picture's strips or tiles.
@@ -2818,9 +3202,46 @@ class EXIF implements PrivacyScrubbableInterface, ConformableInterface
 		if (!$this->describesTiffFile()) {
 			return true;   // the second is the thumbnail, and a third is nothing the block defines
 		}
-		$ifd = $this->_tiff->getIfd($index);
+		return static::isReduced($this->_tiff->getIfd($index));
+	}
+
+	/**
+	 * Tells whether a directory holds a reduced-resolution version of another image, by
+	 * NewSubfileType or the older SubfileType.
+	 * @param TIFFIfd $ifd The directory.
+	 * @return bool Whether it says so.
+	 */
+	protected static function isReduced(TIFFIfd $ifd): bool
+	{
 		$kind = $ifd->getTagValue(self::NewSubfileTypeTag);
 		return (is_int($kind) && ($kind & 1) === 1) || $ifd->getTagValue(self::SubfileTypeTag) === 2;
+	}
+
+	/**
+	 * Removes the pictures under a picture ({@see TIFFDocument::SubIfdsTag SubIFDs}) that
+	 * say they are a reduced-resolution version of another image: thumbnails, as a page
+	 * of the chain that says so is, which stayed through a scrub of the thumbnails because
+	 * they are not in the chain.  A SubIFDs field left naming none goes.
+	 * @return int How many fields lost a directory.
+	 */
+	protected function removeReducedSubIfds(): int
+	{
+		$removed = 0;
+		foreach ($this->_tiff->getAllIfds() as $ifd) {
+			$tag = $ifd->getTag(TIFFDocument::SubIfdsTag);
+			$children = $tag?->getNamedIfds() ?? [];
+			$kept = array_values(array_filter($children, static fn (TIFFIfd $child): bool => !static::isReduced($child)));
+			if (count($kept) === count($children)) {
+				continue;
+			}
+			$removed++;
+			if ($kept === []) {
+				$ifd->removeTag(TIFFDocument::SubIfdsTag);
+			} else {
+				$tag->setSubIfds($kept);
+			}
+		}
+		return $removed;
 	}
 
 	/**

@@ -2,6 +2,8 @@
 
 use Belisoful\Image\ConformanceCategory;
 use Belisoful\Image\ImageFile;
+use Belisoful\Image\PhotoshopIRB;
+use Belisoful\Image\JPEGImage;
 use Belisoful\Image\ImageGraphicsLibraryInterface;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\IPTCTags;
@@ -512,9 +514,13 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		$this->obj[IPTCTags::ColorSequence] = $value;
 		self::assertEquals(0x58, $this->obj[IPTCTags::ColorSequence]);
 
-		$value = 0x400;
-		$this->obj[IPTCTags::ColorSequence] = $value;
-		self::assertEquals(0xFF, $this->obj[IPTCTags::ColorSequence]);
+		// A number its field has no room for is refused, and the value is as it was.
+		try {
+			$this->obj[IPTCTags::ColorSequence] = 0x400;
+			self::fail('a number past the field is refused');
+		} catch (\InvalidArgumentException) {
+		}
+		self::assertEquals(0x58, $this->obj[IPTCTags::ColorSequence]);
 
 		$value = '15';
 		$this->obj[IPTCTags::ColorSequence] = $value;
@@ -524,9 +530,12 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		$this->obj[IPTCTags::IPTCImageWidth] = $value;
 		self::assertEquals(0x9234, $this->obj[IPTCTags::IPTCImageWidth]);
 
-		$value = 0xC9234;
-		$this->obj[IPTCTags::IPTCImageWidth] = $value;
-		self::assertEquals(0xFFFF, $this->obj[IPTCTags::IPTCImageWidth]);
+		try {
+			$this->obj[IPTCTags::IPTCImageWidth] = 0xC9234;
+			self::fail('a number past the field is refused');
+		} catch (\InvalidArgumentException) {
+		}
+		self::assertEquals(0x9234, $this->obj[IPTCTags::IPTCImageWidth]);
 
 		$value = '1026';
 		$this->obj[IPTCTags::IPTCImageWidth] = $value;
@@ -568,6 +577,19 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		$value = "abcABC0123()#@^&.,;'!*? \t\r\n"; // graphic char + object name
 		$this->obj[IPTCTags::UniqueObjectName] = $value;
 		self::assertEquals("abcABC0123()#@^&.,;'!", $this->obj[IPTCTags::UniqueObjectName]);
+	}
+
+	public function testTheFormatCharactersOfASpellingAreText()
+	{
+		// The zero-width non-joiner is how Persian writes a word, and the joiner how a
+		// sequence of emoji is one: dropped as no graphic character, conform() and the
+		// next value set changed the spelling.
+		$word = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}";
+		$iptc = new IPTC();
+		$iptc[IPTCTags::CaptionAbstract] = $word;
+		$iptc[IPTCTags::Keywords] = ["\u{1F468}\u{200D}\u{1F469}"];
+		$iptc->conform();
+		self::assertSame([$word, ["\u{1F468}\u{200D}\u{1F469}"]], [$iptc[IPTCTags::CaptionAbstract], $iptc[IPTCTags::Keywords]]);
 	}
 
 	public function testRoundTrip()
@@ -740,10 +762,16 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		self::assertEquals($now + 2, $this->obj[IPTCTags::ICC_Profile]);
 		self::assertEquals($now + 2, $this->obj['ICC_Profile']);
 
-		//Add null
-		$this->obj->add(IPTCTags::ObjectName, null);
+		//Add null: a date or a time takes it as now, and any other dataset refuses it
 		$this->obj->add('ReleaseTime', null);
-		$this->obj->add('ICC_Profile', null);
+		foreach ([IPTCTags::ObjectName, 'ICC_Profile'] as $key) {
+			try {
+				$this->obj->add($key, null);
+				self::fail('a null is refused');
+			} catch (\InvalidArgumentException) {
+			}
+		}
+		self::assertEquals($now + 2, $this->obj['ICC_Profile']);
 
 		//contains, null
 		self::assertTrue($this->obj->contains(IPTCTags::ObjectName));
@@ -860,6 +888,38 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		self::assertNull($this->obj->getICCProfile());
 	}
 
+	public function testTheColorProfileOfARecordSetIsCleanedByCategory()
+	{
+		// The profile a record set carries (3:66) was kept whole by a scrub of everything,
+		// the maker of the device it was made for and a tag of no known purpose with it.
+		$profile = ICCProfileBuilder::build([
+			'desc' => ICCProfileBuilder::descTag('KEEP-description'),
+			'wtpt' => ICCProfileBuilder::xyzTag(0.9642, 1.0, 0.8249),
+			'dmnd' => ICCProfileBuilder::descTag('SECRET-maker'),
+			'targ' => ICCProfileBuilder::textTag('SECRET-target'),
+			'SECR' => ICCProfileBuilder::textTag('SECRET-private'),
+		]);
+		$block = "\x1C\x03\x42" . pack('n', strlen($profile)) . $profile;
+		$iptc = IPTC::parse($block);
+		self::assertSame(['copy of ICC profile: ICC profile data of unknown purpose'], array_keys($iptc->getUnreadData()));
+		self::assertSame(0, $iptc->clearPrivateData(PrivacyCategory::Location));
+		self::assertSame($block, $iptc->toBinary(null, false));
+		self::assertSame(1, $iptc->clearPrivateData(PrivacyCategory::CameraModel));
+		self::assertSame(2, $iptc->clearPrivateData());
+		$left = (string) $iptc->getICCProfile();
+		self::assertStringContainsString('KEEP-description', $left);
+		self::assertStringNotContainsString('SECRET-', $left);
+		self::assertSame([], $iptc->getUnreadData());
+		$written = $iptc->toBinary(null, false);
+		self::assertSame(0, IPTC::parse($written)->clearPrivateData());
+		// A profile left with no tag describes no color, and the dataset goes.
+		$only = ICCProfileBuilder::build(['dmnd' => ICCProfileBuilder::descTag('SECRET-maker')]);
+		$block = "\x1C\x03\x42" . pack('n', strlen($only)) . $only;
+		$iptc = IPTC::parse($block);
+		self::assertSame(1, $iptc->clearPrivateData(PrivacyCategory::CameraModel));
+		self::assertFalse($iptc->hasICCProfile());
+	}
+
 	public function testIPTC()
 	{
 		self::assertTrue($this->obj->hasIPTC());
@@ -948,6 +1008,41 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		$block = ["\x1C\x02\x05" . pack('n', 0x8004) . pack('N', 4) . 'Test', null, 0];
 		self::assertTrue($this->obj->read($block));
 		self::assertEquals('Test', $this->obj[IPTCTags::ObjectName]);
+	}
+
+	public function testADatasetOfTheExtendedFormStatesItsLengthInAsManyBytesAsItSays()
+	{
+		// The other fifteen bits of an extended length say how many bytes state it, and
+		// IIM lets that be any number: read as a plain length, a caption whose length was
+		// stated in two bytes took the city after it for its own.
+		$city = "\x1C\x02\x5A\x00\x04Oslo";
+		$read = [];
+		foreach ([1, 2, 3, 8] as $width) {
+			$block = "\x1C\x02\x78" . pack('n', 0x8000 | $width) . substr(pack('J', 5), 8 - $width) . 'hello' . $city;
+			$iptc = $this->parsed($block);
+			$read[] = [$iptc[IPTCTags::CaptionAbstract], $iptc[IPTCTags::City]];
+		}
+		self::assertSame(array_fill(0, 4, ['hello', 'Oslo']), $read);
+
+		// A length stated in more than seven significant bytes, as one past the block,
+		// is the rest of the block; one stated in bytes the block does not hold is none,
+		// and the block does not read.
+		$iptc = $this->parsed("\x1C\x02\x78" . pack('n', 0x8008) . "\x01" . str_repeat("\0", 7) . 'hello');
+		self::assertSame('hello', $iptc[IPTCTags::CaptionAbstract]);
+		$short = "\x1C\x02\x78" . pack('n', 0x8006) . "\0\0\0";
+
+		// A count of no bytes states a length of none, as ExifTool reads it: read as a plain
+		// 32,768, the caption took the city after it.  A count past the eight bytes any
+		// length takes is a plain length a writer put past 32,767: read as the extended
+		// form, 0x9C40 took 7,232 bytes of the caption for a length and the city with it.
+		$iptc = $this->parsed("\x1C\x02\x78" . pack('n', 0x8000) . $city . str_repeat("\0", 0x8000));
+		$read = [[strlen($iptc[IPTCTags::CaptionAbstract]), $iptc[IPTCTags::City]]];
+		foreach ([0x8009, 0x9C40] as $plain) {
+			$iptc = $this->parsed("\x1C\x02\x78" . pack('n', $plain) . str_repeat('c', $plain) . $city);
+			$read[] = [strlen($iptc[IPTCTags::CaptionAbstract]), $iptc[IPTCTags::City]];
+		}
+		self::assertSame([[0, 'Oslo'], [0x8009, 'Oslo'], [0x9C40, 'Oslo']], $read);
+		self::assertFalse(IPTC::parse($short));
 	}
 
 	public function testReadRejectsMalformedDatasets()
@@ -1388,6 +1483,94 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		self::assertSame("\x1C\x02\xCA\x00\x02\xC3\xA9", IPTC::tagBinary(IPTCTags::ObjectPreviewData, "\xC3\xA9", 'ISO-8859-1'));
 	}
 
+	public function testTextASetHoldsNoAsciiForIsNotWrittenInItBecauseItCameBackUnchanged()
+	{
+		// ISO 5427 has Cyrillic where ASCII has Latin letters, and an iconv that does not
+		// know it hands the text back as it was given: 'Rom' was written under that
+		// declaration and read back as Cyrillic.  It is written as UTF-8, and says so.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$iptc = $this->parsed($dataset(1, 90, "\x1B(N") . $dataset(2, 90, 'x'));
+		$iptc[IPTCTags::City] = 'Rom';
+		$read = $this->parsed($iptc->toBinary(null, false));
+		self::assertSame(['UTF-8', 'Rom'], [$read[IPTCTags::CodedCharacterSet], $read[IPTCTags::City]]);
+
+		// In a set that holds ASCII, text that is ASCII is written in it as before.
+		$iptc = $this->parsed($dataset(1, 90, "\x1B-A") . $dataset(2, 90, 'x'));
+		$iptc[IPTCTags::City] = 'Rom';
+		self::assertSame($dataset(1, 90, "\x1B-A") . $dataset(2, 90, 'Rom'), $iptc->toBinary(null, false));
+
+		// Unchanged text is believed in such a set only where the set is shown to be
+		// converted at all: by an extension that does not know it, nothing is; by one
+		// that does, the digits it shares with ASCII are written in it and the letters,
+		// which read back as other letters, are not.
+		$cyrillic = $dataset(1, 90, "\x1B(N") . $dataset(2, 90, '7');
+		$written = [];
+		foreach ([[TUnconvertingIPTC::class, '12'], [TLetterlessIPTC::class, '12'], [TLetterlessIPTC::class, 'Rom']] as [$class, $city]) {
+			$iptc = $class::parse($cyrillic);
+			$iptc[IPTCTags::Headline] = $city;
+			$written[] = $iptc->toBinary(null, false);
+		}
+		self::assertSame([
+			$dataset(1, 90, "\x1B%G") . $dataset(2, 90, '7') . $dataset(2, 105, '12'),
+			$cyrillic . $dataset(2, 105, '12'),
+			$dataset(1, 90, "\x1B%G") . $dataset(2, 90, '7') . $dataset(2, 105, 'Rom'),
+		], $written);
+	}
+
+	public function testAsciiIsWrittenAsItselfUnderADesignationThatLeavesTheSevenBitsAscii()
+	{
+		// ESC ) I puts the katakana of JIS X 0201 past 127 and leaves ASCII where it was.
+		// A title in ASCII put beside katakana read with nothing to convert them was
+		// refused, as if the set held no ASCII; under a designation into G0 it holds none.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$outcomes = [];
+		foreach (["\x1B)I", "\x1B(B\x1B)I", "\x1B$)B", "\x1B(I", "\x1B(J", "\x1B$(B"] as $designation) {
+			$kana = $dataset(1, 90, $designation) . $dataset(2, 120, "\xB6\xC0\xB6\xC5");
+			$iptc = TUnconvertingIPTC::parse($kana);
+			$iptc[IPTCTags::ObjectName] = 'Edited';
+			try {
+				$outcomes[] = $iptc->toBinary(null, false) === $kana . $dataset(2, 5, 'Edited');
+			} catch (\RuntimeException $e) {
+				$outcomes[] = $e->getMessage();
+			}
+		}
+		$refusal = 'IPTC text that was read unconverted cannot be written beside text the character set \'%s\' is not shown to hold: the set would have to be written as UTF-8, and that text as the misreading of it.';
+		self::assertSame([true, true, true, sprintf($refusal, 'JIS_X0201'), sprintf($refusal, 'JIS_X0201'), sprintf($refusal, 'JIS0208')], $outcomes);
+
+		// Past the seven bits, text is written in the set where the conversion gives bytes
+		// past 127 that read back as it, and otherwise the set is written as UTF-8: an
+		// iconv's JIS X 0201 may be the seven-bit form, which under ESC ) I reads as ASCII.
+		$written = [];
+		try {
+			foreach (['eight', 'seven', 'none', 'misread'] as $form) {
+				TKatakanaIPTC::$form = $form;
+				$block = $dataset(1, 90, "\x1B)I") . $dataset(2, 120, 'x');
+				$iptc = TKatakanaIPTC::parse($block);
+				$iptc[IPTCTags::Headline] = "Edited \u{FF76}\u{FF80}";
+				$written[] = $iptc->toBinary(null, false);
+			}
+		} finally {
+			TKatakanaIPTC::$form = 'eight';
+		}
+		$unicode = $dataset(1, 90, "\x1B%G") . $dataset(2, 120, 'x') . $dataset(2, 105, "Edited \u{FF76}\u{FF80}");
+		self::assertSame([$dataset(1, 90, "\x1B)I") . $dataset(2, 120, 'x') . $dataset(2, 105, "Edited \xB6\xC0"), $unicode, $unicode, $unicode], $written);
+	}
+
+	public function testTextInTheRegisteredPartsOfIso8859IsReadAsThatText()
+	{
+		TestExtensions::requireIconv();
+		// ESC - L is ISO 8859-5 and ESC - M is ISO 8859-9 in the ISO-IR register; named by
+		// no designation, the text was read as Latin-1, and written back so after an edit.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$cyrillic = $this->parsed($dataset(1, 90, "\x1B-L") . $dataset(2, 90, "\xBC\xDE\xE1\xDA\xD2\xD0"));
+		$turkish = $this->parsed($dataset(1, 90, "\x1B-M") . $dataset(2, 90, "\xDDstanbul \xF0\xFD\xFE"));
+		self::assertSame(['Москва', 'İstanbul ğış'], [$cyrillic[IPTCTags::City], $turkish[IPTCTags::City]]);
+		$cyrillic[IPTCTags::Headline] = 'Новости';
+		$read = $this->parsed($cyrillic->toBinary(null, false));
+		self::assertSame(['ISO-8859-5', 'Москва', 'Новости'], [$read[IPTCTags::CodedCharacterSet], $read[IPTCTags::City], $read[IPTCTags::Headline]]);
+		self::assertStringContainsString("\x1C\x01\x5A\x00\x03\x1B-L", $cyrillic->toBinary(null, false));
+	}
+
 	public function testARecordOfAVendorsOwnIsKeptAmongTheOthers()
 	{
 		// FotoStation writes a record 240 beside the application record.  Read as no
@@ -1483,6 +1666,49 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 
 		self::expectException(\InvalidArgumentException::class);
 		$this->obj['NotATag'] = 'value';
+	}
+
+	public function testAValueTheDatasetCannotBeWrittenWithIsRefusedWhenItIsSet()
+	{
+		// Each was taken, and was a warning, a value dropped at the write, an error of
+		// PHP's own there, or a number written as another.  Refused, the set is as it was.
+		$iptc = new IPTC();
+		$iptc[IPTCTags::Headline] = 'kept';
+		$iptc[IPTCTags::MaxSubfileSize] = 7;
+		$refused = [];
+		foreach ([
+			['2#250', 'text'], [IPTCTags::Headline, ['a', 'b']], [IPTCTags::Keywords, [['a']]], [IPTCTags::Headline, null],
+			[IPTCTags::Headline, new \stdClass()], [IPTCTags::MaxSubfileSize, 5000000000], [IPTCTags::MaxSubfileSize, -1],
+			[IPTCTags::MaxSubfileSize, 1.5], [IPTCTags::MaxSubfileSize, '12abc'], [IPTCTags::MaxSubfileSize, true], [IPTCTags::ExifCameraInfo, null],
+		] as [$key, $value]) {
+			try {
+				$iptc[$key] = $value;
+			} catch (\InvalidArgumentException) {
+				$refused[] = $key;
+			}
+		}
+		self::assertCount(11, $refused);
+		self::assertSame([IPTCTags::CodedCharacterSet => 'UTF-8', IPTCTags::Headline => 'kept', IPTCTags::MaxSubfileSize => 7], $iptc->toArray());
+
+		// What can be written is taken: a list's values in order, a number in any form
+		// that is a whole one, and text that stands for itself.
+		$iptc[IPTCTags::Keywords] = [3 => 'b', 1 => 'a'];
+		$iptc[IPTCTags::MaxSubfileSize] = ' +4294967295 ';
+		$iptc[IPTCTags::ObjectPreviewFileVersion] = 2.0;
+		$iptc[IPTCTags::Headline] = new class () {
+			public function __toString(): string
+			{
+				return 'stands';
+			}
+		};
+		$iptc[IPTCTags::ExifCameraInfo] = new class () {
+			public function __toString(): string
+			{
+				return 'II';
+			}
+		};
+		$read = $this->parsed($iptc->toBinary(null, false));
+		self::assertSame([['b', 'a'], 4294967295, 2, 'stands', 'II'], [$read[IPTCTags::Keywords], $read[IPTCTags::MaxSubfileSize], $read[IPTCTags::ObjectPreviewFileVersion], $read[IPTCTags::Headline], rtrim((string) $read[IPTCTags::ExifCameraInfo])]);
 	}
 
 	public function testUnboundedDatasetIsStoredVerbatim()
@@ -1929,6 +2155,23 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		self::assertStringContainsString("\x1C\x01", $iptc->toBinary(false));
 	}
 
+	public function testClearLeavesNoDatasetBehindAndASecondReadIsTheFirst()
+	{
+		// An envelope number ahead of the sender and the date was made again from them by
+		// each removal, and stayed: cleared, the set still held it, and a set read into
+		// one that held a set before held the first one's number beside its own datasets.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(1, 40, '97283513') . $dataset(1, 30, 'ACME') . $dataset(1, 70, '20200101') . $dataset(2, 5, 'Title A');
+		$iptc = $this->parsed($block);
+		$iptc->clear();
+		self::assertSame([], $iptc->toArray());
+		$second = $dataset(2, 5, 'Title B');
+		$iptc = $this->parsed($block);
+		$iptc->read($second);
+		self::assertSame([IPTCTags::ObjectName => 'Title B'], $iptc->toArray());
+		self::assertSame([], $iptc->getUnreadData());
+	}
+
 	public function testADeclaredSizeBelowNothingReadsAsAnEmptySet()
 	{
 		$source = ["\x1C\x02\x78\x00\x07caption", -5];
@@ -1949,6 +2192,30 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 			self::assertFalse(IPTC::parse($twelve));
 		} finally {
 			ImageFile::setMaxParts(null);
+		}
+	}
+
+	public function testTextThatGrowsAsItIsReadIsPaidForOutOfTheBudget()
+	{
+		TestExtensions::requireIconv();
+		// A caption of Latin-1 is as long again as the UTF-8 it is held as, and is held,
+		// encoded and read back again in that length by a write: a file within every
+		// ceiling ended an edit in a fatal memory error.  What it grows by is paid for
+		// beside the bytes of the block, and a set that has no room reads as absent.
+		$caption = static fn (int $length): string => "\x1C\x02\x5A\x00\x04Oslo\x1C\x02\x78" . pack('n', 0x8004) . pack('N', $length) . str_repeat("\xE9", $length);
+		$fits = $caption(100000);
+		$over = $caption(120000);
+		try {
+			ImageFile::setMemoryBudget(1 << 20);
+			self::assertSame([100000, false], [mb_strlen((string) IPTC::parse($fits)[IPTCTags::CaptionAbstract]), IPTC::parse($over)]);
+			$segment = static fn (string $part): string => "\xFF\xED" . pack('n', strlen($part) + 16) . PhotoshopIRB::Signature . $part;
+			$jpeg = JPEGImage::fromString("\xFF\xD8" . implode('', array_map($segment, str_split('8BIM' . pack('n', 0x0404) . "\0\0" . pack('N', strlen($over)) . $over, 65000))) . "\xFF\xD9");
+			self::assertSame([null, ['IPTC resource not read']], [$jpeg->getIPTC(), array_keys($jpeg->getUnreadData())]);
+			// Text that does not grow costs nothing more: the same length in UTF-8 is read.
+			$utf8 = "\x1C\x01\x5A\x00\x03\x1B%G\x1C\x02\x78" . pack('n', 0x8004) . pack('N', 120000) . str_repeat("\xC3\xA9", 60000);
+			self::assertSame(60000, mb_strlen((string) IPTC::parse($utf8)[IPTCTags::CaptionAbstract]));
+		} finally {
+			ImageFile::setMemoryBudget(null);
 		}
 	}
 
@@ -2032,6 +2299,21 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testTextReadUnconvertedIsHeldInAListSortedByItAndNotKeyedByIt()
+	{
+		// Text is what a file chooses, and texts a file chooses to hash alike made a table
+		// keyed by them cost the square of their number to fill: 25,000 keywords took nine
+		// seconds.  They are held in a list sorted by the text, and found by halving it.
+		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
+		$block = $dataset(1, 90, "\x1B.B") . $dataset(2, 25, "\xA3c") . $dataset(2, 25, "\xA3a") . $dataset(2, 25, "\xA3b") . $dataset(2, 25, "\xA3a") . $dataset(2, 120, "\xA3a");
+		$iptc = TUnconvertingIPTC::parse($block);
+		$held = \Closure::bind(fn (): array => $this->_unconverted, $iptc, IPTC::class)();
+		self::assertSame([IPTCTags::Keywords, IPTCTags::CaptionAbstract], array_keys($held));
+		self::assertSame(["\u{A3}a", "\u{A3}b", "\u{A3}c"], array_column($held[IPTCTags::Keywords], 0));
+		$iptc[IPTCTags::City] = 'Oslo';
+		self::assertSame($block . $dataset(2, 90, 'Oslo'), $iptc->toBinary(null, false), 'each is written back as the bytes it was read in');
+	}
+
 	public function testTextOfASetTheIconvCannotConvertFromIsWrittenAsTheBytesItWasReadIn()
 	{
 		// An iconv that converts Latin-1 need not know every set: the one of macOS has no
@@ -2067,7 +2349,7 @@ class IPTCTest extends PHPUnit\Framework\TestCase
 	{
 		$dataset = static fn (int $record, int $tag, string $value): string => "\x1C" . chr($record) . chr($tag) . pack('n', strlen($value)) . $value;
 		$declared = $dataset(1, 90, "\x1B.B") . $dataset(2, 120, "\xA3\xF3d\xBC");
-		$refusal = 'IPTC text that was read unconverted cannot be written beside text the character set \'%s\' is not shown to hold: encoding it requires the iconv extension.';
+		$refusal = 'IPTC text that was read unconverted cannot be written beside text the character set \'%s\' is not shown to hold: the set would have to be written as UTF-8, and that text as the misreading of it.';
 
 		// A new value beyond ASCII would have to be converted to the set, or the whole set
 		// to UTF-8, and there is nothing to do either with.
@@ -2322,6 +2604,33 @@ class TUnconvertingIPTC extends IPTC
 	protected static function convertText(string $text, string $charset, bool $toUtf8): string
 	{
 		return $text;
+	}
+}
+
+/** A record set whose iconv knows a set with no Latin letters, ISO 5427 among them. */
+class TLetterlessIPTC extends IPTC
+{
+	protected static function convertText(string $text, string $charset, bool $toUtf8): string
+	{
+		return $toUtf8 ? (string) preg_replace('/[A-Za-z]/', "\u{0416}", $text) : $text;
+	}
+}
+
+/** A record set whose iconv writes the katakana of JIS X 0201 in the form {@see $form} names. */
+class TKatakanaIPTC extends IPTC
+{
+	/** @var string 'eight' (past 127), 'seven' (the seven-bit form), 'none' (not converted) or 'misread' (two to one byte). */
+	public static string $form = 'eight';
+
+	protected static function convertText(string $text, string $charset, bool $toUtf8): string
+	{
+		$table = match (static::$form) {
+			'eight' => ["\u{FF76}" => "\xB6", "\u{FF80}" => "\xC0"],
+			'seven' => ["\u{FF76}" => '6', "\u{FF80}" => '@'],
+			'misread' => ["\u{FF76}" => "\xB6", "\u{FF80}" => "\xB6"],
+			default => [],
+		};
+		return strtr($text, $toUtf8 ? array_flip($table) : $table);
 	}
 }
 

@@ -8,6 +8,7 @@ use Belisoful\Image\TIFF\TIFFDataType;
 use Belisoful\Image\TIFF\TIFFDocument;
 use Belisoful\Image\TIFF\TIFFIfd;
 use Belisoful\Image\TIFF\TIFFTag;
+use Belisoful\Image\ImageFile;
 use Belisoful\Image\ImageGraphics;
 use Belisoful\Image\PrivacyCategory;
 use Belisoful\Image\TIFFImage;
@@ -105,6 +106,68 @@ class TIFFImageTest extends PHPUnit\Framework\TestCase
 		self::assertSame(str_repeat('N', 32), substr($tiff->toBinary(), 400, 32));
 	}
 
+	public function testATiffMadeFromAPictureTakesTheByteOrderOfItsFirstExif()
+	{
+		// Given to a TIFF of the other order, a comment in UTF-16 was written as its bytes
+		// were and read as other characters, and a maker note as a note of nothing.
+		$exif = new EXIF();
+		$exif->setSignature('');
+		$exif->getTiff()->setIsBigEndian(false);
+		$exif->getExifIfd(true)->setTagValues(37510, TIFFDataType::Undefined, "UNICODE\0H\0i\0");
+		$tiff = $this->gdTiff();
+		$tiff->setEXIF($exif);
+		$round = TIFFImage::fromString($tiff->toBinary());
+		self::assertSame(['II', "UNICODE\0H\0i\0"], [$round->getEXIF()->getTiff()->getByteOrder(), $round->getEXIF()->getExifIfd()->getTagValue(37510)]);
+
+		// A file that was read keeps its own order, whatever it is given.
+		$round->setEXIF($this->artistExif());
+		self::assertSame('II', $round->getEXIF()->getTiff()->getByteOrder());
+		$this->expectException(\LogicException::class);
+		$round->getEXIF()->getTiff()->setIsBigEndian(true);
+	}
+
+	public function testAMakerNoteGivenToATiffIsReadFromItsOwnBytes()
+	{
+		// The note kept the place it was read at and was decoded against the bytes of the
+		// file it was given to: it read as a note of nothing until the file was saved.
+		$note = pack('v', 1) . pack('vvVV', 0x0006, 2, 16, 80) . pack('V', 0) . "IMG:PowerShot\0\0\0";
+		$block = "II*\0" . pack('V', 8)
+			. pack('v', 2) . pack('vvVV', 271, 2, 6, 38) . pack('vvVV', 0x8769, 4, 1, 44) . pack('V', 0)
+			. "Canon\0"
+			. pack('v', 1) . pack('vvVV', 37500, 7, strlen($note), 62) . pack('V', 0)
+			. $note;
+		$exif = EXIF::fromTiffString($block);
+		$expected = $exif->getMakernote()->getValues();
+		$tiff = $this->gdTiff();
+		$tiff->setEXIF($exif);
+		self::assertSame(['Image Type' => 'IMG:PowerShot'], array_intersect_key($expected, ['Image Type' => true]));
+		self::assertSame($expected, $tiff->getEXIF()->getMakernote()->getValues());
+		self::assertSame($expected, TIFFImage::fromString($tiff->toBinary())->getEXIF()->getMakernote()->getValues());
+	}
+
+	public function testTheMakerNoteOfEveryPageKeepsItsPlace()
+	{
+		// Only the first page's note was pinned: the second moved, and its camera's
+		// pointers into it named other bytes.
+		$document = new TIFFDocument();
+		foreach ([400, 600] as $place) {
+			$page = new TIFFIfd();
+			$page->setTagValues(TIFFImage::WidthTag, TIFFDataType::ULong, [16]);
+			$page->setTagValues(TIFFImage::HeightTag, TIFFDataType::ULong, [16]);
+			$note = new TIFFTag(37500, TIFFDataType::Undefined, str_repeat(chr($place >> 2), 32));
+			$note->setOffset($place);
+			$note->setPreserveOffset(true);
+			$exif = new TIFFIfd();
+			$exif->setTag($note);
+			$page->setTagValues(TIFFDocument::ExifIfdTag, TIFFDataType::ULong, [0])->setSubIfd($exif);
+			$document->addIfd($page);
+		}
+		$tiff = TIFFImage::fromString($document->toBinary());
+		$tiff->getEXIF()->setValueByName('Artist', str_repeat('a long name ', 40));
+		$written = $tiff->toBinary();
+		self::assertSame([str_repeat('d', 32), str_repeat(chr(150), 32)], [substr($written, 400, 32), substr($written, 600, 32)]);
+	}
+
 	public function testSetExifOnAnEmptyTiff()
 	{
 		$tiff = new TIFFImage();
@@ -144,6 +207,98 @@ class TIFFImageTest extends PHPUnit\Framework\TestCase
 		$more->setValueByName('Make', null);
 		$tiff->setEXIF($more);
 		self::assertSame('Someone Else', $tiff->getEXIF()->getValueByName('Artist'));
+	}
+
+	public function testSetExifRefusesAFieldItCannotReadBeforeAnythingChanges()
+	{
+		// A field a lazy read left in its source, too long to read whole, was found when it
+		// came to be copied: the image's metadata had been taken out by then.
+		$source = ContainerFixtures::tiff(['P' => ['ifd', [[256, 4, pack('V', 1)], [270, 2, str_repeat('D', 2999) . "\0"], [315, 2, str_repeat('A', 2999) . "\0"]]]]);
+		$tiff = TIFFImage::fromString(ContainerFixtures::tiff(['P' => ['ifd', [[256, 4, pack('V', 1)], [305, 2, "Editor\0"]]]]));
+		ImageFile::setMaxFileSize(2999);
+		try {
+			$lazy = TIFFImage::fromStreamLazy(TestIOHelper::dataResource($source));
+			try {
+				$tiff->setEXIF($lazy->getEXIF());
+				self::fail('a field that cannot be read is not copied');
+			} catch (\RuntimeException $e) {
+				self::assertSame('Field 270 of the given EXIF holds 3000 bytes, which with the 0 bytes the TIFF would hold beside it are more than may be read whole: it cannot be copied.', $e->getMessage());
+			}
+		} finally {
+			ImageFile::setMaxFileSize(null);
+		}
+		self::assertSame([256, 305], array_keys($tiff->getEXIF()->getIfd0()->getTags()), 'nothing changed');
+	}
+
+	public function testSetExifRefusesValuesThatTogetherAreLongerThanMayBeReadWhole()
+	{
+		// Each value left in the source was asked whether it could be read, and none
+		// whether they could be held together: copies within the ceiling one by one were
+		// held past the memory limit.
+		$source = ContainerFixtures::tiff(['P' => ['ifd', [[256, 4, pack('V', 1)], [269, 2, str_repeat('N', 99) . "\0"], [270, 2, str_repeat('D', 99) . "\0"], [315, 2, str_repeat('A', 99) . "\0"]]]]);
+		$tiff = TIFFImage::fromString(ContainerFixtures::tiff(['P' => ['ifd', [[256, 4, pack('V', 1)], [305, 2, "Editor\0"]]]]));
+		$results = [];
+		foreach ([150, 200] as $ceiling) {
+			ImageFile::setMaxFileSize(150);
+			try {
+				$lazy = TIFFImage::fromStreamLazy(TestIOHelper::dataResource($source));
+				ImageFile::setMaxFileSize($ceiling);
+				$tiff->setEXIF($lazy->getEXIF());
+				$results[] = array_keys($tiff->getEXIF()->getIfd0()->getTags());
+			} catch (\RuntimeException $e) {
+				$results[] = [$e->getMessage(), array_keys($tiff->getEXIF()->getIfd0()->getTags())];
+			} finally {
+				ImageFile::setMaxFileSize(null);
+			}
+		}
+		self::assertSame([
+			['Field 315 of the given EXIF holds 100 bytes, which with the 100 bytes the TIFF would hold beside it are more than may be read whole: it cannot be copied.', [256, 305]],
+			[256, 269, 270, 315],
+		], $results);
+	}
+
+	public function testSetExifCountsTheCopiesWithWhatALazilyOpenedTiffHolds()
+	{
+		// The copies were checked alone, and held beside whatever the TIFF held: merged
+		// into a file holding its ceiling's worth, a block within it was held past it.
+		// What the TIFF lets go of in the merge is not counted, and what it keeps is.
+		$given = EXIF::fromTiffString(ContainerFixtures::tiff(['P' => ['ifd', [[270, 2, str_repeat('D', 99) . "\0"], [34665, 4, ['@', 'E']]]], 'E' => ['ifd', [[37510, 7, str_repeat('U', 60)]]]]));
+		$target = ContainerFixtures::tiff(['P' => ['ifd', [[256, 4, pack('V', 1)], [282, 5, pack('VV', 72, 1)], [305, 2, str_repeat('S', 99) . "\0"]], 'Q'], 'Q' => ['ifd', [[256, 4, pack('V', 1)], [305, 2, str_repeat('T', 99) . "\0"]], null]]);
+		$results = [];
+		foreach ([260, 270] as $ceiling) {
+			ImageFile::setMaxFileSize(300);
+			try {
+				$tiff = TIFFImage::fromStreamLazy(TestIOHelper::dataResource($target));
+				ImageFile::setMaxFileSize($ceiling);
+				$tiff->setEXIF($given);
+				$results[] = [array_keys($tiff->getEXIF()->getIfd0()->getTags()), $tiff->getTiff()->getHeldWithout([])];
+			} catch (\RuntimeException $e) {
+				$results[] = [$e->getMessage(), array_keys($tiff->getEXIF()->getIfd0()->getTags())];
+			} finally {
+				ImageFile::setMaxFileSize(null);
+			}
+		}
+		self::assertSame([
+			['Field 37510 of the given EXIF holds 60 bytes, which with the 208 bytes the TIFF would hold beside it are more than may be read whole: it cannot be copied.', [256, 282, 305]],
+			[[256, 270, 282, 34665], 268],
+		], $results);
+	}
+
+	public function testSetExifCopiesADirectoryTwoFieldsNameOnce()
+	{
+		// The copy of a field that named a directory another field held named the original,
+		// which the copy did not hold: written, the GPS pointer was lost.
+		$exif = EXIF::fromTiffString(ContainerFixtures::tiff([
+			'P' => ['ifd', [[271, 2, "Canon\0"], [34665, 4, ['@', 'E']], [34853, 4, ['@', 'G']]]],
+			'E' => ['ifd', [[33434, 5, pack('VV', 1, 250)], [40965, 4, ['@', 'G']]]],
+			'G' => ['ifd', [[1, 2, "N\0"]]],
+		]));
+		$tiff = TIFFImage::fromString(ContainerFixtures::tiff(['P' => ['ifd', [[256, 4, pack('V', 1)]]]]));
+		$tiff->setEXIF($exif);
+		$again = TIFFImage::fromString($tiff->toBinary())->getEXIF();
+		self::assertSame([true, 'N', 3], [$again->getGpsIfd() === $again->getInteropIfd(), $again->getValueByName('GPSLatitudeRef'), count($again->getTiff()->getAllIfds())]);
+		$exif->setValueByName('GPSLatitudeRef', 'S');
+		self::assertSame('N', $tiff->getEXIF()->getValueByName('GPSLatitudeRef'), 'the copies are apart from the original');
 	}
 
 	// ---- resolution: baseline TIFF requires XResolution (282) and YResolution (283) ----
@@ -189,6 +344,16 @@ class TIFFImageTest extends PHPUnit\Framework\TestCase
 			self::assertSame([[300, 1]], $ifd0->getTag($missing)->getValues());
 			self::assertSame([3], $ifd0->getTag(296)->getValues());
 		}
+
+		// Copied in the type it is stored in: a resolution stored signed was given to an
+		// unsigned field, which refused it once the raster had been replaced.
+		$tiff = $this->gdTiff();
+		$ifd0 = $tiff->getEXIF()->getIfd0();
+		$ifd0->setTagValues(282, TIFFDataType::SRational, [[-300, 1]]);
+		$ifd0->removeTag(283);
+		$tiff->setImage($image);
+		$ifd0 = TIFFImage::fromString($tiff->toBinary())->getEXIF()->getIfd0();
+		self::assertSame([TIFFDataType::SRational, [[-300, 1]]], [$ifd0->getTag(283)->getType(), $ifd0->getTag(283)->getValues()]);
 	}
 
 	public function testReplacingTheExifKeepsTheResolutionUnlessTheExifStatesOne()
@@ -251,6 +416,21 @@ class TIFFImageTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $tiff->getReservedSpaces());
 		// No IFD0 to read a raster geometry from, so there is no image to answer.
 		self::assertFalse($tiff->getImage());
+	}
+
+	public function testALargeRecordSetIsHeldInItsFieldAsItsBytes()
+	{
+		// Unpacked into numbers, a set of nine megabytes was a list of two million of them,
+		// and its copy, and no edit of the file ended in less than a fatal memory error.
+		$tiff = TIFFImage::fromString($this->tiffBytes());
+		$iptc = new IPTC();
+		$iptc[IPTCTags::CaptionAbstract] = str_repeat('caption ', 250);
+		$tiff->setIPTC($iptc);
+		$round = TIFFImage::fromString($tiff->toBinary());
+		$field = $tiff->getEXIF()->getIfd0()->getTag(EXIF::IptcTag);
+		self::assertSame([TIFFDataType::ULong, true], [$field->getType(), is_string($field->getValues())]);
+		self::assertSame(intdiv(strlen($field->getValues()), 4), $field->getCount());
+		self::assertSame(str_repeat('caption ', 250), $round->getIPTC()[IPTCTags::CaptionAbstract]);
 	}
 
 	public function testIccProfileTypedAsByteValues()
@@ -477,6 +657,37 @@ class TIFFImageTest extends PHPUnit\Framework\TestCase
 		$empty->setWriteAsRead(true);
 		self::assertFalse($empty->getIsAsRead());
 		self::assertSame('', $empty->toBinary());
+	}
+
+	public function testALazyReadThatFailsInsideItsSourceIsRefused()
+	{
+		// The read of a directory that failed was taken for the end of the data: the photo
+		// opened as a file of no fields, and was saved over as one.
+		$bytes = $this->foreignTiff();
+		$table = unpack('V', $bytes, 4)[1];
+		$failing = new class ($bytes) extends TestPsr7Stream {
+			public int $failAt = -1;
+
+			public function read(int $length): string
+			{
+				if ($this->tell() === $this->failAt) {
+					$this->failAt = -1;
+					throw new \RuntimeException('the read failed');
+				}
+				return parent::read($length);
+			}
+		};
+		$failing->failAt = $table;
+		try {
+			TIFFImage::fromStreamLazy($failing);
+			self::fail('a lazy read that fails is refused');
+		} catch (\RuntimeException $e) {
+			self::assertSame('the read failed', $e->getMessage());
+		}
+		// A scan for the metadata alone writes nothing, and takes it for the end.
+		$failing->failAt = $table;
+		$failing->rewind();
+		self::assertSame([], EXIF::scanStream($failing)->getTiff()->getIfds());
 	}
 
 	public function testTheIccProfileIsWrittenOnlyWhenItWasChanged()

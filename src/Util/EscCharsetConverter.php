@@ -23,6 +23,10 @@ namespace Belisoful\Image\Util;
  * @see https://en.wikipedia.org/wiki/ISO/IEC_646 National standards for ASCII.
  * @see https://www.sljfaq.org/afaq/encodings.html Japanese encodings and character sets.
  *
+ * The parts of ISO 8859 are named by the final byte of their registration in the ISO-IR
+ * register: A to D, then F, G, H and I, then L (8859-5, IR 144), M (8859-9, IR 148), V
+ * (8859-10), T (8859-11), Y (8859-13), _ (8859-14), b (8859-15) and f (8859-16).
+ *
  * These are not yet in iconv (as of April, 2023):
  * @todo missing ISO-5427. https://en.wikipedia.org/wiki/ISO_5427. (8 bit Cyrillic, 1979/1981)
  * @todo missing ČSN (Czech technical standard) 369103. https://en.wikipedia.org/wiki/KOI_character_encodings (also Cyrillic)
@@ -62,11 +66,21 @@ class EscCharsetConverter
 			"\x1B\x2C\x42" => 'ISO-8859-2',	"\x1B\x2D\x42" => 'ISO-8859-2',	"\x1B\x2E\x42" => 'ISO-8859-2',	"\x1B\x2F\x42" => 'ISO-8859-2',
 			"\x1B\x2C\x43" => 'ISO-8859-3',	"\x1B\x2D\x43" => 'ISO-8859-3',	"\x1B\x2E\x43" => 'ISO-8859-3',	"\x1B\x2F\x43" => 'ISO-8859-3',
 			"\x1B\x2C\x44" => 'ISO-8859-4',	"\x1B\x2D\x44" => 'ISO-8859-4',	"\x1B\x2E\x44" => 'ISO-8859-4',	"\x1B\x2F\x44" => 'ISO-8859-4',
+			"\x1B\x2C\x4C" => 'ISO-8859-5',	"\x1B\x2D\x4C" => 'ISO-8859-5',	"\x1B\x2E\x4C" => 'ISO-8859-5',	"\x1B\x2F\x4C" => 'ISO-8859-5',
+			// E is ISO-IR 111, ECMA Cyrillic, in the register: read as ISO 8859-5, which this table
+			// wrote under it before it had L, and never written, since L comes first for that name.
 			"\x1B\x2C\x45" => 'ISO-8859-5',	"\x1B\x2D\x45" => 'ISO-8859-5',	"\x1B\x2E\x45" => 'ISO-8859-5',	"\x1B\x2F\x45" => 'ISO-8859-5',
 			"\x1B\x2C\x46" => 'ISO-8859-7',	"\x1B\x2D\x46" => 'ISO-8859-7',	"\x1B\x2E\x46" => 'ISO-8859-7',	"\x1B\x2F\x46" => 'ISO-8859-7',
 			"\x1B\x2C\x47" => 'ISO-8859-6',	"\x1B\x2D\x47" => 'ISO-8859-6',	"\x1B\x2E\x47" => 'ISO-8859-6',	"\x1B\x2F\x47" => 'ISO-8859-6',
 			"\x1B\x2C\x48" => 'ISO-8859-8',	"\x1B\x2D\x48" => 'ISO-8859-8',	"\x1B\x2E\x48" => 'ISO-8859-8',	"\x1B\x2F\x48" => 'ISO-8859-8',
 			"\x1B\x2C\x49" => 'CSN 369103',	"\x1B\x2D\x49" => 'CSN 369103',	"\x1B\x2E\x49" => 'CSN 369103',	"\x1B\x2F\x49" => 'CSN 369103',
+			"\x1B\x2C\x4D" => 'ISO-8859-9',	"\x1B\x2D\x4D" => 'ISO-8859-9',	"\x1B\x2E\x4D" => 'ISO-8859-9',	"\x1B\x2F\x4D" => 'ISO-8859-9',
+			"\x1B\x2C\x56" => 'ISO-8859-10',	"\x1B\x2D\x56" => 'ISO-8859-10',	"\x1B\x2E\x56" => 'ISO-8859-10',	"\x1B\x2F\x56" => 'ISO-8859-10',
+			"\x1B\x2C\x54" => 'ISO-8859-11',	"\x1B\x2D\x54" => 'ISO-8859-11',	"\x1B\x2E\x54" => 'ISO-8859-11',	"\x1B\x2F\x54" => 'ISO-8859-11',
+			"\x1B\x2C\x59" => 'ISO-8859-13',	"\x1B\x2D\x59" => 'ISO-8859-13',	"\x1B\x2E\x59" => 'ISO-8859-13',	"\x1B\x2F\x59" => 'ISO-8859-13',
+			"\x1B\x2C\x5F" => 'ISO-8859-14',	"\x1B\x2D\x5F" => 'ISO-8859-14',	"\x1B\x2E\x5F" => 'ISO-8859-14',	"\x1B\x2F\x5F" => 'ISO-8859-14',
+			"\x1B\x2C\x62" => 'ISO-8859-15',	"\x1B\x2D\x62" => 'ISO-8859-15',	"\x1B\x2E\x62" => 'ISO-8859-15',	"\x1B\x2F\x62" => 'ISO-8859-15',
+			"\x1B\x2C\x66" => 'ISO-8859-16',	"\x1B\x2D\x66" => 'ISO-8859-16',	"\x1B\x2E\x66" => 'ISO-8859-16',	"\x1B\x2F\x66" => 'ISO-8859-16',
 
 			"\x1B\x24\x28\x40" => 'JIS0208',	"\x1B\x24\x29\x40" => 'JIS0208',	"\x1B\x24\x2A\x40" => 'JIS0208',	"\x1B\x24\x2B\x40" => 'JIS0208',
 			"\x1B\x24\x28\x42" => 'JIS0208',	"\x1B\x24\x29\x42" => 'JIS0208',	"\x1B\x24\x2A\x42" => 'JIS0208',	"\x1B\x24\x2B\x42" => 'JIS0208',

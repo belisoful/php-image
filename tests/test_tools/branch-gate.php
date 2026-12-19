@@ -43,7 +43,7 @@ const ALLOWED_UNTAKEN = [
 	'src/Meta/EXIF.php' => 1,
 	'src/TIFF/TIFFDocument.php' => 1,
 	'src/TIFF/TIFFDataType.php' => 2,
-	'src/BMFFFile.php' => 3,
+	'src/BMFFFile.php' => 2,
 	'src/ImageGraphicsGD.php' => 2,
 	'src/ImageGraphicsImagick.php' => 2,
 	'src/JPEGImage.php' => 3,
@@ -52,7 +52,7 @@ const ALLOWED_UNTAKEN = [
 ];
 
 /** The most unreachable branches the library may carry in total, on any PHP version. */
-const MAX_UNTAKEN = 21;
+const MAX_UNTAKEN = 20;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 

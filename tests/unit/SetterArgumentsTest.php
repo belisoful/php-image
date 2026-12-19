@@ -10,7 +10,9 @@ use Belisoful\Image\ImageGraphicsImagick;
 use Belisoful\Image\ImageGraphicsLibraryInterface;
 use Belisoful\Image\ImageGraphicsMode;
 use Belisoful\Image\JPEGImage;
+use Belisoful\Image\Meta\JFIF;
 use Belisoful\Image\Meta\JFXX;
+use Belisoful\Image\Meta\JUMBF\JUMBFDescription;
 use Belisoful\Image\PNG\APNGFrame;
 use Belisoful\Image\PNGImage;
 use Belisoful\Image\WebPImage;
@@ -259,6 +261,47 @@ class SetterArgumentsTest extends PHPUnit\Framework\TestCase
 		self::assertSame(0x7FFFFFFF, PNGImage::fromString($png->toBinary())->getPlayCount());
 		$png->setApngFrames([$small], 0x7FFFFFFF);
 		self::assertSame(0x7FFFFFFF, PNGImage::fromString($png->toBinary())->getPlayCount());
+	}
+
+	public function testAJpegCarrierRefusesANumberOrABoxDescriptionItsFieldsCannotHold()
+	{
+		// A JFIF density of 72,000 was written as its low two bytes, a version of 257 as 1,
+		// a JFXX width of -5 as 251, and a palette of more than 256 colors took the first
+		// pixel for one of them.  A JUMBF label holding a zero byte was read back cut there,
+		// an id past four bytes as its low four, and toggles for what the description does
+		// not hold as a description of something else.
+		$jfif = new JFIF();
+		$jfxx = new JFXX();
+		$calls = [
+			[fn (int $v) => $jfif->setXDensity($v), 0xFFFF], [fn (int $v) => $jfif->setYDensity($v), 0xFFFF],
+			[fn (int $v) => $jfif->setVersionMajor($v), 0xFF], [fn (int $v) => $jfif->setVersionMinor($v), 0xFF],
+		];
+		$refused = [];
+		foreach ($calls as [$call, $max]) {
+			$refused[] = self::refusal(fn () => $call($max + 1));
+			$refused[] = self::refusal(fn () => $call(-1));
+		}
+		$jfif->setXDensity(30000);
+		$refused[] = self::refusal(fn () => $jfif->setUnits(JFIF::UNITS_PPI));
+		$refused[] = self::refusal(fn () => $jfxx->setXThumbnail(-5));
+		$refused[] = self::refusal(fn () => $jfxx->setYThumbnail(-1));
+		$refused[] = self::refusal(fn () => $jfxx->setPalette(str_repeat('p', 771)));
+		$refused[] = self::refusal(fn () => new JUMBFDescription(JUMBFDescription::JsonUuid, "a\0b"));
+		$refused[] = self::refusal(fn () => new JUMBFDescription(JUMBFDescription::JsonUuid, 'a', null, 0x100000001));
+		$refused[] = self::refusal(fn () => new JUMBFDescription(JUMBFDescription::JsonUuid, 'a', 0x0F));
+		$refused[] = self::refusal(fn () => new JUMBFDescription(JUMBFDescription::JsonUuid, 'a', null, null, 'short'));
+		$refused[] = self::refusal(fn () => new JUMBFDescription(JUMBFDescription::JsonUuid, 'a', 0x100));
+		self::assertSame([\InvalidArgumentException::class], array_values(array_unique($refused)));
+		self::assertSame([30000, JFIF::UNITS_PPCM, 0], [$jfif->getXDensity(), $jfif->getUnits(), $jfxx->getXThumbnail()], 'nothing refused was taken');
+
+		// The most each field holds is taken, and read back as itself.
+		$accepted = [];
+		foreach ($calls as [$call, $max]) {
+			$accepted[] = self::refusal(fn () => $call($max));
+		}
+		$description = new JUMBFDescription(JUMBFDescription::JsonUuid, 'label', null, 0xFFFFFFFF, str_repeat('s', 32));
+		$read = JUMBFDescription::parse($description->toBinary());
+		self::assertSame([['accepted'], 0xFFFF, ['label', 0xFFFFFFFF, str_repeat('s', 32)]], [array_values(array_unique($accepted)), JFIF::parse($jfif->toBinary())->getXDensity(), [$read->getLabel(), $read->getId(), $read->getSignature()]]);
 	}
 
 	public function testAnAnimationWithAPlayCountItsFieldCannotHoldIsNotBuilt()

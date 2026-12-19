@@ -127,14 +127,22 @@ class Photoshop8BIM
 	}
 
 	/**
-	 * Builds the 8BIM header that precedes an IPTC payload of the given length.
+	 * Builds the 8BIM header that precedes an IPTC payload of the given length.  The name
+	 * of a resource is a Pascal string, its length in a byte before it, padded to an even
+	 * length: written ended by a zero, as it once was here, no reader of the format found
+	 * the payload after a name.
 	 * @param int $length The IPTC payload length in bytes.
-	 * @param string $name The resource name. Default '' (recommended for compatibility).
+	 * @param string $name The resource name, of at most
+	 *   {@see PhotoshopResource::MaxNameLength} bytes. Default '' (recommended for compatibility).
+	 * @throws \InvalidArgumentException When the name is longer than a resource can state.
 	 * @return string The 8BIM IPTC header.
 	 */
 	public static function iptcHeader(int $length, string $name = ''): string
 	{
-		$str = "Photoshop 3.0\0" . self::PHOTOSHOP_8BIM_TYPE . pack('n', self::IPTCData) . $name . "\0";
+		if (strlen($name) > PhotoshopResource::MaxNameLength) {
+			throw new \InvalidArgumentException(sprintf('A Photoshop resource name holds at most %d bytes, and this one holds %d.', PhotoshopResource::MaxNameLength, strlen($name)));
+		}
+		$str = "Photoshop 3.0\0" . self::PHOTOSHOP_8BIM_TYPE . pack('n', self::IPTCData) . chr(strlen($name)) . $name;
 		if (strlen($str) & 1) {
 			$str .= "\0";
 		}
@@ -145,6 +153,7 @@ class Photoshop8BIM
 	 * Wraps IPTC binary data in a Photoshop 8BIM resource block.
 	 * @param string $data The IPTC data to wrap.
 	 * @param string $name The resource name. Default ''.
+	 * @throws \InvalidArgumentException When the name is longer than a resource can state.
 	 * @return string The 8BIM-wrapped IPTC data.
 	 */
 	public static function iptcEncode(string $data, string $name = ''): string
@@ -188,11 +197,11 @@ class Photoshop8BIM
 			return false;
 		}
 		$pos += 2;
-		$npos = strpos($stream, "\0", $pos);
-		if ($npos === false || ($npos - $pos) > 256) {
+		// The name: a Pascal string, padded to an even length.
+		if (!isset($stream[$pos])) {
 			return false;
 		}
-		$pos = $npos + 1;
+		$pos += 1 + ord($stream[$pos]);
 		$pos += $pos & 1;
 		$d = substr($stream, $pos, 4);
 		if (strlen($d) !== 4) {
@@ -230,7 +239,8 @@ class Photoshop8BIM
 		if (strlen($tag) !== 2 || unpack('n', $tag)[1] !== self::IPTCData) {
 			return self::giveBack($stream, $startPosition);
 		}
-		if (!self::skipPastZero($stream, (int) ftell($stream), 257)) {
+		$nameLength = self::readFully($stream, 1);
+		if ($nameLength === '' || strlen(self::readFully($stream, ord($nameLength))) !== ord($nameLength)) {
 			return self::giveBack($stream, $startPosition);
 		}
 		if (((int) ftell($stream) - $startPosition) & 1) {

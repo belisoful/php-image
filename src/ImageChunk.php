@@ -52,9 +52,15 @@ class ImageChunk
 	 * @param int $size The payload size in bytes.
 	 * @param int $offset The byte offset of the payload within the file.
 	 * @param string $data The payload bytes.
+	 * @throws \InvalidArgumentException When the type is not four bytes: written, a
+	 *   shorter or a longer one moved every byte after it, and the file read back as
+	 *   other chunks from there on.
 	 */
 	public function __construct(string $type, int $size, int $offset, string $data)
 	{
+		if (strlen($type) !== 4) {
+			throw new \InvalidArgumentException(sprintf('A chunk type is four bytes; one of %d was given.', strlen($type)));
+		}
 		$this->_type = $type;
 		$this->_size = $size;
 		$this->_offset = $offset;
@@ -68,6 +74,7 @@ class ImageChunk
 	 * @param int $size The payload size in bytes.
 	 * @param int $offset The byte offset of the payload within the source.
 	 * @param SourceRange $wholeChunk The whole on-disk chunk range (length + type + payload + CRC).
+	 * @throws \InvalidArgumentException When the type is not four bytes.
 	 * @return static The deferred chunk.
 	 */
 	public static function deferred(string $type, int $size, int $offset, SourceRange $wholeChunk): static

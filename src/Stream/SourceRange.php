@@ -45,9 +45,10 @@ final class SourceRange
 	}
 
 	/**
-	 * @var array<int, array{0: int, 1: int|string}> The runs written in place of the source's
-	 *   bytes, in the order they lie: where each starts in this range, and the bytes it is, or
-	 *   how many zeros.
+	 * @var array<int, array{0: int, 1: int|string, 2: int}> The runs written in place of the
+	 *   source's bytes, in the order they lie and none over another: where each starts in
+	 *   this range, the bytes it is, or how many zeros, and where the run it is what is
+	 *   kept of began ({@see clip()}).
 	 */
 	private array $patches = [];
 
@@ -87,30 +88,50 @@ final class SourceRange
 	}
 
 	/**
-	 * Cuts runs to a window of this range and puts them in order.
-	 * @param array<int, array{0: int, 1: int|string}> $patches The runs, as {@see withPatches()} takes them.
+	 * Cuts runs to a window of this range, puts them in order, and takes off each what a
+	 * run before it already covers, so that none lies over another: the earlier is
+	 * written whole, as {@see withPatches()} says.  A run is earlier by where it began
+	 * when it was given, cut to the window, and of two that began at one place, by the
+	 * order they were given in; what is kept of a run remembers where the run began, so
+	 * that a run given later is put among the earlier ones as it would have been put among
+	 * them whole.
+	 * @param array<int, array{0: int, 1: int|string, 2?: int}> $patches The runs, as
+	 *   {@see withPatches()} takes them, or as kept: with where the run began.
 	 * @param int $from The first byte of the window, counted from the start of this range.
 	 * @param int $length The length of the window.
-	 * @return array<int, array{0: int, 1: int|string}> The runs that lie in the window, counted from its start.
+	 * @return array<int, array{0: int, 1: int|string, 2: int}> The runs that lie in the
+	 *   window, counted from its start, each with where its run began, counted the same way.
 	 */
 	private function clip(array $patches, int $from, int $length): array
 	{
-		$clipped = [];
-		foreach ($patches as [$at, $bytes]) {
-			$count = is_int($bytes) ? $bytes : strlen($bytes);
+		$cut = [];
+		foreach ($patches as $patch) {
+			[$at, $bytes] = $patch;
 			$start = max($at, $from);
-			$end = min($at + $count, $from + $length);
+			$end = min($at + (is_int($bytes) ? $bytes : strlen($bytes)), $from + $length);
 			if ($end > $start) {
-				$clipped[] = [$start - $from, is_int($bytes) ? $end - $start : substr($bytes, $start - $at, $end - $start)];
+				$cut[] = [$start, $end, $at, $bytes, max($patch[2] ?? $at, $from)];
 			}
 		}
-		usort($clipped, static fn (array $one, array $other): int => $one[0] <=> $other[0]);
+		usort($cut, static fn (array $one, array $other): int => $one[4] <=> $other[4]);
+		$clipped = [];
+		$covered = $from;
+		foreach ($cut as [$start, $end, $at, $bytes, $began]) {
+			$start = max($start, $covered);
+			if ($end > $start) {
+				$clipped[] = [$start - $from, is_int($bytes) ? $end - $start : substr($bytes, $start - $at, $end - $start), $began - $from];
+				$covered = $end;
+			}
+		}
 		return $clipped;
 	}
 
 	/**
 	 * Returns a range over part of this one, from the same source: the payload of a chunk
-	 * without its header, or one record of many.  It never reaches past this range.
+	 * without its header, or one record of many.  It never reaches past this range.  The
+	 * runs written over it are found by halving, since they lie in order and none over
+	 * another: gone through whole for each slice, the runs of an item stored in ten
+	 * thousand extents were gone through ten thousand times when it was read.
 	 * @param int $from The first byte, counted from the start of this range.
 	 * @param int $length The length wanted.
 	 * @return self The range, shorter than asked where this one ends first.
@@ -119,7 +140,23 @@ final class SourceRange
 	{
 		$from = max(0, min($from, $this->length));
 		$range = new self($this->source, $this->offset + $from, max(0, min($length, $this->length - $from)));
-		$range->patches = $this->clip($this->patches, $from, $range->length);
+		// The first run that ends after the slice begins.
+		$low = 0;
+		$high = count($this->patches);
+		while ($low < $high) {
+			$middle = ($low + $high) >> 1;
+			[$at, $bytes] = $this->patches[$middle];
+			if ($at + (is_int($bytes) ? $bytes : strlen($bytes)) <= $from) {
+				$low = $middle + 1;
+			} else {
+				$high = $middle;
+			}
+		}
+		$within = [];
+		for ($end = $from + $range->length; $low < count($this->patches) && $this->patches[$low][0] < $end; $low++) {
+			$within[] = $this->patches[$low];
+		}
+		$range->patches = $this->clip($within, $from, $range->length);
 		return $range;
 	}
 
@@ -141,23 +178,19 @@ final class SourceRange
 		}
 		$written = 0;
 		$at = 0;
+		// The runs lie in order and none over another ({@see clip()}).
 		foreach ($this->patches as [$from, $bytes]) {
-			$count = is_int($bytes) ? $bytes : strlen($bytes);
-			$skip = max(0, $at - $from);   // what the run before this one already covered
-			if ($skip >= $count) {
-				continue;
-			}
 			if ($from > $at) {
 				$written += StreamIO::copyRange($this->source, $this->offset + $at, $from - $at, $target);
 			}
 			if (is_int($bytes)) {
-				for ($left = $count - $skip; $left > 0; $left -= $piece) {
+				for ($left = $bytes; $left > 0; $left -= $piece) {
 					$written += StreamIO::writeAll($target, str_repeat("\0", $piece = min($left, 1048576)));
 				}
 			} else {
-				$written += StreamIO::writeAll($target, substr($bytes, $skip));
+				$written += StreamIO::writeAll($target, $bytes);
 			}
-			$at = $from + $count;
+			$at = $from + (is_int($bytes) ? $bytes : strlen($bytes));
 		}
 		return $written + StreamIO::copyRange($this->source, $this->offset + $at, $this->length - $at, $target);
 	}

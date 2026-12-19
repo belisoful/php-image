@@ -46,6 +46,13 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	use StreamIOTrait;
 
 	/**
+	 * @var class-string<ImageFile> The class whose rules a preview this carrier keeps is
+	 *   judged by ({@see ImageFile::findPreviewMetadata()}), and so its JPEG and color-profile
+	 *   classes.  A subclass names its own here to have that used instead.
+	 */
+	public const ImageClass = ImageFile::class;
+
+	/**
 	 * @var class-string<IPTC> The class created for IPTC record sets.
 	 *   A subclass names its own here to have that created instead.
 	 */
@@ -298,24 +305,40 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	 */
 	private function removeResourcesAt(array $indexes): void
 	{
+		// The bytes are gathered in lists and joined once: added to the bytes of the
+		// resource before them one removal at a time, they were copied for every one.
 		$kept = [];
+		$moved = [];
 		foreach ($this->_resources as $index => $resource) {
 			if (!isset($indexes[$index])) {
 				$kept[] = $resource;
 				continue;
 			}
 			$gap = $this->_gaps[$resource] ?? '';
-			if ($gap === '') {
-				continue;
-			}
-			if ($kept === []) {
-				$this->_lead .= $gap;
-			} else {
-				$last = $kept[count($kept) - 1];
-				$this->_gaps[$last] = ($this->_gaps[$last] ?? '') . $gap;
+			if ($gap !== '') {
+				$moved[count($kept) - 1][] = $gap;
 			}
 		}
+		foreach ($moved as $at => $gaps) {
+			$this->appendGaps($kept[$at] ?? null, $gaps);
+		}
 		$this->_resources = $kept;
+	}
+
+	/**
+	 * Adds bytes no resource owns after those that follow a resource, or after those
+	 * ahead of the first: called once for each resource that takes any, however many
+	 * removed resources they followed.
+	 * @param ?PhotoshopResource $resource The resource they now follow, or null for none.
+	 * @param array<int, string> $gaps The bytes, in the order they lay.
+	 */
+	protected function appendGaps(?PhotoshopResource $resource, array $gaps): void
+	{
+		if ($resource === null) {
+			$this->_lead .= implode('', $gaps);
+		} else {
+			$this->_gaps[$resource] = ($this->_gaps[$resource] ?? '') . implode('', $gaps);
+		}
 	}
 
 	/**
@@ -763,6 +786,7 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 				$unread[$name] = $what;
 			}
 		}
+		$unread += static::ImageClass::reportPreviewMetadata(static::ImageClass::addPreviewFindings($this->findPreviewMetadata($types)), 'previews', 'the thumbnail');
 		$loose = $this->getLooseLength();
 		if (($types & PrivacyCategory::UnknownBlock) && $loose > 0) {
 			$unread['bytes no resource owns'] = sprintf('%d bytes: before the first resource, between two, or after the last', $loose);
@@ -807,25 +831,28 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 		foreach ($this->findNestedCarriers() as $name => [$carrier]) {
 			$read[$name === 'copy of Exif' ? PhotoshopResource::ExifData : PhotoshopResource::XmpPacket] = $carrier !== null;
 		}
+		// A resource that repeats an id is judged as a resource as well: one of no known
+		// purpose or not of its form is that, as the first of its id is, so that the
+		// scrub that removes the first removes it too, and it is not the first of its
+		// id for the next scrub to remove.
 		$seen = [];
 		foreach ($this->_resources as $index => $resource) {
 			$id = $resource->getId();
-			if (isset($seen[$id])) {
-				$kinds['resources that repeat an id'][2][] = $index;
-			} elseif (in_array($id, self::CarrierCopyResources, true)) {
-				if (!($read[$id] ?? false)) {
-					$kinds['copies of Exif and XMP'][2][] = $index;
-				}
-			} elseif ($id === PhotoshopResource::IptcNaa) {
-				if ($this->getHasUnreadIptc()) {
-					$kinds['IPTC resource not read'][2][] = $index;
+			$repeat = isset($seen[$id]);
+			$seen[$id] = true;
+			if (in_array($id, self::CarrierCopyResources, true) || $id === PhotoshopResource::IptcNaa) {
+				if ($repeat) {
+					$kinds['resources that repeat an id'][2][] = $index;
+				} elseif ($id === PhotoshopResource::IptcNaa ? $this->getHasUnreadIptc() : !($read[$id] ?? false)) {
+					$kinds[$id === PhotoshopResource::IptcNaa ? 'IPTC resource not read' : 'copies of Exif and XMP'][2][] = $index;
 				}
 			} elseif (!self::isKnownResource($id)) {
 				$kinds['resources with no known purpose'][2][] = $index;
 			} elseif ((isset(self::KeptResources[$id]) || ($id >= 2000 && $id <= 2997)) && !self::isHeldToDefinition($resource)) {
 				$kinds['resources holding more than they are defined to'][2][] = $index;
+			} elseif ($repeat) {
+				$kinds['resources that repeat an id'][2][] = $index;
 			}
-			$seen[$id] = true;
 		}
 		$found = [];
 		foreach ($kinds as $name => [$category, $what, $indexes]) {
@@ -899,6 +926,27 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 				}
 			}
 		}
+		$whole = [];
+		foreach ($this->findPreviewMetadata($types) as $index => $found) {
+			// A thumbnail that stays keeps its picture, without them, and its header states
+			// its new length; one that went with its category is not counted again.  One
+			// that cannot be made again within the memory budget goes whole.
+			if (isset($found[ImageFile::PreviewNotCut])) {
+				$whole[$index] = true;
+				continue;
+			}
+			// Made again where it lies, after its header, which is not copied apart from it.
+			$data = static::ImageClass::cleanPreviewMetadata($this->_resources[$index]->getData(), $found, $types, $removed, self::ThumbnailHeaderLength);
+			$length = pack('N', strlen($data) - self::ThumbnailHeaderLength);
+			for ($byte = 0; $byte < 4; $byte++) {
+				$data[20 + $byte] = $length[$byte];
+			}
+			$this->_resources[$index]->setData($data);
+		}
+		if ($whole !== []) {
+			$this->removeResourcesAt($whole);
+			$removed++;
+		}
 		// A resource has a name of its own, which is text: empty as a rule, and whatever
 		// its writer liked otherwise.
 		foreach ($types & PrivacyCategory::Description ? $this->_resources : [] as $resource) {
@@ -928,6 +976,37 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	{
 		$resource = $this->getResource(PhotoshopResource::ICCProfile);
 		return $resource === null || !self::isHeldToDefinition($resource) ? null : static::IccClass::parse($resource->getData());
+	}
+
+	/** The largest id a resource can have: a block states it in two bytes. */
+	public const MaxResourceId = 0xFFFF;
+
+	/**
+	 * @var int The length of the header of a thumbnail resource: its format, its width
+	 *   and height, the bytes of a row, its length unpacked and packed, the bits of a
+	 *   pixel and the planes, before the JPEG.
+	 */
+	protected const ThumbnailHeaderLength = 28;
+
+	/**
+	 * Finds the segments of each thumbnail in JPEG that hold metadata of its own
+	 * ({@see ImageFile::findPreviewMetadata()}).
+	 * @param int $types The {@see PrivacyCategory} flags asked for.
+	 * @return array<int, array<int, array{0: int, 1: int}>> What was
+	 *   found, by the index of the resource, in the thumbnails that hold any.
+	 */
+	protected function findPreviewMetadata(int $types): array
+	{
+		$found = [];
+		foreach ($this->_resources as $index => $resource) {
+			if ($resource->getId() === PhotoshopResource::Thumbnail5 || $resource->getId() === PhotoshopResource::Thumbnail4) {
+				$segments = static::ImageClass::findPreviewMetadata($resource->getData(), $types, self::ThumbnailHeaderLength);
+				if ($segments !== []) {
+					$found[$index] = $segments;
+				}
+			}
+		}
+		return $found;
 	}
 
 	/**

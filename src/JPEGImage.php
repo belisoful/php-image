@@ -137,6 +137,10 @@ class JPEGImage extends ImageFile
 	public const DHP = 0xDE;   // define hierarchical progression
 	public const EXP = 0xDF;   // expand reference component(s)
 
+	// JPEG-LS (ITU-T T.87), under markers ISO 10918-1 reserves for extensions.
+	public const SOF55 = 0xF7; // start of a JPEG-LS frame
+	public const LSE = 0xF8;   // JPEG-LS preset parameters
+
 	// Application segments (APP1 = EXIF/XMP, APP2 = ICC, APP13 = Photoshop/IPTC, APP14 = Adobe).
 	public const APP0 = 0xE0;
 	public const APP1 = 0xE1;
@@ -413,6 +417,13 @@ class JPEGImage extends ImageFile
 	private ?bool $_extendedXmpDigestMatches = null;
 
 	/**
+	 * @var bool Whether the main packet and its extension, as read, held more than the
+	 *   packet they were merged into: markup of the extension that is no property, or a
+	 *   copy of a property that is not read ({@see mergeExtendedXmp()}).
+	 */
+	private bool $_extendedXmpExcess = false;
+
+	/**
 	 * @var bool Whether the packet in hand is the one the main packet and its extension
 	 *   were read as, merged.  While it is, the segments the two came in are written, and
 	 *   nothing has to be compared to know it.
@@ -438,7 +449,7 @@ class JPEGImage extends ImageFile
 	 */
 	private array $_scan = [];
 
-	/** @var ?array{end: int, ended: bool, length: int, parts: array<int, array{0: int, 1: int, 2: int}>, frames: array<int, array{0: int, 1: string}>, scans: array<int, string>} What a walk of the scan found, until the scan changes. */
+	/** @var ?array{end: int, ended: bool, length: int, parts: array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}>, frames: array<int, array{0: int, 1: string}>, scans: array<int, string>} What a walk of the scan found, until the scan changes. */
 	private ?array $_scanInfo = null;
 
 	/** @var int[] Where each run of the scan begins in it, and after them where the scan ends. */
@@ -446,6 +457,12 @@ class JPEGImage extends ImageFile
 
 	/** @var ?array{0: ?array<string, mixed>} What a search for the further images last found, until the segments or the scan change. */
 	private ?array $_pictures = null;
+
+	/** @var ?array<int, array{0: int, 1: int}> The further images last seen to read as JPEGs, where each begins in the scan and its length, until the scan changes. */
+	private ?array $_imagesRead = null;
+
+	/** @var array<int, true> The markers of the frame headers before the scan, a JPEG-LS frame's among them. */
+	private array $_frameMarkers = [];
 
 	/** @var bool Whether the scan has yet to be asked for the dimensions the segments before it did not give. */
 	private bool $_dimensionsPending = false;
@@ -559,21 +576,28 @@ class JPEGImage extends ImageFile
 	 * have, and `gap` is bytes between two segments that belong to neither -- bytes that
 	 * are no marker, and markers that take no segment.  Both are kept so that the file is
 	 * written as it was read.  A carrier spread over several segments has one entry for
-	 * each, of its kind and with no payload: the carrier is read through its accessor.
-	 * @return array<int, array{marker: int, kind: string, payload: string}> The segments.
+	 * each, of its kind and with no payload: the carrier is read through its accessor.  A
+	 * segment that was read says where it lay in the bytes of the file, its offset and
+	 * length under `read`: a list handed back to a subclass's {@see setSegmentsDirect()}
+	 * keeps it, so that what was not changed is written as it was read, and the fill
+	 * bytes of a segment taken out of the list are told from those of one that stays.
+	 * @return array<int, array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}}> The segments.
 	 */
 	public function getSegments(): array
 	{
 		return array_map(
-			static fn (array $segment): array => ['marker' => $segment['marker'], 'kind' => $segment['kind'], 'payload' => $segment['payload']],
+			static fn (array $segment): array => ['marker' => $segment['marker'], 'kind' => $segment['kind'], 'payload' => $segment['payload']]
+				+ (isset($segment['read']) ? ['read' => $segment['read']] : []),
 			$this->getSegmentsDirect(),
 		);
 	}
 
 	/**
-	 * Decodes the JPEG into a graphics-library image.  A file that was opened lazily is
-	 * read whole for this, which is refused where what was left in its source is more
-	 * than may be read whole.
+	 * Decodes the JPEG into a graphics-library image: the picture the file would be
+	 * written with, not the bytes it was read from, which an edit to the segments a scan
+	 * is decoded with leaves behind.  A file that was opened lazily is read whole for
+	 * this, which is refused where what was left in its source is more than may be read
+	 * whole.
 	 * @param ?string $mode The {@see ImageGraphicsMode} to decode in; null for the default.
 	 * @throws \UnexpectedValueException When the file was opened lazily and is longer than
 	 *   the {@see getMaxFileSize() file ceiling}.
@@ -581,8 +605,7 @@ class JPEGImage extends ImageFile
 	 */
 	public function getImage(?string $mode = null): false|\GdImage|\Imagick
 	{
-		$bytes = $this->getBytesDirect();
-		return static::GraphicsClass::decode($bytes === '' ? $this->toBinary() : $bytes, $mode);
+		return static::GraphicsClass::decode($this->toBinary(), $mode);
 	}
 
 	/**
@@ -638,7 +661,7 @@ class JPEGImage extends ImageFile
 		$pieces = array_merge([$fresh->readScan(0, $new['end'])], $this->sliceScan($old['end'], $old['length'] - $old['end']));
 		$this->setScanPieces($pieces);   // refused before anything is changed, where it would hold too much
 		$this->setSegmentsDirect(array_merge(
-			array_values(array_filter($this->getSegmentsDirect(), static fn (array $s): bool => !$isFrame($s))),
+			self::withoutSegments($this->getSegmentsDirect(), array_keys(array_filter($this->getSegmentsDirect(), $isFrame))),
 			$frames,
 		));
 		if ($this->_mpOrigin !== null) {
@@ -679,14 +702,165 @@ class JPEGImage extends ImageFile
 	}
 
 	/**
-	 * Stores the raw segment list (protected raw accessor).
+	 * Stores the raw segment list (protected raw accessor).  Fill bytes whose segment was
+	 * taken out of the list go with it where bytes that are no segment now follow them:
+	 * left there, the last of them and the first of those bytes were read as a marker,
+	 * which took the segments after it for its own.  Fill bytes that still stand before
+	 * what followed them where they were read stay, as they were read; of a list that
+	 * does not say where its records were read, no fill bytes stand before such bytes.
+	 * A record keeps where it was read only where that place still holds it
+	 * ({@see withPlacesThatHold()}), since it is written from there.
 	 * @param array<int, array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}}> $segments The segments.
 	 */
 	protected function setSegmentsDirect(array $segments): void
 	{
+		$segments = $this->withPlacesThatHold(array_values($segments));
+		foreach ($segments as $place => $segment) {
+			$next = $segments[$place + 1] ?? null;
+			if ($segment['kind'] === 'fill' && in_array($next['kind'] ?? null, ['fill', 'gap'], true)
+				&& (!isset($segment['read'], $next['read']) || $next['read'][0] !== $segment['read'][0] + $segment['read'][1])) {
+				unset($segments[$place]);
+			}
+		}
+		$segments = array_values($segments);
 		$this->_segments = $segments;
 		$this->_segmentKinds = array_fill_keys(array_column($segments, 'kind'), true);
 		$this->_pictures = null;
+		$ls = $this->getIsJpegLs();
+		$this->_frameMarkers = [];
+		foreach ($segments as $segment) {
+			$this->noteFrame($segment);
+		}
+		if ($ls !== $this->getIsJpegLs()) {
+			$this->_scanInfo = null;   // its coded data is read by the other rule
+		}
+	}
+
+	/**
+	 * Notes the marker of a frame header among the segments before the scan.
+	 * @param array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}} $segment A segment.
+	 */
+	private function noteFrame(array $segment): void
+	{
+		if ($segment['kind'] === 'raw' && (self::isStartOfFrameMarker($segment['marker']) || $segment['marker'] === self::SOF55)) {
+			$this->_frameMarkers[$segment['marker']] = true;
+		}
+	}
+
+	/**
+	 * Tells whether the picture is coded in JPEG-LS (ITU-T T.87): its frame header is
+	 * under `F7`, a marker ISO 10918-1 reserves, and no frame of ISO 10918-1 is beside
+	 * it.  The frame and the preset parameters (`F8`) of such a file are its picture,
+	 * which a scrub keeps, and in its coded data an `FF` followed by a byte whose high
+	 * bit is clear is data and no marker.  Beside a frame of ISO 10918-1, a segment under
+	 * either marker is reserved, and reported.
+	 * @return bool Whether the file is JPEG-LS.
+	 */
+	public function getIsJpegLs(): bool
+	{
+		return $this->_frameMarkers === [self::SOF55 => true];
+	}
+
+	/**
+	 * Takes segments out of a list, each with the fill bytes that stood before its marker:
+	 * those are the segment's, and left behind they stand before whatever follows.
+	 * @param array<int, array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}}> $segments The segments, as a list.
+	 * @param int[] $places The places of the ones to take out, in order.
+	 * @return array<int, array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}}> What is left, as a list.
+	 */
+	protected static function withoutSegments(array $segments, array $places): array
+	{
+		foreach ($places as $place) {
+			unset($segments[$place]);
+			if (($segments[$place - 1]['kind'] ?? null) === 'fill') {
+				unset($segments[$place - 1]);
+			}
+		}
+		return array_values($segments);
+	}
+
+	/**
+	 * Keeps where each record of a list was read only where that is still so, since a
+	 * record is written from that place and read from it.  Fill bytes, bytes that are no
+	 * segment and a segment of any other kind keep it where the place holds them
+	 * ({@see holdsPlace()}); a segment cut short by the end of the file states more than
+	 * it holds, and keeps its place while it is still the last of the list.  The
+	 * segments of a carrier keep theirs only where they are the places the carrier was
+	 * read from, all of them, each once and in the order they were read: a carrier
+	 * missing one of its segments, or given one twice or one of another, is composed
+	 * whole.  A packet and the extension that was merged into it are one carrier.
+	 * @param array<int, array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}}> $segments The segments, a list.
+	 * @return array<int, array{marker: int, kind: string, payload: string, read?: array{0: int, 1: int}}> The segments.
+	 */
+	private function withPlacesThatHold(array $segments): array
+	{
+		$places = static function (array $list): array {
+			$found = [];
+			foreach ($list as $segment) {
+				if (isset($segment['read']) && !in_array($segment['kind'], ['raw', 'fill', 'gap'], true)) {
+					$found[$segment['kind'] === 'xmpext' ? 'xmp' : $segment['kind']][] = $segment['read'];
+				}
+			}
+			return $found;
+		};
+		$was = $places($this->_segments);
+		$now = $places($segments);
+		$last = array_key_last($segments);
+		// Each carrier's places are compared once, and not once for each of its segments:
+		// a carrier of many segments was the square of their number.
+		$same = [];
+		foreach ($segments as $place => $segment) {
+			$carrier = $segment['kind'] === 'xmpext' ? 'xmp' : $segment['kind'];
+			if (isset($segment['read']) && (!$this->holdsPlace($segment, $place === $last)
+				|| !($same[$carrier] ??= static::samePlaces($now[$carrier] ?? [], $was[$carrier] ?? [])))) {
+				unset($segments[$place]['read']);
+			}
+		}
+		return $segments;
+	}
+
+	/**
+	 * Tells whether a carrier's segments lie where it was read from: the places of its
+	 * segments in a list, against the places it was read from.
+	 * @param array<int, array{0: int, 1: int}> $now The places the list gives the carrier, in order.
+	 * @param array<int, array{0: int, 1: int}> $was The places it was read from, in order.
+	 * @return bool Whether they are the same places, each once and in the same order.
+	 */
+	protected static function samePlaces(array $now, array $was): bool
+	{
+		return $now === $was;
+	}
+
+	/**
+	 * Tells whether the place a record says it was read from holds it: the place lies in
+	 * the bytes that were read, and holds fill bytes or bytes that are no segment as they
+	 * are, and a segment as its marker after an `FF`, the length it holds, and for a raw
+	 * segment its payload.  A segment cut short by the end of the file states more than
+	 * it holds, which is the segment it was only where it ends those bytes and nothing
+	 * follows it.
+	 * @param array{marker: int, kind: string, payload: string, read: array{0: int, 1: int}} $segment The record.
+	 * @param bool $last Whether nothing follows it.
+	 * @return bool Whether it is written from the place.
+	 */
+	private function holdsPlace(array $segment, bool $last): bool
+	{
+		[$at, $size] = $segment['read'];
+		$length = strlen($this->_read);
+		if ($at < 0 || $size < 0 || $at + $size > $length) {
+			return false;
+		}
+		$payload = $segment['payload'];
+		if ($segment['kind'] === 'fill' || $segment['kind'] === 'gap') {
+			return $size === strlen($payload) && substr_compare($this->_read, $payload, $at, $size) === 0;
+		}
+		if ($size < 4 || substr_compare($this->_read, "\xFF" . chr($segment['marker']), $at, 2) !== 0) {
+			return false;
+		}
+		$stated = unpack('n', $this->_read, $at + 2)[1];
+		if ($stated !== $size - 2 && !($last && $stated > $size - 2 && $at + $size === $length)) {
+			return false;
+		}
+		return $segment['kind'] !== 'raw' || ($size === strlen($payload) + 4 && substr_compare($this->_read, $payload, $at + 4, $size - 4) === 0);
 	}
 
 	/**
@@ -696,13 +870,21 @@ class JPEGImage extends ImageFile
 	 * @param string $payload The payload (empty for the kinds a carrier is composed for).
 	 * @param ?array{0: int, 1: int} $read Where the segment lay in the bytes that were
 	 *   read; null for the segment a parse is reading, and for one that was not read.
+	 *   Kept for fill bytes, bytes that are no segment and a raw segment, where the place
+	 *   holds the record as {@see holdsPlace()} tells: a carrier's segments are where the
+	 *   parse read them.
 	 */
 	protected function addSegment(int $marker, string $kind, string $payload = '', ?array $read = null): void
 	{
+		if ($read !== null && (!in_array($kind, ['raw', 'fill', 'gap'], true)
+			|| !$this->holdsPlace(['marker' => $marker, 'kind' => $kind, 'payload' => $payload, 'read' => $read], false))) {
+			$read = null;
+		}
 		$read ??= $this->_reading;
 		$this->_segments[] = ['marker' => $marker, 'kind' => $kind, 'payload' => $payload] + ($read === null ? [] : ['read' => $read]);
 		$this->_segmentKinds[$kind] = true;
 		$this->_pictures = null;
+		$this->noteFrame(end($this->_segments));
 	}
 
 	/**
@@ -796,13 +978,17 @@ class JPEGImage extends ImageFile
 	 * ({@see assertBlockFits()}).  A scrub writes back what it cleaned through here, so a
 	 * block that a scrub left longer than a segment holds is refused before the scrub
 	 * counts it.
+	 * A block under the signature of a Kodak Meta block is refused: written in the APP1
+	 * segment under that signature, nothing read it back.
 	 * @param ?EXIF $exif The EXIF, or null to drop it.
+	 * @throws \InvalidArgumentException When the block is a Meta block ({@see EXIF::getIsMeta()}).
 	 * @throws \RuntimeException When the block is longer than a segment holds; the block
 	 *   the file has is left as it is.
 	 */
 	public function setEXIF(?EXIF $exif): void
 	{
 		if ($exif !== null) {
+			self::assertBlockSignature('exif', $exif);
 			$this->assertBlockFits('exif', $exif);
 		}
 		$this->_exif = $exif;
@@ -819,17 +1005,37 @@ class JPEGImage extends ImageFile
 
 	/**
 	 * Sets (or clears, when null) the Kodak Meta (APP3) metadata written on {@see compose()},
-	 * measured as {@see setEXIF()} measures an Exif block.
+	 * measured as {@see setEXIF()} measures an Exif block.  The block must be under the
+	 * Meta signature ({@see EXIF::setIsMeta()}): an Exif block, written in the APP3
+	 * segment under its own, was read back by nothing.
 	 * @param ?EXIF $meta The Meta block, or null to drop it.
+	 * @throws \InvalidArgumentException When the block is not under the Meta signature.
 	 * @throws \RuntimeException When the block is longer than a segment holds; the block
 	 *   the file has is left as it is.
 	 */
 	public function setMeta(?EXIF $meta): void
 	{
 		if ($meta !== null) {
+			self::assertBlockSignature('meta', $meta);
 			$this->assertBlockFits('meta', $meta);
 		}
 		$this->_meta = $meta;
+	}
+
+	/**
+	 * Refuses a block under the signature of the other segment: a Meta block for the Exif
+	 * segment, and anything but a Meta block for the Meta segment.
+	 * @param string $kind `exif` or `meta`.
+	 * @param EXIF $block The block.
+	 * @throws \InvalidArgumentException When the block is under the other signature.
+	 */
+	private static function assertBlockSignature(string $kind, EXIF $block): void
+	{
+		if ($block->getIsMeta() !== ($kind === 'meta')) {
+			throw new \InvalidArgumentException($kind === 'meta'
+				? 'A Meta block is written under the Meta signature, and this block is not; make it one with EXIF::setIsMeta(true).'
+				: 'An Exif block under the Meta signature is no Exif block; give it to setMeta(), or make it one with EXIF::setIsMeta(false).');
+		}
 	}
 
 	/**
@@ -959,7 +1165,7 @@ class JPEGImage extends ImageFile
 				throw new \InvalidArgumentException(sprintf('A JUMBF box list holds a %s; every entry must be a JUMBFBox.', get_debug_type($box)));
 			}
 		}
-		self::assertJumbfCount(count($boxes));
+		self::assertJumbfCount(count($boxes) + count($this->takenJumbfNumbers()));
 		$this->_jumbfBoxes = array_values($boxes);
 		$this->_boxParts = 0;   // the boxes that were read are gone, and these are the caller's to answer for
 	}
@@ -990,14 +1196,23 @@ class JPEGImage extends ImageFile
 
 	/**
 	 * Sets (or clears, when null) the legacy picture info written on {@see compose()}.
+	 * What a reader would not read back as the header and the text it was given is
+	 * refused: text with no vendor's header before it, unless it opens with `Type=`, is
+	 * an APP12 segment of no known purpose, which the next scrub of everything removed.
 	 * @param ?PictureInfo $info The picture info, or null to drop it.
+	 * @throws \InvalidArgumentException When it would not read back as it is.
 	 * @throws \RuntimeException When it is longer than a segment holds; the picture
 	 *   info the file has is left as it is.
 	 */
 	public function setPictureInfo(?PictureInfo $info): void
 	{
 		if ($info !== null) {
-			self::assertSegmentPayload(strlen($info->toBinary()));
+			$bytes = $info->toBinary();
+			$again = static::PictureInfoClass::parse($bytes);
+			if ($again === false || $again->getHeader() !== $info->getHeader() || $again->getText() !== $info->getText()) {
+				throw new \InvalidArgumentException('Picture information is read by the vendor\'s header before its text, or by the text\'s opening Type=, and this would not be read back as it is.');
+			}
+			self::assertSegmentPayload(strlen($bytes));
 		}
 		$this->_pictureInfo = $info;
 	}
@@ -1014,18 +1229,28 @@ class JPEGImage extends ImageFile
 	/**
 	 * Sets (or clears, when null) the Photoshop image resources written on {@see compose()}.
 	 * The IPTC record set travels inside the IRB: on compose {@see getIPTC()} is synced
-	 * into resource 0x0404.
+	 * into resource 0x0404.  A block other than the one the file holds brings the record
+	 * set it holds with it, which becomes the file's, as a PNG or a TIFF file takes it:
+	 * written with the file's set, or none, a block copied from another file lost its
+	 * caption.  The block the file holds, given back, is written with the file's set.
 	 * @param ?PhotoshopIRB $irb The IRB, or null to drop it.
 	 */
 	public function setPhotoshopIRB(?PhotoshopIRB $irb): void
 	{
+		$iptc = $irb === null || $irb === $this->_irb ? null : $irb->getIPTC();
 		$this->_irb = $irb;
+		if ($iptc !== null) {
+			$this->setIptcDirect($iptc);
+		}
 	}
 
 	/**
 	 * Sets (or clears, when null) the ICC color profile written as APP2 segments on
 	 * {@see compose()}: refused where it is longer than the segments can number, which
-	 * the write would refuse ({@see composeICC()}).
+	 * the write would refuse ({@see composeICC()}).  Dropped, it takes with it the ICC
+	 * segments that were not part of it: left in a file that has no profile, the next
+	 * reading took the first of them for the profile, and a scrub that had emptied the
+	 * profile found one again.
 	 * @param ?string $profile The ICC profile bytes, or null to drop it.
 	 * @throws \RuntimeException When the profile is longer than the segments can number;
 	 *   the profile the file has is left as it is.
@@ -1034,6 +1259,13 @@ class JPEGImage extends ImageFile
 	{
 		if ($profile !== null) {
 			static::assertIccLength(strlen($profile));
+		} else {
+			$segments = $this->getSegmentsDirect();
+			$strays = array_keys(array_filter($segments, static fn (array $segment): bool => $segment['kind'] === 'raw' && $segment['marker'] === self::APP2
+				&& strlen($segment['payload']) > 14 && str_starts_with($segment['payload'], static::ICC_IDENTIFIER)));
+			if ($strays !== []) {
+				$this->setSegmentsDirect(self::withoutSegments($segments, $strays));
+			}
 		}
 		parent::setICCProfile($profile);
 	}
@@ -1072,7 +1304,8 @@ class JPEGImage extends ImageFile
 		if (!$this->_dimensionsPending) {
 			return;
 		}
-		$this->_dimensionsPending = false;
+		// Asked again where the walk was refused: answered after a refusal, the height was
+		// the 0 the frame states, as though the file had told it.
 		foreach ($this->scanInfo()['frames'] as [$marker, $payload]) {
 			if ($marker === self::DNL) {
 				$this->readDefineNumberOfLines($payload);
@@ -1080,6 +1313,7 @@ class JPEGImage extends ImageFile
 				$this->readStartOfFrame($payload);
 			}
 		}
+		$this->_dimensionsPending = false;
 	}
 
 	//
@@ -1208,6 +1442,7 @@ class JPEGImage extends ImageFile
 		}
 		$this->_scanInfo = null;
 		$this->_pictures = null;
+		$this->_imagesRead = null;
 	}
 
 	/**
@@ -1298,12 +1533,14 @@ class JPEGImage extends ImageFile
 	 * counted, as long as the file let it be.
 	 * @throws \UnexpectedValueException When the segments and stray runs between the
 	 *   scans, with the segments before them, are more than the part ceiling allows.
-	 * @return array{end: int, ended: bool, length: int, parts: array<int, array{0: int, 1: int, 2: int}>, frames: array<int, array{0: int, 1: string}>, scans: array<int, string>}
+	 * @return array{end: int, ended: bool, length: int, parts: array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}>, frames: array<int, array{0: int, 1: string}>, scans: array<int, string>}
 	 *   The offset just past the first top-level EOI, or the length of the scan when it
 	 *   has none, and whether it has one; that length; each segment before the end by its
-	 *   marker, where it begins and its whole length, with -1 for a run of bytes that
+	 *   marker, where it begins and its whole length, how many fill bytes stand before its
+	 *   marker, and whether coded data stands before those, with -1 for a run of bytes that
 	 *   belong to no segment; the leading bytes of each frame header and DNL segment; and
-	 *   the leading bytes of each scan header, by where its segment begins.
+	 *   the leading bytes of each scan header, frame header, DHP and DNL segment, by where
+	 *   its segment begins.
 	 */
 	protected function scanInfo(): array
 	{
@@ -1312,7 +1549,7 @@ class JPEGImage extends ImageFile
 		}
 		$length = end($this->_scanStarts);
 		$deferred = $this->getDeferredSize();
-		$state = ['state' => 'marker', 'pos' => 0, 'region' => 0, 'fill' => 0, 'skip' => 0, 'want' => 0, 'prefix' => '', 'marker' => 0, 'at' => 0, 'bytes' => '', 'end' => null, 'parts' => [], 'frames' => [], 'scans' => [],
+		$state = ['state' => 'marker', 'pos' => 0, 'region' => 0, 'fill' => 0, 'coded' => false, 'ls' => $this->getIsJpegLs(), 'skip' => 0, 'want' => 0, 'prefix' => '', 'marker' => 0, 'at' => 0, 'bytes' => '', 'end' => null, 'parts' => [], 'frames' => [], 'scans' => [],
 			// What the parts are counted with and in: the segments before the scan and the
 			// JUMBF boxes read from them, the bytes held, and the length of the source where
 			// the scan was left in it.
@@ -1323,11 +1560,11 @@ class JPEGImage extends ImageFile
 			}
 		}
 		if ($state['end'] === null && in_array($state['state'], ['marker', 'marker-ff', 'length'], true) && $length > $state['region']) {
-			$state['parts'][] = [-1, $state['region'], $length - $state['region']];   // bytes after the last segment of an image that does not end
+			$state['parts'][] = [-1, $state['region'], $length - $state['region'], 0, false];   // bytes after the last segment of an image that does not end
 		}
 		$parts = [];
-		foreach ($state['parts'] as [$marker, $at, $size]) {
-			$parts[] = [$marker, $at, min($size, $length - $at)];
+		foreach ($state['parts'] as [$marker, $at, $size, $fill, $coded]) {
+			$parts[] = [$marker, $at, min($size, $length - $at), $fill, $coded];
 		}
 		return $this->_scanInfo = ['end' => $state['end'] ?? $length, 'ended' => $state['end'] !== null, 'length' => $length, 'parts' => $parts, 'frames' => $state['frames'], 'scans' => $state['scans']];
 	}
@@ -1357,8 +1594,10 @@ class JPEGImage extends ImageFile
 	/**
 	 * Walks one block of the scan, carrying on from where the block before it ended: the
 	 * entropy-coded data after each SOS, in which a stuffed `FF 00` and the restart
-	 * markers are data, and between the scans the segments, the fill bytes before a
-	 * marker, and whatever else lies there.  Nothing is kept of a block but what was found
+	 * markers are data -- with the fill bytes any marker may have before it, `FF FF D0`
+	 * and `FF FF 00` among them, which a decoder skips as it skips them before any other
+	 * marker -- and between the scans the segments, the fill bytes before a marker, and
+	 * whatever else lies there.  Nothing is kept of a block but what was found
 	 * in it, so a marker or a length that lies across two blocks is read all the same.
 	 * @param string $data The bytes the block lies in.
 	 * @param int $i Where the block begins in them.
@@ -1392,17 +1631,23 @@ class JPEGImage extends ImageFile
 						break;
 					}
 					$i = $next + 1;
+					$s['fill'] = 0;
 					$s['state'] = 'entropy-ff';
 					break;
-				case 'entropy-ff':   // the byte after an FF in the coded data says whether it was data
+				case 'entropy-ff':   // the byte that ends a run of FF in the coded data says whether it was data
 					$byte = ord($data[$i]);
-					if ($byte === 0x00 || ($byte >= self::RST0 && $byte <= self::RST7)) {
+					if ($byte === self::MARKER_PREFIX) {
+						$s['fill']++;   // the FF before this one was a fill byte, which any marker may have (B.1.1.2)
 						$i++;
-						$s['state'] = 'entropy';
 						break;
 					}
-					$s['region'] = $base + $i - 1;
-					$s['fill'] = 0;
+					if ($byte === 0x00 || ($byte >= self::RST0 && $byte <= self::RST7) || ($s['ls'] && $byte < 0x80)) {
+						$i++;
+						$s['state'] = 'entropy';   // a stuffed zero, a restart marker or a byte JPEG-LS stuffs a bit into, fill bytes and all: still the coded data
+						break;
+					}
+					$s['region'] = $base + $i - 1 - $s['fill'];
+					$s['coded'] = true;   // what the marker ahead opens follows the coded data
 					$s['state'] = 'marker-ff';
 					break;
 				case 'marker':
@@ -1428,13 +1673,14 @@ class JPEGImage extends ImageFile
 					$i++;
 					if (!self::markerHasLength($marker) && $marker !== self::EOI) {
 						$s['fill'] = 0;
+						$s['coded'] = false;
 						$s['state'] = 'marker';
 						break;
 					}
 					$at = $base + $i - 2 - $s['fill'];   // where the fill bytes before the marker begin
 					if ($at > $s['region']) {
 						self::assertPartCount(++$s['count'], $s['held'], $s['source']);
-						$s['parts'][] = [-1, $s['region'], $at - $s['region']];
+						$s['parts'][] = [-1, $s['region'], $at - $s['region'], 0, false];
 					}
 					$s['region'] = $at;
 					if ($marker === self::EOI) {
@@ -1452,11 +1698,12 @@ class JPEGImage extends ImageFile
 					if (strlen($s['bytes']) === 2) {
 						$length = max(2, (int) unpack('n', $s['bytes'])[1]);
 						self::assertPartCount(++$s['count'], $s['held'], $s['source']);
-						$s['parts'][] = [$s['marker'], $s['at'], 2 + $length];
+						$s['parts'][] = [$s['marker'], $s['at'], 2 + $length, $s['fill'], $s['coded']];
 						$s['skip'] = $length - 2;
 						$frame = self::isStartOfFrameMarker($s['marker']) || $s['marker'] === self::DHP || $s['marker'] === self::DNL;
-						// Of a frame, what states its size; of a scan, which tables it selects.
-						$s['want'] = min($s['skip'], $frame ? 5 : ($s['marker'] === self::SOS ? self::ScanHeaderLength : 0));
+						// Of a frame, what states its size and how many components it has; of a
+						// scan, which tables it selects.
+						$s['want'] = min($s['skip'], $frame ? 6 : ($s['marker'] === self::SOS ? self::ScanHeaderLength : 0));
 						$s['prefix'] = '';
 						$s['state'] = 'skip';
 						if ($s['skip'] === 0) {
@@ -1471,8 +1718,10 @@ class JPEGImage extends ImageFile
 
 	/**
 	 * Ends a segment of the scan in the state of its walk: a frame header, a DNL segment or
-	 * a scan header is noted with the bytes that were wanted of it, and what follows is
-	 * coded data after an SOS and the place of the next marker after anything else.
+	 * a scan header is noted with the bytes that were wanted of it -- a scan header, a
+	 * frame header and a DHP segment by where it begins as well, which is what it is held
+	 * to its length by -- and what follows is coded data after an SOS and the place of the
+	 * next marker after anything else.
 	 * @param array<string, mixed> &$s The state of the walk.
 	 * @param int $position Where the segment ends in the scan.
 	 */
@@ -1482,10 +1731,12 @@ class JPEGImage extends ImageFile
 			$s['scans'][$s['at']] = $s['prefix'];
 		} elseif (self::isStartOfFrameMarker($s['marker']) || $s['marker'] === self::DHP || $s['marker'] === self::DNL) {
 			$s['frames'][] = [$s['marker'], $s['prefix']];
+			$s['scans'][$s['at']] = $s['prefix'];
 		}
 		$s['state'] = $s['marker'] === self::SOS ? 'entropy' : 'marker';
 		$s['region'] = $position;
 		$s['fill'] = 0;
+		$s['coded'] = false;
 	}
 
 	/**
@@ -1531,14 +1782,14 @@ class JPEGImage extends ImageFile
 	public function removeTrailingData(): bool
 	{
 		$segments = $this->getSegmentsDirect();
-		$kept = array_values(array_filter($segments, fn (array $segment): bool => !$this->isMultiPictureIndex($segment)));
+		$indexes = array_keys(array_filter($segments, fn (array $segment): bool => $this->isMultiPictureIndex($segment)));
 		$info = $this->scanInfo();
 		if ($info['end'] < $info['length']) {
 			$this->setScanPieces($this->sliceScan(0, $info['end']));
 		}
-		$this->setSegmentsDirect($kept);
+		$this->setSegmentsDirect(self::withoutSegments($segments, $indexes));
 		$this->_mpOrigin = null;
-		return $info['end'] < $info['length'] || count($kept) < count($segments);
+		return $info['end'] < $info['length'] || $indexes !== [];
 	}
 
 	/**
@@ -1568,33 +1819,36 @@ class JPEGImage extends ImageFile
 		}
 		$found = false;
 		$segments = $this->getSegmentsDirect();
+		$drop = [];
 		foreach ($segments as $i => $segment) {
 			if ($segment['marker'] !== self::COM || $segment['kind'] !== 'raw') {
 				continue;
 			}
 			if ($comment === null || $found) {
-				unset($segments[$i]);
+				$drop[] = $i;
 				continue;
 			}
 			$segments[$i]['payload'] = $comment;
 			$found = true;
 		}
-		$this->setSegmentsDirect(array_values($segments));
+		$this->setSegmentsDirect(self::withoutSegments($segments, $drop));
 		if ($comment !== null && !$found) {
 			$this->addSegment(self::COM, 'raw', $comment);
 		}
 	}
 
 	/**
-	 * Reports an extended XMP packet whose digest is not the name it goes by.  The packet
-	 * is read all the same -- writers in the wild name them with digests of something
-	 * else -- so this is advice, and a rewrite names the packet by its own digest.
+	 * Reports an extended XMP packet whose digest is not the name it goes by, while the
+	 * file is written with the segments it was read from.  The packet is read all the
+	 * same -- writers in the wild name them with digests of something else -- so this is
+	 * advice, and a rewrite names the packet by its own digest: once the packet is
+	 * replaced or removed, there is nothing to report.
 	 * @param int $types The {@see ConformanceCategory} flags to report.
 	 * @return array<string, string> What is wrong, by field.
 	 */
 	protected function validateFormat(int $types): array
 	{
-		if (($types & ConformanceCategory::Advisory) && $this->_extendedXmpDigestMatches === false) {
+		if (($types & ConformanceCategory::Advisory) && $this->_extendedXmpDigestMatches === false && $this->isAsRead('xmpext')) {
 			return ['XMP xmpNote:HasExtendedXMP' => 'the extended packet is not named by its MD5 digest'];
 		}
 		return [];
@@ -1668,7 +1922,24 @@ class JPEGImage extends ImageFile
 		if ($types & PrivacyCategory::SerialNumber) {
 			$removed += $this->cleanMultiPictureIndex('identifiers');
 		}
-		return $removed + $this->clearFurtherCopies($types) + $this->clearMultiPictureImages($types);
+		return $removed + $this->clearFurtherCopies($types);
+	}
+
+	/**
+	 * Removes identifying information from the whole file by category
+	 * ({@see ImageFile::clearPrivateData()}).  The further images of a Multi-Picture file
+	 * are cleaned first ({@see clearMultiPictureImages()}): a scrub they are refused is
+	 * refused before anything else in the file is changed, where cleaned after the first
+	 * image, the refusal left that one cleaned and the others as they were.
+	 * @param int $types The {@see PrivacyCategory} flags to remove. Default {@see PrivacyCategory::All}.
+	 * @throws \UnexpectedValueException When the cleaned further images of a file whose
+	 *   scan was left in its source are more than may be held; nothing is changed.
+	 * @return int The number of fields, records, resources, and directories removed.
+	 */
+	public function clearPrivateData(int $types = PrivacyCategory::All): int
+	{
+		$removed = $this->clearMultiPictureImages($types);
+		return $removed + parent::clearPrivateData($types);
 	}
 
 	/**
@@ -1690,16 +1961,17 @@ class JPEGImage extends ImageFile
 		$thumbnail = ($types & PrivacyCategory::Thumbnail) !== 0;
 		$info = ($types & (PrivacyCategory::CameraModel | PrivacyCategory::SerialNumber | PrivacyCategory::Timestamp)) !== 0;
 		$removed = 0;
-		$segments = [];
-		foreach ($this->getSegmentsDirect() as $segment) {
+		$segments = $this->getSegmentsDirect();
+		$drop = [];
+		foreach ($segments as $place => $segment) {
 			$payload = $segment['payload'];
 			if ($segment['kind'] === 'raw' && $segment['marker'] === self::APP12 && $info && PictureInfo::isPictureInfo($payload)) {
-				$removed++;
+				$drop[] = $place;
 				continue;
 			}
 			if ($segment['kind'] === 'raw' && $segment['marker'] === self::APP0 && $thumbnail) {
 				if (JFXX::isJFXX($payload) && static::JfxxClass::parse($payload) !== false) {
-					$removed++;
+					$drop[] = $place;
 					continue;
 				}
 				$jfif = JFIF::isJFIF($payload) ? static::JfifClass::parse($payload) : false;
@@ -1707,14 +1979,14 @@ class JPEGImage extends ImageFile
 					// The density fields stay, and whatever followed the pixels.
 					$held = strlen($jfif->toBinary());
 					$jfif->clearThumbnail();
-					$segment['payload'] = $jfif->toBinary() . substr($payload, $held);
+					$segments[$place]['payload'] = $jfif->toBinary() . substr($payload, $held);
 					$removed++;
 				}
 			}
-			$segments[] = $segment;
 		}
+		$removed += count($drop);
 		if ($removed > 0) {
-			$this->setSegmentsDirect($segments);
+			$this->setSegmentsDirect(self::withoutSegments($segments, $drop));
 		}
 		return $removed;
 	}
@@ -1770,8 +2042,9 @@ class JPEGImage extends ImageFile
 				$tally($finding);
 			}
 		}
+		$heads = $this->scanInfo()['scans'];
 		foreach ($this->scanInfo()['parts'] as [$marker, $at, $size]) {
-			$finding = $this->scanPartFinding($marker, $size);
+			$finding = $this->scanPartFinding($marker, $size, $heads[$at] ?? '');
 			if ($finding !== null) {
 				$tally($finding);
 			}
@@ -1789,7 +2062,28 @@ class JPEGImage extends ImageFile
 		foreach ($kinds as $name => [$category, $what, $count, $bytes]) {
 			$found[$name] = [$category, self::describeUnread($count, $name === self::UnreadGaps ? 'run' : 'segment', $bytes, $what), fn () => $this->removeUnread($name)];
 		}
-		return $found + $this->findUnreadIndexData($pictures) + $this->findUnreadCarrierData();
+		// A JFXX thumbnail in JPEG is a JPEG like any other: it stays, without them.
+		$jfxx = $this->getJFXX();
+		$thumbnail = $jfxx !== null && $jfxx->getFormat() === JFXX::JPEG_THUMB ? (string) $jfxx->getThumbnail() : '';
+		$preview = static::findPreviewMetadata($thumbnail);
+		$whole = isset($preview[self::PreviewNotCut]);   // one that cannot be made again within the memory budget
+		foreach (static::describePreviewFindings($preview, 'JFXX thumbnail', 'the thumbnail') as $name => [$category, $what]) {
+			$found[$name] = [$category, $what, function (int $types) use ($jfxx, $category, $whole): ?string {
+				if ($whole || ($types & PrivacyCategory::Thumbnail)) {
+					// It goes whole, as the scrub would take it, and is counted once: by
+					// whichever of its kinds comes first.
+					$gone = $this->getJFXX() === null;
+					$this->setJFXX(null);
+					return $gone ? self::RemovedAlready : null;
+				}
+				// Found again in the thumbnail as it is by now: what the other kind took out
+				// has moved what follows it.
+				$jfxx->setThumbnail(static::stripPreviewMetadata((string) $jfxx->getThumbnail(), $category));
+				$this->setJFXX($jfxx);
+				return null;
+			}];
+		}
+		return $found + $this->findUnreadIndexData() + $this->findUnreadCarrierData();
 	}
 
 	/**
@@ -1820,6 +2114,12 @@ class JPEGImage extends ImageFile
 			$tail = strlen($this->payloadAsRead($segment)) - strlen((string) $carrier->toBinary());
 			return $tail > 0 && $this->isAsRead($segment['kind']) ? [[self::UnreadTails, PrivacyCategory::UnknownBlock, $tails, $tail, null]] : [];
 		}
+		if ($segment['kind'] === 'iptc') {
+			// And an IPTC segment of the older form what follows its one resource.
+			$read = $this->payloadAsRead($segment);
+			$tail = strlen($read) - static::olderFormLength($read);
+			return $tail > 0 && $this->isAsRead('iptc') ? [[self::UnreadTails, PrivacyCategory::UnknownBlock, $tails, $tail, null]] : [];
+		}
 		if ($segment['kind'] !== 'raw') {
 			return [];
 		}
@@ -1831,7 +2131,7 @@ class JPEGImage extends ImageFile
 		$findings = [];
 		$left = $dead === null ? null : self::withoutTables($payload, $dead);
 		if ($dead !== null) {
-			$findings[] = [self::UnreadTables, PrivacyCategory::UnknownBlock, 'quantization and Huffman tables that are defined again before a scan uses them, that no component of the frame names or that no scan selects, and tables of a coding the picture is not in', $dead[1], $left];
+			$findings[] = [self::UnreadTables, PrivacyCategory::UnknownBlock, 'quantization and Huffman tables and restart intervals that are defined again before a scan uses them, tables that no component of the frame names or that no scan selects, and tables of a coding the picture is not in', $dead[1], $left];
 		}
 		// Of a segment that goes whole with its tables, nothing is left to be past its end,
 		// and its tables are not gone through to find where that is.
@@ -1844,15 +2144,22 @@ class JPEGImage extends ImageFile
 
 	/**
 	 * Says what a segment, or a run of stray bytes, that lies between the scans is, when
-	 * it is something a scrub should know of.  It is judged by its marker and its length,
-	 * which the walk of the scan gives without the scan being held.
+	 * it is something a scrub should know of.  It is judged by its marker, its length and
+	 * the leading bytes the walk of the scan keeps of a header, which the walk gives
+	 * without the scan being held: a scan header is held to the two bytes for each of its
+	 * components and the four around them, a frame header and a DHP segment to the six
+	 * bytes and three for each component they are before the first scan, and the number of
+	 * lines to its two bytes.  The restart interval is a table of one number
+	 * ({@see scanTableFindings()}).
 	 * @param int $marker The marker byte, or -1 for bytes that belong to no segment.
 	 * @param int $size The whole length of the segment or the run.
+	 * @param string $head The leading bytes of a scan header, a frame header or a DHP
+	 *   segment, as the walk kept them; '' for any other.
 	 * @return ?array{0: string, 1: int, 2: string, 3: int, 4: int} The name of its kind, the
 	 *   {@see PrivacyCategory::Unread} flag, what it is, how many bytes of it, and how many
 	 *   bytes of the segment stay; null for a segment of the picture.
 	 */
-	protected function scanPartFinding(int $marker, int $size): ?array
+	protected function scanPartFinding(int $marker, int $size, string $head = ''): ?array
 	{
 		if ($marker === -1) {
 			return [self::UnreadGaps, PrivacyCategory::UnknownBlock, 'bytes that are no segment, and markers that take none, which a reader skips', $size, 0];
@@ -1860,11 +2167,17 @@ class JPEGImage extends ImageFile
 		if (($marker >= self::APP0 && $marker <= self::APP15) || $marker === self::COM) {
 			return ['segments between the scans', PrivacyCategory::UnreadCarrier, 'application and comment segments after the first scan began, where none is read', $size, 0];
 		}
-		if (!static::isPictureMarker($marker, max(0, $size - 4))) {
+		if (!static::isPictureMarker($marker, max(0, $size - 4)) && !$this->isJpegLsMarker($marker)) {
 			return ['segments under a reserved marker', PrivacyCategory::UnknownBlock, 'a marker the standard defines no segment for, where no decoder looks', $size, 0];
 		}
-		if (($marker === self::DNL || $marker === self::DRI) && $size > 6) {
-			return [self::UnreadTails, PrivacyCategory::UnknownBlock, 'what a segment holds after everything its definition gives it, where no reader looks', $size - 6, 6];
+		$defined = match (true) {
+			$marker === self::DNL => 2,
+			$marker === self::SOS => 4 + 2 * ord($head[0] ?? "\0"),
+			$marker === self::DHP, self::isStartOfFrameMarker($marker) => strlen($head) > 5 ? 6 + 3 * ord($head[5]) : null,
+			default => null,
+		};
+		if ($defined !== null && $size - 4 > $defined) {
+			return [self::UnreadTails, PrivacyCategory::UnknownBlock, 'what a segment holds after everything its definition gives it, where no reader looks', $size - 4 - $defined, 4 + $defined];
 		}
 		return null;
 	}
@@ -1872,7 +2185,7 @@ class JPEGImage extends ImageFile
 	/**
 	 * Says what a table segment between the scans holds that a scrub should know of: the
 	 * tables in it that the picture is not decoded with, and what it holds past the last
-	 * of its tables.  It is read from the scan for the asking and judged as a table segment
+	 * of its tables.  A restart interval is such a table, of one number.  It is read from the scan for the asking and judged as a table segment
 	 * before the scan is ({@see segmentFindings()}); a segment of any other kind is judged
 	 * by its marker and its length alone ({@see scanPartFinding()}).
 	 * @param int $marker The marker byte.
@@ -1884,7 +2197,7 @@ class JPEGImage extends ImageFile
 	 */
 	protected function scanTableFindings(int $marker, int $at, int $size, ?array $dead): array
 	{
-		if (!in_array($marker, [self::DQT, self::DHT, self::DAC], true)) {
+		if (!in_array($marker, [self::DQT, self::DHT, self::DAC, self::DRI], true)) {
 			return [];
 		}
 		return $this->segmentFindings(['marker' => $marker, 'kind' => 'raw', 'payload' => $this->readScan($at + 4, max(0, $size - 4))], false, $dead);
@@ -1902,9 +2215,10 @@ class JPEGImage extends ImageFile
 		$read = $this->findReadCopies();
 		$dead = $name === self::UnreadTables ? $this->findDeadTables() : [[], []];
 		$pictures = $this->findMultiPictureImages();
-		$segments = [];
+		$segments = $this->getSegmentsDirect();
+		$drop = [];
 		$fresh = [];
-		foreach ($this->getSegmentsDirect() as $place => $segment) {
+		foreach ($segments as $place => $segment) {
 			$read[$place] ??= $pictures !== null && $place === $pictures['segment'];   // the index that is read is no unread segment
 			foreach ($this->segmentFindings($segment, $read[$place], $dead[0][$place] ?? null) as [$kind, , , , $left]) {
 				if ($kind !== $name) {
@@ -1913,27 +2227,30 @@ class JPEGImage extends ImageFile
 				if (!in_array($segment['kind'], ['raw', 'gap'], true)) {
 					$fresh[$segment['kind']] = true;   // composed, the carrier is all the segment holds
 				} elseif ($left === null) {
+					$drop[] = $place;
 					continue 2;
 				} else {
-					$segment['payload'] = $left;
+					$segments[$place]['payload'] = $left;
 				}
 			}
-			$segments[] = $segment;
 		}
 		$runs = [];
-		foreach ($this->scanInfo()['parts'] as [$marker, $at, $size]) {
-			$finding = $this->scanPartFinding($marker, $size);
+		$info = $this->scanInfo();
+		foreach ($info['parts'] as $number => [$marker, $at, $size]) {
+			$finding = $this->scanPartFinding($marker, $size, $info['scans'][$at] ?? '');
 			if ($finding !== null && $finding[0] === $name) {
 				if ($finding[4] > 0) {
 					$runs[] = [$at + 2, 2, pack('n', $finding[4] - 2)];   // the length the segment has without it
+					$runs[] = [$at + $finding[4], $size - $finding[4]];
+				} else {
+					$runs[] = self::wholePartRun($info['parts'], $number);
 				}
-				$runs[] = [$at + $finding[4], $size - $finding[4]];
 			}
 			// A table segment is read only for the two kinds of thing one can hold.
 			foreach (in_array($name, [self::UnreadTables, self::UnreadTails], true) ? $this->scanTableFindings($marker, $at, $size, $dead[1][$at] ?? null) : [] as [$kind, , , , $left]) {
 				if ($kind === $name) {
 					// The segment without it, or nothing where nothing of it is left.
-					$runs[] = $left === null ? [$at, $size] : [$at, $size, $this->segmentBytes($marker, $left)];
+					$runs[] = $left === null ? self::wholePartRun($info['parts'], $number) : [$at, $size, $this->segmentBytes($marker, $left)];
 				}
 			}
 		}
@@ -1943,7 +2260,29 @@ class JPEGImage extends ImageFile
 			$this->_mpOrigin = $this->_mpOrigin === null ? null : $this->_mpOrigin + $cut;
 		}
 		$this->_fresh += $fresh;
-		$this->setSegmentsDirect($segments);
+		$this->setSegmentsDirect(self::withoutSegments($segments, $drop));
+	}
+
+	/**
+	 * Tells what goes when a part of the scan goes whole: the segment, and the fill bytes
+	 * before its marker, which left behind join whatever follows into a marker of their
+	 * own.  A segment that follows the coded data of a scan takes the stray bytes right
+	 * after it with it: left there, they follow the coded data and are read as more of it,
+	 * where nothing names them again -- a scrub of one category made bytes it was told of
+	 * vanish from every later report.
+	 * @param array<int, array{0: int, 1: int, 2: int, 3: int, 4: bool}> $parts What the
+	 *   walk of the scan found ({@see scanInfo()}).
+	 * @param int $number Which of them goes.
+	 * @return array{0: int, 1: int} Where the run begins in the scan, and its length.
+	 */
+	private static function wholePartRun(array $parts, int $number): array
+	{
+		[, $at, $size, $fill, $coded] = $parts[$number];
+		$next = $parts[$number + 1] ?? null;
+		if ($coded && $next !== null && $next[0] === -1 && $next[1] === $at + $size) {
+			$size += $next[2];
+		}
+		return [$at - $fill, $size + $fill];
 	}
 
 	/**
@@ -1975,6 +2314,17 @@ class JPEGImage extends ImageFile
 					if ($profile !== null) {
 						$this->setICCProfileDirect(substr($profile, 0, self::profileLength($profile)));
 					}
+				},
+			];
+		}
+		if ($this->_extendedXmpExcess && $this->isAsRead('xmpext')) {
+			// Written as they were read, the main packet and its extension hold what the
+			// packet they read as does not: composed afresh, they hold that packet.
+			$found['XMP segments not merged whole'] = [
+				PrivacyCategory::UnknownBlock,
+				'markup of an extended packet that is no property, and copies of a property that are not read, which the segments the packet was read from still hold',
+				function (): void {
+					$this->_fresh += ['xmp' => true, 'xmpext' => true];
 				},
 			];
 		}
@@ -2090,11 +2440,11 @@ class JPEGImage extends ImageFile
 			return ['segments out of place', PrivacyCategory::UnknownBlock, 'a segment where its marker means nothing, which no decoder reads'];
 		}
 		if ($marker < self::APP0 || $marker > self::APP15) {
-			return static::isPictureMarker($marker, strlen($payload)) ? null
+			return static::isPictureMarker($marker, strlen($payload)) || $this->isJpegLsMarker($marker) ? null
 				: ['segments under a reserved marker', PrivacyCategory::UnknownBlock, 'a marker the standard defines no segment for, where no decoder looks'];
 		}
-		if (static::isPictureSegment($marker, $payload)) {
-			return null;   // how the colors are stored, or a layer of the picture
+		if (static::isPictureSegment($marker, $payload) || $this->isMultiPictureAttributes(['marker' => $marker, 'kind' => 'raw', 'payload' => $payload])) {
+			return null;   // how the colors are stored, a layer of the picture, or what the image is among the images of a file
 		}
 		$box = $marker === self::APP11 && strlen($payload) >= 16 && str_starts_with($payload, self::JUMBF_IDENTIFIER) ? substr($payload, 12, 4) : null;
 		$other = $marker === self::APP1 ? static::otherCarrierIdentifier($payload) : null;
@@ -2158,12 +2508,26 @@ class JPEGImage extends ImageFile
 	}
 
 	/**
+	 * Tells whether a marker is one of the two a JPEG-LS picture is decoded with, in a
+	 * file that is one ({@see getIsJpegLs()}): only there, since anywhere else they are
+	 * reserved and a segment under them hid whatever it liked.
+	 * @param int $marker The marker byte.
+	 * @return bool Whether the segment is the picture's.
+	 */
+	protected function isJpegLsMarker(int $marker): bool
+	{
+		return ($marker === self::SOF55 || $marker === self::LSE) && $this->getIsJpegLs();
+	}
+
+	/**
 	 * Tells how long the payload of a segment of the picture is by its definition, where
 	 * that can be told from the segment alone: Adobe's APP14 is twelve bytes, the restart
 	 * interval and the number of lines two, a frame header six and three for each
-	 * component, and a table segment as long as the tables in it -- the conditioning of an
-	 * arithmetic coder among them, two bytes a table.  What a payload holds past that no
-	 * decoder reads.
+	 * component, a table segment as long as the tables in it -- the conditioning of an
+	 * arithmetic coder among them, two bytes a table -- and a box of JPEG XT as long as
+	 * the box, after the eight bytes that number it: a box in several segments is longer
+	 * than each of them, so one that holds more than its box holds what no reader looks
+	 * at.  What a payload holds past that no decoder reads.
 	 * @param int $marker The marker byte.
 	 * @param string $payload The segment payload.
 	 * @return ?int The length, or null where the definition gives none or the payload does
@@ -2173,11 +2537,30 @@ class JPEGImage extends ImageFile
 	{
 		return match (true) {
 			$marker === self::APP14 => 12,
+			$marker === self::APP11 => self::xtBoxLength($payload),
 			$marker === self::DRI => 2,
 			$marker === self::DQT, $marker === self::DHT, $marker === self::DAC => self::tablesLength($marker, $payload),
 			$marker === self::DHP, self::isStartOfFrameMarker($marker) => 6 + 3 * ord($payload[5] ?? "\0"),
 			default => null,
 		};
+	}
+
+	/**
+	 * Tells how far a box of JPEG XT reaches in the APP11 segment that holds it: the eight
+	 * bytes that say which box and which part of it, and the box's length, in its own
+	 * field or, where that is 1, in the eight bytes after its type.
+	 * @param string $payload The APP11 segment payload, which holds a box of JPEG XT.
+	 * @return ?int The length, or null for a box that runs to the end ({@see BMFFBox}),
+	 *   states a length shorter than its header or one no segment can reach.
+	 */
+	private static function xtBoxLength(string $payload): ?int
+	{
+		$length = (int) unpack('N', $payload, 8)[1];
+		if ($length === 1 && strlen($payload) >= 24 && substr($payload, 16, 4) === "\0\0\0\0") {
+			$length = (int) unpack('N', $payload, 20)[1];
+			return $length < 16 ? null : 8 + $length;
+		}
+		return $length < 8 ? null : 8 + $length;
 	}
 
 	/**
@@ -2272,7 +2655,10 @@ class JPEGImage extends ImageFile
 	 * the class of table it is coded with; and every table of the coding the picture is
 	 * not in, a Huffman table of an arithmetic-coded picture and the conditioning segments
 	 * of a Huffman-coded one.  A text of sixty-four bytes under an unused number is a table
-	 * to every reader and data to none.
+	 * to every reader and data to none.  The restart interval is a table of one number,
+	 * which every scan takes up: a DRI segment that another defines again before a scan,
+	 * or that follows the last scan of an image that ends, goes whole, and two bytes a
+	 * segment otherwise spelled whatever a file liked through every scrub.
 	 *
 	 * A table that a later scan uses is used, wherever it is defined and whatever else its
 	 * segment holds: a progressive file defines the tables of each scan as it comes to it,
@@ -2371,7 +2757,7 @@ class JPEGImage extends ImageFile
 			}
 			if ($marker !== null && self::isStartOfFrameMarker($marker)) {
 				$frames[] = [$marker, $segment['payload']];
-			} elseif (in_array($marker, [self::DQT, self::DHT, self::DAC], true)) {
+			} elseif (in_array($marker, [self::DQT, self::DHT, self::DAC, self::DRI], true)) {
 				$steps[] = [$marker, strlen($segment['payload']), $place, null];
 			}
 		}
@@ -2385,7 +2771,7 @@ class JPEGImage extends ImageFile
 		foreach ($info['parts'] as [$marker, $at, $size]) {
 			if ($marker === self::SOS) {
 				$steps[] = $info['scans'][$at] ?? '';
-			} elseif (in_array($marker, [self::DQT, self::DHT, self::DAC], true)) {
+			} elseif (in_array($marker, [self::DQT, self::DHT, self::DAC, self::DRI], true)) {
 				$steps[] = [$marker, max(0, $size - 4), null, $at];
 			}
 		}
@@ -2423,8 +2809,11 @@ class JPEGImage extends ImageFile
 		$selected = self::selectedTables($header, $progressive);
 		$quantized = self::scanQuantizationTables($header, $components);
 		foreach ($waiting as $key => [$from, $at, $size]) {
-			$wanted = $key >> 8 === self::DQT ? $quantized === null || isset($quantized[$key & 0x0F])
-				: $selected === null || isset($selected[$key & 0xFF]);
+			$wanted = match ($key >> 8) {
+				self::DRI => true,   // every scan is restarted at the interval it finds
+				self::DQT => $quantized === null || isset($quantized[$key & 0x0F]),
+				default => $selected === null || isset($selected[$key & 0xFF]),
+			};
 			if ($wanted) {
 				self::keepRun($kept[$from], $at, $size);
 				unset($waiting[$key]);
@@ -2456,6 +2845,15 @@ class JPEGImage extends ImageFile
 		if ($marker === self::DAC && $coding === self::DHT) {
 			$ends[$step] = $length;   // the conditioning of a coder the picture is not coded with: all of it
 			$whole[$step] = true;
+			return;
+		}
+		if ($marker === self::DRI) {
+			if ($length >= 2) {
+				// A table of one number, the restart interval, which a segment of its own
+				// defines again: one that no scan takes up before then goes whole.
+				$ends[$step] = $length;
+				$waiting[self::DRI << 8] = [$step, 0, $length];
+			}
 			return;
 		}
 		$payload = $place === null ? $this->readScan($from + 4, $length) : $this->getSegmentsDirect()[$place]['payload'];
@@ -2844,7 +3242,7 @@ class JPEGImage extends ImageFile
 			$this->segmentsToRaw($places);
 			return;
 		}
-		$this->setPhotoshopIRB($irb);
+		$this->_irb = $irb;
 		$this->_irbPrint = self::irbFingerprint($irb);
 		// The record set the block holds is the file's.  A segment of the older form that
 		// was read as it went by is then a second copy, kept as the bytes it is; where the
@@ -2899,51 +3297,70 @@ class JPEGImage extends ImageFile
 	 * fragments of every box, the boxes were held twice over before one was read.  What is
 	 * kept of a box until then is the header its fragments repeat and the place of each,
 	 * since a file can hold a box to a segment.
+	 *
+	 * The fragments are sorted by box and by their number in the sequence, and a number
+	 * taken twice is found beside its twin: kept in tables keyed by what the file states,
+	 * numbers sixty-five thousand apart shared a slot, and a file of half a megabyte took
+	 * seconds to open.
 	 */
 	private function finalizeJumbf(): void
 	{
-		// By the type and the instance number of a box: the header its fragments repeat,
-		// whether they are sound, and the place of each by its number in the sequence.
-		$groups = [];
+		// What a fragment opens with: the identifier, the instance number, its place in
+		// the sequence, and the header of the box.  Each is kept as the type and the
+		// instance number of its box, its number and its place, in a string that sorts
+		// as they do, with the header by its place.
+		$fragments = [];
+		$headers = [];
 		$stray = [];
 		foreach ($this->placesOfKind('jumbf') as $place) {
-			// What a fragment opens with: the identifier, the instance number, its place in
-			// the sequence, and the header of the box.
 			$head = $this->payloadPart($this->_segments[$place], 0, 24);
 			$header = substr($head, 8, 4) === "\0\0\0\1" ? 16 : 8;
 			if (strlen($head) < 8 + $header) {
 				$stray[] = $place;
 				continue;
 			}
-			$key = substr($head, 12, 4) . substr($head, 2, 2);
-			$sequence = (int) unpack('N', $head, 4)[1];
-			$groups[$key] ??= [substr($head, 8, $header), true, []];
-			if ($groups[$key][0] !== substr($head, 8, $header) || isset($groups[$key][2][$sequence])) {
-				$groups[$key][1] = false;   // under another header, or in a place that is taken: no part of a box, and the box is none
-				$stray[] = $place;
-				continue;
-			}
-			$groups[$key][2][$sequence] = $place;
+			$fragments[] = substr($head, 12, 4) . substr($head, 2, 2) . substr($head, 4, 4) . pack('N', $place);
+			$headers[$place] = substr($head, 8, $header);
 		}
+		$fragments = static::sortList($fragments, SORT_STRING);
+		// The boxes, each its first place in the file, its key, the header its fragments
+		// repeat, whether they are sound -- each under that header, and no number taken
+		// twice -- and their places in the order of the sequence.
+		$groups = [];
+		$last = null;
+		foreach ($fragments as $at => $fragment) {
+			$key = substr($fragment, 0, 6);
+			$place = (int) unpack('N', $fragment, 10)[1];
+			if ($last === null || $groups[$last][1] !== $key) {
+				$groups[] = [$place, $key, $headers[$place], true, []];
+				$last = array_key_last($groups);
+			} elseif ($groups[$last][2] !== $headers[$place] || substr($fragments[$at - 1], 0, 10) === substr($fragment, 0, 10)) {
+				$groups[$last][3] = false;   // under another header, or in a place that is taken: no part of a box, and the box is none
+			}
+			$groups[$last][0] = min($groups[$last][0], $place);
+			$groups[$last][4][] = $place;
+		}
+		unset($fragments, $headers);
+		usort($groups, static fn (array $one, array $other): int => $one[0] <=> $other[0]);   // in the order the boxes begin in the file
 		$boxes = [];
 		$count = count($this->_segments);
-		foreach ($groups as $key => [$header, $sound, $fragments]) {
+		foreach ($groups as [, $key, $header, $sound, $places]) {
 			$box = null;
-			if ($sound && !in_array(substr((string) $key, 0, 4), static::XtBoxTypes, true)) {
-				ksort($fragments);
+			if ($sound && !in_array(substr($key, 0, 4), static::XtBoxTypes, true)) {
 				$bytes = $header;
-				foreach ($fragments as $place) {
+				foreach ($places as $place) {
 					$bytes .= $this->payloadPart($this->_segments[$place], 8 + strlen($header));
 				}
 				$box = $this->readJumbfBox($bytes, $count);
 			}
 			if ($box === null) {
-				array_push($stray, ...$fragments);
+				array_push($stray, ...$places);
 				continue;
 			}
 			$boxes[] = $box;
 		}
 		unset($groups);
+		sort($stray);
 		$this->segmentsToRaw($stray);
 		$this->_jumbfBoxes = $boxes;
 		$this->_boxParts = $count - count($this->_segments);
@@ -3020,7 +3437,6 @@ class JPEGImage extends ImageFile
 		}
 		$skip = strlen(self::XMP_EXTENSION_IDENTIFIER);
 		$parts = [];
-		$merged = [];
 		$total = null;
 		foreach ($places as $place) {
 			$head = $this->payloadPart($this->_segments[$place], $skip, 40);
@@ -3028,28 +3444,115 @@ class JPEGImage extends ImageFile
 				continue;
 			}
 			['total' => $total, 'offset' => $offset] = unpack('Ntotal/Noffset', substr($head, 32, 8));
-			if (!isset($parts[$offset])) {   // a second chunk at an offset is no part of the packet
-				$parts[$offset] = $place;
+			$parts[] = [$offset, $place];
+		}
+		// In the order of their offsets, a second chunk at an offset being no part of the
+		// packet; found beside the first, and not in a table keyed by the offsets, whose
+		// slots offsets sixty-five thousand apart shared.
+		$parts = static::sortList($parts);
+		$merged = [];
+		$text = '';   // joined out of the bytes of the file, and let go below once it has been read
+		foreach ($parts as $at => [$offset, $place]) {
+			if ($at === 0 || $parts[$at - 1][0] !== $offset) {
 				$merged[$place] = true;
+				$text .= $this->payloadPart($this->_segments[$place], $skip + 40);
 			}
 		}
-		ksort($parts);
-		// Joined out of the bytes of the file, and let go below once it has been read.
-		$text = '';
-		foreach ($parts as $place) {
-			$text .= $this->payloadPart($this->_segments[$place], $skip + 40);
-		}
+		unset($parts);
 		$extended = strlen($text) === $total ? static::XmpClass::parse($text, $this->getHeldSize()) : false;
 		if ($extended === false) {
 			return [];
 		}
 		$this->_extendedXmpDigestMatches = strtoupper(md5($text)) === strtoupper($wanted);
 		unset($text);
+		// What the two hold that the merged packet does not, the segments written as they
+		// were read still hold: told by the properties of the two against those of the
+		// one, the name of the extension among them, and by what the extension holds that
+		// is no property and that the merge does not carry, whatever a scrub would remove
+		// it under.  A property of no known purpose, and markup inside a description the
+		// merge carries, are merged like any other, and the packet reports them.
+		$before = self::countXmpProperties($main) + self::countXmpProperties($extended) - 1;
+		$loose = $extended->countMarkupLostByMerge($main) > 0;
 		$main->merge($extended);
 		$main->removeProperty(XMP::NS_NOTE, 'HasExtendedXMP');
+		$this->_extendedXmpExcess = $loose || $before > self::countXmpProperties($main);
 		$this->setXmpText($main->toPacketText());
 		$this->_extendedXmpInHand = true;
 		return $merged;
+	}
+
+	/**
+	 * Sorts what a file numbers or names -- the fragments of a JUMBF box, the parts of an
+	 * extended packet -- as a list.  Kept in a table keyed by those numbers or names, the
+	 * keys a file chooses can all fall to one slot of PHP's hash table, and storing them
+	 * costs the square of their count: 26,000 segments took a second and a half to open.
+	 * A list costs what any numbers do.
+	 * @param array<int, mixed> $list The list.
+	 * @param int $flags The flags of {@see sort()}.
+	 * @return array<int, mixed> The list, sorted.
+	 */
+	protected static function sortList(array $list, int $flags = SORT_REGULAR): array
+	{
+		sort($list, $flags);
+		return $list;
+	}
+
+	/**
+	 * Counts the properties of a packet: the children of its descriptions and their
+	 * attributes but for those of RDF itself, a field of a structure among them.
+	 * @param XMP $xmp The packet.
+	 * @return int How many.
+	 */
+	private static function countXmpProperties(XMP $xmp): int
+	{
+		$count = 0;
+		foreach (self::xmpElements($xmp) as $element) {
+			if ($element->namespaceURI !== XMP::NS_RDF || $element->localName !== 'Description') {
+				continue;
+			}
+			foreach ($element->attributes as $attribute) {
+				$count += $attribute->namespaceURI !== null && $attribute->namespaceURI !== XMP::NS_RDF ? 1 : 0;
+			}
+			foreach ($element->childNodes as $child) {
+				$count += $child instanceof \DOMElement ? 1 : 0;
+			}
+		}
+		return $count;
+	}
+
+	/**
+	 * Finds the children of an element that are an element of RDF of the given name.
+	 * @param \DOMElement $element The element.
+	 * @param string $name The local name.
+	 * @return \Generator<int, \DOMElement> The children.
+	 */
+	private static function childElements(\DOMElement $element, string $name): \Generator
+	{
+		foreach ($element->childNodes as $child) {
+			if ($child instanceof \DOMElement && $child->namespaceURI === XMP::NS_RDF && $child->localName === $name) {
+				yield $child;
+			}
+		}
+	}
+
+	/**
+	 * Goes through the elements of a packet, each once, by their children: a list of
+	 * them by name is walked from its start for each element it hands out.
+	 * @param \DOMElement|XMP $from The packet, or the element whose own are wanted.
+	 * @return \Generator<int, \DOMElement> The elements, the first given first.
+	 */
+	private static function xmpElements(XMP|\DOMElement $from): \Generator
+	{
+		$pending = [$from instanceof XMP ? $from->getDom()->documentElement : $from];
+		while ($pending !== []) {
+			$element = array_pop($pending);
+			if ($element instanceof \DOMElement) {
+				yield $element;
+				foreach ($element->childNodes as $child) {
+					$pending[] = $child;
+				}
+			}
+		}
 	}
 
 	/**
@@ -3198,6 +3701,24 @@ class JPEGImage extends ImageFile
 		return self::PS25_SIGNATURE . substr($payload, $at === false ? $start : $at);
 	}
 
+	/**
+	 * Tells how much of an APP13 segment of the older form ({@see isIptc()}) its record
+	 * set is read from: the signature, the resource that holds the set -- found as
+	 * {@see Photoshop8BIM::iptcDecode()} finds it -- and the pad byte that makes its data
+	 * an even length.  What the segment holds after that no reader looks at.
+	 * @param string $payload The APP13 segment payload, which is of the older form.
+	 * @return int The length, which is the payload's where the resource runs past it.
+	 */
+	protected static function olderFormLength(string $payload): int
+	{
+		$older = static::olderForm($payload);
+		$at = (int) strpos($older, pack('n', Photoshop8BIM::IPTCData));
+		$at = (int) strpos($older, "\0", $at + 2) + 1;
+		$at += $at & 1;
+		$length = (int) unpack('N', $older, $at)[1];
+		return min(strlen($payload), strlen($payload) - strlen($older) + $at + 4 + $length + ($length & 1));
+	}
+
 	//
 	// ─── Writing ─────────────────────────────────────────────────────────────
 	//
@@ -3271,17 +3792,40 @@ class JPEGImage extends ImageFile
 		$emitted = [];
 		$asRead = [];
 		$index = null;
+		$indexPayload = '';
+		$fill = null;
+		$bare = self::pieceLength($pieces[1]) === 0;   // nothing written after the start of the image yet
+		$held = [];
 		foreach ($this->getSegmentsDirect() as $segment) {
 			if ($index === null && $this->_mpOrigin !== null && $this->isMultiPictureIndex($segment)) {
-				$index = count($pieces);
+				$index = count($pieces);   // where its piece goes: stray bytes held back come after it
+				$indexPayload = $segment['payload'];
 			}
-			$pieces[] = $this->segmentPiece($segment, $emitted, $asRead);
+			$piece = $this->segmentPiece($segment, $emitted, $asRead);
+			if ($fill !== null && self::pieceLength($piece) === 0) {
+				$pieces[$fill] = '';   // the fill bytes go with a segment that is not written
+			}
+			if ($bare && $segment['kind'] === 'gap' && ($segment['read'][0] ?? 0) !== 2) {
+				// Stray bytes the segments before them no longer stand ahead of: right after
+				// the start of the image, they hide the file from every reader that knows a
+				// JPEG by a marker there.  They wait for the next segment.
+				$held[] = $piece;
+				continue;
+			}
+			$fill = $segment['kind'] === 'fill' ? count($pieces) : null;
+			$pieces[] = $piece;
+			if ($segment['kind'] !== 'fill' && self::pieceLength($piece) > 0) {
+				$bare = false;
+				array_push($pieces, ...$held);
+				$held = [];
+			}
 		}
+		array_push($pieces, ...$held);
 		if ($index !== null) {
 			$lengths = array_map(self::pieceLength(...), $pieces);
 			$head = array_sum($lengths);
 			$header = array_sum(array_slice($lengths, 0, $index)) + 4 + strlen(self::MPF_IDENTIFIER);
-			$payload = $this->getSegmentsDirect()[$index - 2]['payload'];
+			$payload = $indexPayload;
 			$shifted = $this->shiftMultiPictureIndex($payload, $head - $header - $this->_mpOrigin, $head - $this->_mpHeader - $this->_mpOrigin);
 			if ($shifted !== $payload) {
 				$pieces[$index] = $this->segmentBytes(self::APP2, $shifted);
@@ -3304,17 +3848,10 @@ class JPEGImage extends ImageFile
 	private function segmentPiece(array $segment, array &$emitted, array &$asRead): array|string
 	{
 		$kind = $segment['kind'];
-		if (isset($segment['read'])) {
-			[$at, $size] = $segment['read'];
-			$payload = $segment['payload'];
-			$same = match ($kind) {
-				'raw' => $size === strlen($payload) + 4 && $this->_read[$at + 1] === chr($segment['marker']) && substr_compare($this->_read, $payload, $at + 4, $size - 4) === 0,
-				'fill', 'gap' => $size === strlen($payload) && substr_compare($this->_read, $payload, $at, $size) === 0,
-				default => $asRead[$kind] ??= $this->isAsRead($kind),
-			};
-			if ($same) {
-				return $segment['read'];
-			}
+		// A record that says where it was read is held there: the list is kept to that
+		// ({@see withPlacesThatHold()}), and a change to what it holds is made in a new list.
+		if (isset($segment['read']) && (in_array($kind, ['raw', 'fill', 'gap'], true) || ($asRead[$kind] ??= $this->isAsRead($kind)))) {
+			return $segment['read'];
 		}
 		return $this->composeSegment($segment, $emitted);
 	}
@@ -3523,14 +4060,23 @@ class JPEGImage extends ImageFile
 	/**
 	 * Emits the JUMBF boxes as APP11 segments, splitting a box that outgrows one
 	 * segment into sequence-numbered fragments.  Each fragment repeats the length and the
-	 * type of the box, with the eight-byte length where the box has one.
+	 * type of the box, with the eight-byte length where the box has one.  The boxes are
+	 * numbered from one, passing over the numbers of the APP11 segments that are written
+	 * as they were read ({@see takenJumbfNumbers()}): a box under one of those read back
+	 * with them as one box, which is none, and was lost.
+	 * @throws \RuntimeException When the boxes are more than the numbers left for them.
 	 * @return string The concatenated APP11 segments (empty when there are no boxes).
 	 */
 	protected function composeJumbf(): string
 	{
-		self::assertJumbfCount(count($this->_jumbfBoxes));
+		$taken = $this->takenJumbfNumbers();
+		self::assertJumbfCount(count($this->_jumbfBoxes) + count($taken));
 		$out = '';
-		foreach ($this->_jumbfBoxes as $index => $box) {
+		$number = 0;
+		foreach ($this->_jumbfBoxes as $box) {
+			do {
+				$number++;
+			} while (isset($taken[$number]));
 			$bytes = $box->toBinary();
 			$head = str_starts_with($bytes, "\0\0\0\1") ? 16 : 8;
 			$payload = substr($bytes, $head);
@@ -3538,11 +4084,29 @@ class JPEGImage extends ImageFile
 			foreach ($fragments as $sequence => $fragment) {
 				$out .= $this->segmentBytes(
 					self::APP11,
-					self::JUMBF_IDENTIFIER . pack('n', $index + 1) . pack('N', $sequence + 1) . substr($bytes, 0, $head) . $fragment,
+					self::JUMBF_IDENTIFIER . pack('n', $number) . pack('N', $sequence + 1) . substr($bytes, 0, $head) . $fragment,
 				);
 			}
 		}
 		return $out;
+	}
+
+	/**
+	 * Finds the box numbers the APP11 segments of the file that are not read as boxes go
+	 * by -- the layers of JPEG XT, and the fragments of boxes that did not reassemble --
+	 * which stay in the file as they are.
+	 * @return array<int, true> The numbers, from one up.
+	 */
+	private function takenJumbfNumbers(): array
+	{
+		$taken = [];
+		foreach ($this->getSegmentsDirect() as $segment) {
+			if ($segment['kind'] === 'raw' && $segment['marker'] === self::APP11 && strlen($segment['payload']) >= 4 && str_starts_with($segment['payload'], self::JUMBF_IDENTIFIER)) {
+				$taken[(int) unpack('n', $segment['payload'], 2)[1]] = true;
+			}
+		}
+		unset($taken[0]);
+		return $taken;
 	}
 
 	//
@@ -3557,7 +4121,8 @@ class JPEGImage extends ImageFile
 	 */
 	protected function isMultiPictureIndex(array $segment): bool
 	{
-		return $segment['marker'] === self::APP2 && $segment['kind'] === 'raw' && str_starts_with($segment['payload'], self::MPF_IDENTIFIER);
+		return $segment['marker'] === self::APP2 && $segment['kind'] === 'raw' && str_starts_with($segment['payload'], self::MPF_IDENTIFIER)
+			&& !$this->isMultiPictureAttributes($segment);
 	}
 
 	/**
@@ -3574,6 +4139,20 @@ class JPEGImage extends ImageFile
 	 *   that reads.
 	 */
 	protected function readMultiPictureIndex(string $payload): ?array
+	{
+		$index = $this->readMultiPictureDirectories($payload);
+		return $index === null || $index['entries'] === [] ? null : $index;
+	}
+
+	/**
+	 * Reads the directories of an APP2 `MPF` segment, as {@see readMultiPictureIndex()}
+	 * reads an index, whether or not they hold a table of entries.
+	 * @param string $payload The payload of the segment.
+	 * @return ?array{big: bool, table: int, entries: array<int, array{0: int, 1: int, 2: int}>, directories: array<int, array{0: int, 1: int}>, fields: array<int, array{0: int, 1: int, 2: int, 3: int, 4: int}>}
+	 *   As that method gives it, with no entries where the first directory holds no
+	 *   table; null where the payload holds no header, or the table it holds does not read.
+	 */
+	protected function readMultiPictureDirectories(string $payload): ?array
 	{
 		$base = strlen(self::MPF_IDENTIFIER);
 		$header = substr($payload, $base, 4);
@@ -3614,7 +4193,33 @@ class JPEGImage extends ImageFile
 			}
 			return $index;
 		}
-		return null;
+		return $index['directories'] === [] ? null : $index;
+	}
+
+	/**
+	 * Tells whether an APP2 `MPF` segment is the attribute directory of an image after the
+	 * first of a Multi-Picture file: a first directory that holds none of the fields of an
+	 * index and some that say what the image is -- its number, where it was taken from in
+	 * a panorama or a stereo pair (CIPA DC-007, 5.2.4).  It is no index and lists no
+	 * images: it describes the picture, and is kept, cleaned of what its standard does not
+	 * define.  Read as an index that does not read, it went with the trailing data.
+	 * @param array{marker: int, kind: string, payload: string} $segment The segment.
+	 * @return bool Whether it is one.
+	 */
+	protected function isMultiPictureAttributes(array $segment): bool
+	{
+		if ($segment['marker'] !== self::APP2 || $segment['kind'] !== 'raw' || !str_starts_with($segment['payload'], self::MPF_IDENTIFIER)) {
+			return false;
+		}
+		$directories = $this->readMultiPictureDirectories($segment['payload']);
+		$attributes = false;
+		foreach ($directories['fields'] ?? [] as [, $tag, , , $which]) {
+			if ($which === 0 && $tag > 0xB000 && $tag < 0xB100) {
+				return false;   // a field of an index
+			}
+			$attributes = $attributes || ($which === 0 && $tag > 0xB100 && isset(self::MultiPictureTags[$tag]));
+		}
+		return $attributes;
 	}
 
 	/**
@@ -3664,7 +4269,8 @@ class JPEGImage extends ImageFile
 	 * time, and read again by whatever then wants it ({@see readMultiPictureImage()}), so
 	 * that a file of many is never held twice.  One longer than may be read whole, in a
 	 * file that was opened lazily, is no image this class can read.  What was found is
-	 * kept until the segments or the scan change.
+	 * kept until the segments or the scan change, and which images read as JPEGs until
+	 * the scan changes.
 	 * @return ?array{segment: int, index: array{big: bool, table: int, entries: array<int, array{0: int, 1: int, 2: int}>, directories: array<int, array{0: int, 1: int}>, fields: array<int, array{0: int, 1: int, 2: int, 3: int, 4: int}>}, images: array<int, array{0: int, 1: int}>}
 	 *   The place of the index among the segments, the index, and for each further image,
 	 *   by its number in the index: where it begins in the scan and its length.  Null when
@@ -3703,13 +4309,17 @@ class JPEGImage extends ImageFile
 			}
 			$end = $start + $length;
 		}
-		foreach ($places as [$start, $length]) {
+		// Each is read to see that it is one, once for a scan: a removal from the first
+		// image changes the segments and not the further images, which every removal had
+		// read again -- a file of a few images and many findings took most of a minute.
+		foreach ($this->_imagesRead === $places ? [] : $places as [$start, $length]) {
 			try {
 				$this->readMultiPictureImage($start, $length);
 			} catch (\UnexpectedValueException $e) {
 				return null;
 			}
 		}
+		$this->_imagesRead = $places;
 		return $places === [] ? null : ['segment' => $place, 'index' => $index, 'images' => $places];
 	}
 
@@ -3750,6 +4360,7 @@ class JPEGImage extends ImageFile
 		$position = $at;
 		$pieces = $this->sliceScan(0, $at);
 		$index = $found['index'];
+		$lengths = [];
 		foreach ($images as $image => [$start, $length]) {
 			if ($between) {
 				array_push($pieces, ...$this->sliceScan($at, $start - $at));
@@ -3760,6 +4371,7 @@ class JPEGImage extends ImageFile
 				continue;
 			}
 			$size = strlen($bytes[$image] ?? '') ?: $length;
+			$lengths[] = [$length, $size];
 			array_push($pieces, ...(isset($bytes[$image]) ? [$bytes[$image]] : $this->sliceScan($start, $length)));
 			$index['entries'][$image] = [$size, $position + $this->_mpOrigin, $index['entries'][$image][2]];
 			$position += $size;
@@ -3770,13 +4382,60 @@ class JPEGImage extends ImageFile
 		$this->setScanPieces($pieces);   // refused before anything is changed, where it would hold too much
 		$segments = $this->getSegmentsDirect();
 		if (count($drop) === count($images)) {
-			unset($segments[$found['segment']]);
+			$segments = self::withoutSegments($segments, [$found['segment']]);
 			$this->_mpOrigin = null;
 		} else {
 			$payload = $this->writeMultiPictureIndex($segments[$found['segment']]['payload'], $index);
 			$segments[$found['segment']]['payload'] = $drop === [] ? $payload : $this->dropMultiPictureEntries($payload, $index, $drop);
 		}
 		$this->setSegmentsDirect(array_values($segments));
+		if ($drop === []) {
+			$this->correctContainerLengths($lengths);
+		}
+	}
+
+	/**
+	 * Makes the directory of an Ultra HDR picture or a motion photo say how long each
+	 * further image now is (`Container:Directory`, whose entries after the first are the
+	 * files after the picture, in order, each with its `Item:Length`).  An entry is
+	 * corrected only where it stated the length the image had: one that said something
+	 * else was not saying this.
+	 * @param array<int, array{0: int, 1: int}> $lengths The length each further image had
+	 *   and has, in the order they lie.
+	 */
+	private function correctContainerLengths(array $lengths): void
+	{
+		$xmp = in_array(true, array_map(static fn (array $pair): bool => $pair[0] !== $pair[1], $lengths), true) ? $this->readXmp() : null;
+		if ($xmp === null) {
+			return;
+		}
+		$changed = false;
+		foreach (self::xmpElements($xmp) as $directory) {
+			if ($directory->namespaceURI !== XMP::NS_GCONTAINER || $directory->localName !== 'Directory') {
+				continue;
+			}
+			// Its list, and in the list each entry: the first is the picture itself.
+			$number = 0;
+			foreach (self::childElements($directory, 'Seq') as $list) {
+				foreach (self::childElements($list, 'li') as $entry) {
+					[$was, $is] = $number === 0 ? [0, 0] : $lengths[$number - 1] ?? [0, 0];
+					$number++;
+					$fields = [];
+					foreach (self::xmpElements($entry) as $element) {
+						$fields[] = $element->namespaceURI === XMP::NS_GITEM && $element->localName === 'Length' ? $element : null;
+						$fields[] = $element->getAttributeNodeNS(XMP::NS_GITEM, 'Length') ?: null;
+					}
+					$fields = array_values(array_filter($fields));
+					if ($was !== $is && count($fields) === 1 && trim((string) $fields[0]->nodeValue) === (string) $was) {
+						$fields[0]->nodeValue = (string) $is;
+						$changed = true;
+					}
+				}
+			}
+		}
+		if ($changed) {
+			$this->setXmpText($xmp->toPacketText());
+		}
 	}
 
 	/**
@@ -3830,7 +4489,14 @@ class JPEGImage extends ImageFile
 	 * picture that outlives a crop of it, and goes with {@see PrivacyCategory::Thumbnail}.
 	 * Every other is cleaned as the JPEG it is, one at a time, and written back where it
 	 * lay: a stereo pair or a gain map stays, without its metadata.
+	 *
+	 * Where the scan was left in its source, what the cleaned images hold is counted
+	 * against the {@see getMaxFileSize() file ceiling} as each is made, with the bytes the
+	 * scan already holds: the images are written back together, and gathered first, all of
+	 * them were held before the ceiling was asked -- a memory error no caller can catch.
 	 * @param int $types The {@see PrivacyCategory} flags to remove.
+	 * @throws \UnexpectedValueException When the cleaned images held beside a scan left in
+	 *   its source are over the file ceiling; the file is left as it was.
 	 * @return int What was removed: one for an image that went, and from the others what
 	 *   each image counts.
 	 */
@@ -3840,6 +4506,11 @@ class JPEGImage extends ImageFile
 		$removed = 0;
 		$bytes = [];
 		$drop = [];
+		$deferred = self::deferredIn($this->_scan) > 0;
+		$held = 0;
+		foreach ($deferred ? $this->_scan : [] as $piece) {
+			$held += is_string($piece) ? strlen($piece) : 0;
+		}
 		foreach ($found['images'] ?? [] as $image => [$start, $length]) {
 			if (($types & PrivacyCategory::Thumbnail) && ($found['index']['entries'][$image][2] & self::MpTypeClassMask) === self::MpTypeLargeThumbnail) {
 				$drop[$image] = true;
@@ -3850,7 +4521,12 @@ class JPEGImage extends ImageFile
 			$picture->setClearProfileHeader($this->getClearProfileHeader());
 			$count = $picture->clearPrivateData($types);
 			if ($count > 0) {
-				$bytes[$image] = $picture->toBinary();
+				$cleaned = $picture->toBinary();
+				$held += strlen($cleaned);
+				if ($deferred) {
+					self::assertHeldSize($held);
+				}
+				$bytes[$image] = $cleaned;
 				$removed += $count;
 			}
 		}
@@ -3930,16 +4606,51 @@ class JPEGImage extends ImageFile
 	 */
 	protected function cleanMultiPictureIndex(string $what): int
 	{
-		$found = $this->findMultiPictureImages();
-		if ($found === null) {
-			return 0;
-		}
 		$segments = $this->getSegmentsDirect();
-		$payload = $segments[$found['segment']]['payload'];
-		$index = $found['index'];
+		$count = 0;
+		foreach ($this->multiPictureDirectories() as $place => $index) {
+			$clean = $this->cleanMultiPictureDirectory($segments[$place]['payload'], $index, $what, $count);
+			$segments[$place]['payload'] = $clean ?? $segments[$place]['payload'];
+		}
+		if ($count > 0) {
+			$this->setSegmentsDirect($segments);
+		}
+		return $count;
+	}
+
+	/**
+	 * Finds the Multi-Picture directories that are read field by field: the index whose
+	 * images are read ({@see findMultiPictureImages()}), and the attribute directories
+	 * of an image after the first ({@see isMultiPictureAttributes()}).
+	 * @return array<int, array<string, mixed>> Each as {@see readMultiPictureIndex()}
+	 *   reads it, by its place among the segments.
+	 */
+	private function multiPictureDirectories(): array
+	{
+		$found = $this->findMultiPictureImages();
+		$directories = $found === null ? [] : [$found['segment'] => $found['index']];
+		foreach ($this->getSegmentsDirect() as $place => $segment) {
+			if ($this->isMultiPictureAttributes($segment)) {
+				$directories[$place] = $this->readMultiPictureDirectories($segment['payload']);
+			}
+		}
+		return $directories;
+	}
+
+	/**
+	 * Cleans one Multi-Picture directory, as {@see cleanMultiPictureIndex()} cleans them.
+	 * @param string $payload The payload of its segment.
+	 * @param array<string, mixed> $index The directory, as read.
+	 * @param string $what What is removed.
+	 * @param int &$count How many fields, or runs of bytes, were removed, to which this
+	 *   adds its own.
+	 * @return ?string The payload, or null where nothing was removed from it.
+	 */
+	private function cleanMultiPictureDirectory(string $payload, array $index, string $what, int &$count): ?string
+	{
 		$clean = $payload;
 		$fields = $what === 'bytes' ? [] : $this->sortMultiPictureFields($payload, $index)[$what];
-		$count = count($fields);
+		$removed = count($fields);
 		$kept = $this->unownedIndexRuns($payload, $index);
 		// What no field owns once the fields are gone is zeroed -- and what none owned
 		// before is another matter, and is put back unless it is what was asked for.
@@ -3950,7 +4661,7 @@ class JPEGImage extends ImageFile
 			if ($what !== 'bytes') {
 				$clean = substr_replace($clean, substr($payload, $at, $length), $at, $length);
 			} elseif (trim(substr($payload, $at, $length), "\0") !== '') {
-				$count++;
+				$removed++;
 			}
 		}
 		foreach ($fields === [] ? [] : $index['directories'] as $which => [$directory, $held]) {
@@ -3962,40 +4673,38 @@ class JPEGImage extends ImageFile
 			$block = pack($index['big'] ? 'n' : 'v', intdiv(strlen($block), 12)) . $block . substr($payload, $directory + 2 + 12 * $held, 4);
 			$clean = substr_replace($clean, str_pad($block, $extent, "\0"), $directory, $extent);
 		}
-		if ($count > 0) {
-			$segments[$found['segment']]['payload'] = $clean;
-			$this->setSegmentsDirect($segments);
-		}
-		return $count;
+		$count += $removed;
+		return $removed > 0 ? $clean : null;
 	}
 
 	/**
-	 * Finds what the index of a Multi-Picture file holds that its standard does not
-	 * define, where the index is one whose images are read: fields of no known purpose,
-	 * and bytes no field owns.  An index is a small file of its own, and a scrub that
-	 * kept it whole for its entries kept whatever else was written into it.
-	 * @param ?array<string, mixed> $pictures What {@see findMultiPictureImages()} found.
+	 * Finds what the Multi-Picture directories hold that their standard does not define,
+	 * where the index is one whose images are read, and in the attribute directory of an
+	 * image after the first: fields of no known purpose, and bytes no field owns.  An index
+	 * is a small file of its own, and a scrub that kept it whole for its entries kept
+	 * whatever else was written into it.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> In the form
 	 *   {@see findUnreadData()} gives.
 	 */
-	protected function findUnreadIndexData(?array $pictures): array
+	protected function findUnreadIndexData(): array
 	{
-		if ($pictures === null) {
-			return [];
-		}
 		$found = [];
-		$payload = $this->getSegmentsDirect()[$pictures['segment']]['payload'];
-		$fields = count($this->sortMultiPictureFields($payload, $pictures['index'])['fields']);
+		$fields = 0;
+		$bytes = 0;
+		$segments = $this->getSegmentsDirect();
+		foreach ($this->multiPictureDirectories() as $place => $index) {
+			$payload = $segments[$place]['payload'];
+			$fields += count($this->sortMultiPictureFields($payload, $index)['fields']);
+			foreach ($this->unownedIndexRuns($payload, $index) as [$at, $length]) {
+				$bytes += trim(substr($payload, $at, $length), "\0") === '' ? 0 : $length;
+			}
+		}
 		if ($fields > 0) {
 			$found[self::UnreadIndexFields] = [
 				PrivacyCategory::UnknownBlock,
 				sprintf('%d that the standard does not define, or that are longer than it defines them', $fields),
 				fn () => $this->cleanMultiPictureIndex('fields'),
 			];
-		}
-		$bytes = 0;
-		foreach ($this->unownedIndexRuns($payload, $pictures['index']) as [$at, $length]) {
-			$bytes += trim(substr($payload, $at, $length), "\0") === '' ? 0 : $length;
 		}
 		if ($bytes > 0) {
 			$found[self::UnreadIndexBytes] = [
@@ -4022,21 +4731,23 @@ class JPEGImage extends ImageFile
 	 */
 	public function getUnreadData(int $types = PrivacyCategory::Unread): array
 	{
-		$unread = parent::getUnreadData($types);
-		$boxes = $this->getJumbfBoxes();
-		if (($types & PrivacyCategory::UnreadCarrier) && $boxes !== []) {
-			$bytes = 0;
-			foreach ($boxes as $box) {
-				$bytes += array_sum(array_map(strlen(...), $box->toParts()));
+		return $this->holdInPass(function () use ($types): array {
+			$unread = parent::getUnreadData($types);
+			$boxes = $this->getJumbfBoxes();
+			if (($types & PrivacyCategory::UnreadCarrier) && $boxes !== []) {
+				$bytes = 0;
+				foreach ($boxes as $box) {
+					$bytes += array_sum(array_map(strlen(...), $box->toParts()));
+				}
+				$unread['JUMBF boxes'] = self::describeUnread(count($boxes), 'box', $bytes, 'a record of how the file was made and whatever it embeds, which no category reaches into: removed whole, and with PrivacyCategory::ContentCredentials alone');
 			}
-			$unread['JUMBF boxes'] = self::describeUnread(count($boxes), 'box', $bytes, 'a record of how the file was made and whatever it embeds, which no category reaches into: removed whole, and with PrivacyCategory::ContentCredentials alone');
-		}
-		foreach ($this->findMultiPictureImages()['images'] ?? [] as $image => [$start, $length]) {
-			foreach ($this->readMultiPictureImage($start, $length)->getUnreadData($types) as $name => $what) {
-				$unread[sprintf('image %d: %s', $image + 1, $name)] = $what;
+			foreach ($this->findMultiPictureImages()['images'] ?? [] as $image => [$start, $length]) {
+				foreach ($this->readMultiPictureImage($start, $length)->getUnreadData($types) as $name => $what) {
+					$unread[sprintf('image %d: %s', $image + 1, $name)] = $what;
+				}
 			}
-		}
-		return $unread;
+			return $unread;
+		});
 	}
 
 	/**

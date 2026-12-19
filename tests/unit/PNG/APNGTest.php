@@ -172,9 +172,9 @@ class APNGTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $base);
 
 		$a = new APNGFrame();
-		$a->setWidth(4);
-		$a->setHeight(4);
-		$a->setData($this->frameData($this->solid(10, 20, 30, 4, 4)));
+		$a->setWidth(10);
+		$a->setHeight(6);
+		$a->setData($this->frameData($this->solid(10, 20, 30, 10, 6)));
 		$b = new APNGFrame();
 		$b->setWidth(4);
 		$b->setHeight(4);
@@ -187,6 +187,36 @@ class APNGTest extends PHPUnit\Framework\TestCase
 		self::assertSame(6, $png->getHeight());   // 2 + 4
 		$round = PNGImage::fromString($png->toBinary());
 		self::assertSame([6, 2], [$round->getApngFrames()[1]->getXOffset(), $round->getApngFrames()[1]->getYOffset()]);
+	}
+
+	public function testTheFirstFrameIsTheWholeCanvas()
+	{
+		// The first frame is the default image, whose data a decoder reads at the size of
+		// the header: a later frame that reaches past it, or a first frame set off its
+		// corner, would leave a file whose picture does not decode.
+		$png = PNGImage::fromImage($this->solid(10, 20, 30, 4, 4));
+		$bytes = $png->toBinary();
+		$frame = static function (int $width, int $height, int $x, int $y, string $data): APNGFrame {
+			$frame = new APNGFrame();
+			$frame->setWidth($width);
+			$frame->setHeight($height);
+			$frame->setXOffset($x);
+			$frame->setYOffset($y);
+			$frame->setData($data);
+			return $frame;
+		};
+		$small = $this->frameData($this->solid(30, 20, 10, 4, 4));
+		$refused = 0;
+		foreach ([[$frame(4, 4, 0, 0, $small), $frame(4, 4, 6, 2, $small)], [$frame(4, 4, 1, 0, $small)]] as $frames) {
+			try {
+				$png->setApngFrames($frames, 0);
+			} catch (\InvalidArgumentException) {
+				$refused++;
+			}
+		}
+		self::assertSame(2, $refused);
+		self::assertSame($bytes, $png->toBinary(), 'nothing is changed');
+		self::assertInstanceOf(\GdImage::class, $png->getImage());
 	}
 
 	/** A two-color palette image: blue on the left half, red (transparent) on the right. */
@@ -223,6 +253,60 @@ class APNGTest extends PHPUnit\Framework\TestCase
 		$rgb = ImageGraphics::rgbPixels($image);
 		self::assertSame([20, 30, 240], array_map('ord', str_split(substr($rgb, 0, 3))));
 		self::assertSame([250, 40, 40], array_map('ord', str_split(substr($rgb, -3))));
+	}
+
+	public function testAFrameIsEncodedInTheFormOfTheFile()
+	{
+		// Every frame is decoded by the one header, palette and transparency of the file: a
+		// frame of other colors was taken, and read as palette indexes, or without its alpha.
+		ob_start();
+		imagepng($this->paletted());
+		$paletted = PNGImage::fromString((string) ob_get_clean());
+		$truecolor = PNGImage::fromApngImages([$this->solid(1, 2, 3)], 0.1, 0);
+		$alpha = $this->solid(1, 2, 3);
+		imagesavealpha($alpha, true);
+		imagealphablending($alpha, false);
+		imagesetpixel($alpha, 0, 0, imagecolorallocatealpha($alpha, 1, 2, 3, 64));
+		$refused = 0;
+		foreach ([[$paletted, $this->solid(1, 2, 3)], [$truecolor, $this->paletted()], [$truecolor, $alpha]] as [$png, $image]) {
+			$bytes = $png->toBinary();
+			try {
+				$png->addApngFrame($image, 0.1);
+			} catch (\InvalidArgumentException) {
+				$refused++;
+			}
+			self::assertSame($bytes, $png->toBinary(), 'nothing is changed');
+		}
+		self::assertSame(3, $refused);
+		// One in the file's form is taken.
+		$truecolor->addApngFrame($this->solid(4, 5, 6), 0.1);
+		self::assertSame(2, $truecolor->getFrameCount());
+		// The suggested palette and the transparent color of a truecolor file are not what
+		// its frames' samples are decoded by, and a truecolor frame is taken beside either.
+		foreach ([[PNGChunkType::Palette, str_repeat("\1\2\3", 4)], [PNGChunkType::Transparency, "\0\1\0\2\0\3"]] as [$type, $data]) {
+			$file = PNGImage::fromApngImages([$this->solid(1, 2, 3)], 0.1, 0);
+			$file->addChunk(new ImageChunk($type, strlen($data), 0, $data));
+			$file->addApngFrame($this->solid(4, 5, 6), 0.1);
+			$read = PNGImage::fromString($file->toBinary());
+			self::assertSame(2, $read->getFrameCount());
+			self::assertNotFalse($read->getApngFrameImage(1));
+		}
+		// What differs is said once, and a palette that is not the file's is said to be.
+		try {
+			$paletted->addApngFrame($this->solid(1, 2, 3), 0.1);
+			self::fail('A truecolor frame was taken into a palette file.');
+		} catch (\InvalidArgumentException $e) {
+			self::assertStringContainsString("color type is 2, the animation's 3", $e->getMessage());
+			self::assertStringNotContainsString('palette', strstr($e->getMessage(), 'Every', true));
+		}
+		$other = $this->paletted();
+		imagecolorset($other, 1, 0, 0, 0);
+		try {
+			$paletted->addApngFrame($other, 0.1);
+			self::fail('A frame of another palette was taken.');
+		} catch (\InvalidArgumentException $e) {
+			self::assertStringContainsString("palette is not the animation's", $e->getMessage());
+		}
 	}
 
 	public function testFramesAreAppendedWhenTheEndMarkerIsMissing()
