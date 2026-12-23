@@ -871,6 +871,162 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 		});
 	}
 
+	public function testTheFileALazyReadLeavesItsDataInIsToldByAnyNameItIsOpenedBy()
+	{
+		// A file was told only by a handle PHP calls a plain one: opened as a descriptor,
+		// behind a filter, or by a path that leads nowhere once the process has changed
+		// its directory, it was written over while its picture data was still read from it.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			$source = fopen($path, 'r+b');
+			$work = getcwd();
+			chdir($dir);
+			$handles = [];
+			try {
+				$descriptor = null;
+				foreach ((array) @scandir('/dev/fd') as $number) {
+					if (is_numeric($number) && ($stat = @stat("/dev/fd/$number")) !== false && $stat['ino'] === fileinode($path)) {
+						$descriptor = $number;
+					}
+				}
+				$handles = array_filter([
+					'a descriptor' => $descriptor === null ? null : @fopen("php://fd/$descriptor", 'r+b'),
+					'a filter' => fopen('php://filter/write=string.toupper/resource=' . $path, 'r+b'),
+				]);
+				// A PSR-7 stream gives only the address of its own, whatever that leads through.
+				$streams = array_filter([
+					'a stream on a descriptor' => isset($handles['a descriptor']) ? new TFileNamingStream("php://fd/$descriptor", wrapper: 'PHP') : null,
+					'a stream through a filter' => new TFileNamingStream("php://filter/read=string.toupper/resource=$path", wrapper: 'PHP'),
+					'a stream through two' => new TFileNamingStream("php://filter/resource=php://filter/write=string.rot13/resource=file://$path", wrapper: 'PHP'),
+					'a stream through a compressor' => new TFileNamingStream("compress.zlib://$path", wrapper: 'ZLIB'),
+				]);
+				$jpeg = JPEGImage::fromStreamLazy($source);
+				$jpeg->setEXIF($this->sampleExif());
+				$seen = [];
+				foreach ($handles + $streams as $what => $target) {
+					$seen[$what] = $this->refusesTarget($jpeg, $target);
+				}
+				// A source named by a relative path is the file it was when it was read.
+				$named = new TFileNamingStream('picture.jpg', $original);
+				$lazy = JPEGImage::fromStreamLazy($named);
+				chdir((string) $work);
+				$seen['the path of the source'] = $this->refusesTarget($lazy, $source);
+				self::assertSame(array_fill_keys(array_keys($seen), true), $seen);
+				// A stream that names no file, or one that is not there, is on none.
+				$others = [];
+				foreach ([$dir . '/none.jpg' => 'plainfile', 'php://filter/resource=' . $dir . '/none.jpg' => 'PHP', 'php://filter/resource=http://localhost/picture.jpg' => 'PHP', 'php://fd/1000000' => 'PHP', 'php://stdin' => 'PHP', 'php://memory' => 'PHP'] as $uri => $wrapper) {
+					$others[$uri] = $this->refusesTarget($jpeg, new TFileNamingStream($uri, wrapper: $wrapper));
+				}
+				$others['no address'] = $this->refusesTarget($jpeg, new TFileNamingStream(null));
+				self::assertSame(array_fill_keys(array_keys($others), false), $others);
+				self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)));
+			} finally {
+				chdir((string) $work);
+				array_map(fclose(...), [$source, ...array_values($handles)]);
+			}
+		});
+	}
+
+	private function refusesTarget(JPEGImage $jpeg, mixed $target): bool
+	{
+		try {
+			$jpeg->streamTo($target);
+			return false;
+		} catch (\InvalidArgumentException $e) {
+			return str_contains($e->getMessage(), 'is the source the file was read from lazily');
+		}
+	}
+
+	public function testADirectoryPointedElsewhereSinceItWasLastFollowedIsFollowedAnew()
+	{
+		// PHP remembers where each directory on the way to a file leads, and told to forget
+		// the file alone it still did: a release switched by moving a link was saved into
+		// the release before it.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			mkdir("$dir/old");
+			mkdir("$dir/new");
+			copy($path, "$dir/old/picture.jpg");
+			copy($path, "$dir/new/picture.jpg");
+			symlink("$dir/old", "$dir/current");
+			try {
+				self::assertSame(realpath("$dir/old/picture.jpg"), realpath("$dir/current/picture.jpg"));
+				exec('ln -sfn ' . escapeshellarg("$dir/new") . ' ' . escapeshellarg("$dir/current"), $output, $status);
+				if ($status !== 0) {
+					self::markTestSkipped('no ln to move the link with');
+				}
+				$jpeg = $this->editedJpeg($path);
+				$jpeg->save("$dir/current/picture.jpg");
+				self::assertSame(bin2hex($original), bin2hex((string) file_get_contents("$dir/old/picture.jpg")));
+				self::assertSame(bin2hex($jpeg->toBinary()), bin2hex((string) file_get_contents("$dir/new/picture.jpg")));
+			} finally {
+				@unlink("$dir/current");
+				foreach (['old', 'new'] as $name) {
+					array_map(unlink(...), glob("$dir/$name/{,.}[!.]*", GLOB_BRACE) ?: []);
+					rmdir("$dir/$name");
+				}
+			}
+		});
+	}
+
+	public function testAByteSourceIsAStringOrAStreamReadToItsEnd()
+	{
+		$drain = (new class () {
+			use \Belisoful\Image\StreamIOTrait;
+
+			public function drain(): \Closure
+			{
+				return static::sourceBytes(...);
+			}
+		})->drain();
+		$stream = fopen('php://temp', 'w+b');
+		fwrite($stream, 'source');
+		fseek($stream, 2);
+		self::assertSame(['source', 'urce', ''], [$drain('source'), $drain($stream), $drain($stream)]);
+	}
+
+	public function testAPathOutsideOpenBasedirIsTheDocumentedExceptionUnderAStrictHandler()
+	{
+		// Each question asked of a path open_basedir keeps from the process is answered
+		// with a warning as well, which an application's handler may make an exception of
+		// its own.  The setting cannot be taken back, so it is made in a process of its own.
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$script = "$dir/save.php";
+			$autoload = dirname((string) (new \ReflectionClass(\Composer\Autoload\ClassLoader::class))->getFileName(), 2) . '/autoload.php';
+			file_put_contents($script, '<?php
+				require $argv[1];
+				set_error_handler(static function (int $level, string $message): bool {
+					if (error_reporting() & $level) {
+						throw new \ErrorException($message);
+					}
+					return false;
+				});
+				$file = ' . JPEGImage::class . '::fromFile($argv[2]);
+				$roots = array_map(static fn (string $class): string => dirname((new ReflectionClass($class))->getFileName(), 2), [' . JPEGImage::class . '::class, Composer\Autoload\ClassLoader::class]);
+				ini_set("open_basedir", implode(PATH_SEPARATOR, [dirname($argv[1], 2), ...$roots, dirname($argv[2])]));
+				foreach (array_slice($argv, 3) as $target) {
+					try {
+						$file->save($target);
+						echo "written\n";
+					} catch (Throwable $e) {
+						echo $e::class, "\n";
+					}
+				}
+			');
+			$outside = dirname($dir) . '/outside-' . basename($dir);
+			mkdir($outside);
+			symlink("$outside/target.jpg", "$dir/link.jpg");
+			try {
+				$command = array_map(escapeshellarg(...), [PHP_BINARY, $script, $autoload, $path, "$outside/new.jpg", "$dir/link.jpg", $path]);
+				exec(implode(' ', $command) . ' 2>/dev/null', $output);
+				self::assertSame([\RuntimeException::class, \RuntimeException::class, 'written'], $output);
+				self::assertSame([], array_values(array_diff((array) scandir($outside), ['.', '..'])));
+			} finally {
+				rmdir($outside);
+			}
+		});
+	}
+
 	public function testALazySaveThatFailsLeavesTheOriginalAsItWas()
 	{
 		$this->withSavedFile(function (string $path, string $dir): void {
@@ -954,14 +1110,14 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
  */
 class TFileNamingStream extends TestPsr7Stream
 {
-	public function __construct(private string $path)
+	public function __construct(private ?string $path, string $data = '', private string $wrapper = 'plainfile')
 	{
-		parent::__construct();
+		parent::__construct($data);
 	}
 
 	public function getMetadata(?string $key = null): mixed
 	{
-		$meta = ['wrapper_type' => 'plainfile', 'uri' => $this->path];
+		$meta = ['wrapper_type' => $this->wrapper, 'uri' => $this->path];
 		return $key === null ? $meta : ($meta[$key] ?? null);
 	}
 }

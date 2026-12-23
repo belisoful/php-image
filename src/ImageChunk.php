@@ -47,6 +47,9 @@ class ImageChunk
 	/** @var ?SourceRange The deferred whole-chunk range (length + type + payload + CRC), or null when loaded. */
 	private ?SourceRange $_range = null;
 
+	/** @var ?string The byte that pads an odd payload where it was read as other than zero, '' where there was none, or null for the zero a writer puts there. */
+	private ?string $_pad = null;
+
 	/**
 	 * @param string $type The four-character chunk type.
 	 * @param int $size The payload size in bytes.
@@ -109,6 +112,28 @@ class ImageChunk
 	}
 
 	/**
+	 * Returns what a RIFF file held after the chunk's odd payload, where a byte of zero pads
+	 * it to an even length: null for that zero, and for a chunk that was not read; the byte
+	 * itself where it was another; and '' where there was none and the next chunk, or the
+	 * end, came at once.
+	 * @return ?string The byte, '' for none, or null for the zero that belongs there.
+	 */
+	public function getPad(): ?string
+	{
+		return $this->_pad;
+	}
+
+	/**
+	 * Sets what is written after the chunk's payload where its length is odd
+	 * ({@see getPad()}), so that a file that was only read is written as it was read.
+	 * @param ?string $value The byte, '' for none, or null for the zero that belongs there.
+	 */
+	public function setPad(?string $value): void
+	{
+		$this->_pad = $value === "\0" ? null : $value;
+	}
+
+	/**
 	 * Returns the four-character chunk type.
 	 * @return string The chunk type.
 	 */
@@ -166,11 +191,13 @@ class ImageChunk
 
 	/**
 	 * Sets the payload bytes, updating the recorded size and loading the chunk (a deferred
-	 * range is dropped, since the payload is now held directly).
+	 * range is dropped, since the payload is now held directly).  A payload of another
+	 * length is padded as one is, whatever followed the old one ({@see getPad()}).
 	 * @param string $value The payload.
 	 */
 	public function setData(string $value): void
 	{
+		$this->_pad = strlen($value) === $this->getHeldSize() ? $this->_pad : null;
 		$this->_data = $value;
 		$this->_size = strlen($value);
 		$this->_range = null;

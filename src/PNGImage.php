@@ -14,6 +14,7 @@ use Belisoful\Image\ICC\ICCProfile;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\PNG\APNGFrame;
 use Belisoful\Image\PNG\PNGChunkType;
+use Belisoful\Image\PNG\PNGPaletteScan;
 use Belisoful\Image\Stream\BinaryReader;
 use Belisoful\Image\Stream\SourceRange;
 use Belisoful\Image\Stream\StreamIO;
@@ -58,6 +59,12 @@ class PNGImage extends ImageFile
 	 *   A subclass names its own here to have that created instead.
 	 */
 	public const FrameClass = APNGFrame::class;
+
+	/**
+	 * @var class-string<PNGPaletteScan> The class created to find the colors no pixel uses.
+	 *   A subclass names its own here to have that created instead.
+	 */
+	public const PaletteScanClass = PNGPaletteScan::class;
 
 	/** @var string The 8-byte PNG signature. */
 	public const Signature = "\x89PNG\r\n\x1a\n";
@@ -305,6 +312,16 @@ class PNGImage extends ImageFile
 	 */
 	public const MaxMeasuredImageData = 0x40000000;
 
+	/**
+	 * @var int The work one report or scrub of a file does to find the colors of its
+	 *   palette that no pixel is drawn in, unless {@see setMaxPaletteWork()} says another
+	 *   number: about a byte of filtered row each, and a sixteenth of that for a row whose
+	 *   bytes are the indexes ({@see PNGPaletteScan}).  At the most 0.1 microseconds where
+	 *   that was measured, this many is two seconds at the worst, and a picture that uses
+	 *   its whole palette is done with as soon as each color has been met.
+	 */
+	public const MaxPaletteWork = 1 << 24;
+
 	/** @var ?int The inflation ceiling set at run time, or null for the budget's. */
 	private static ?int $_maxInflatedSize = null;
 
@@ -352,6 +369,9 @@ class PNGImage extends ImageFile
 	/** @var string[] The type of each chunk that was read stating a checksum that was not its own. */
 	private array $_damaged = [];
 
+	/** @var int The bytes held of a file that was read whole; none for one opened lazily. */
+	private int $_held = 0;
+
 	/**
 	 * @var array<int, array<string, mixed>> What has been worked out of a chunk, by the id
 	 *   of its object: whether it decodes, what lies in it beside what it is for, what it
@@ -373,10 +393,14 @@ class PNGImage extends ImageFile
 	private int $_heldValues = 0;
 
 	/**
-	 * @var ?array{0: array<int, mixed>, 1: array{0: array<int, int>, 1: ?string}} Where the
-	 *   image data ends, as it was last measured, with the chunks it was measured from.
+	 * @var ?array{0: array<int, mixed>, 1: array{0: array<int, int>, 1: ?string, 2: array<int, int>, 3: ?string}} Where
+	 *   the image data ends and the colors it does not use, as it was last measured, with
+	 *   the chunks it was measured from.
 	 */
 	private ?array $_measured = null;
+
+	/** @var ?int The work one report or scrub does to find unused colors; null for {@see MaxPaletteWork}. */
+	private ?int $_maxPaletteWork = null;
 
 	/** @var int The bytes of the stream last inflated that were the stream. */
 	private int $_inflateRead = 0;
@@ -396,6 +420,19 @@ class PNGImage extends ImageFile
 	 *   ({@see findFurtherCarriers()}), or null outside a scrub.
 	 */
 	private ?array $_pinned = null;
+
+	/**
+	 * Copies the chunks with the file.  What has been worked out of them is known by the
+	 * chunks it was worked out of, and is worked out again of the copies.
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$this->_chunks = array_map(static fn (ImageChunk $chunk): ImageChunk => clone $chunk, $this->_chunks);
+		$this->_facts = $this->_holding = [];
+		$this->_heldValues = 0;
+		$this->_measured = $this->_pinned = null;
+	}
 
 	/**
 	 * Returns the format name.
@@ -802,6 +839,7 @@ class PNGImage extends ImageFile
 	public function setEXIF(?\Belisoful\Image\Meta\EXIF $exif): void
 	{
 		$chunk = null;
+		$exif = $exif?->toBlock();
 		if ($exif !== null) {
 			$exif->setSignature('');   // the chunk holds no segment signature
 			$chunk = $this->exifChunk($exif->toBinary());
@@ -1058,7 +1096,7 @@ class PNGImage extends ImageFile
 		$slack = 0;
 		for ($at = $length + 1, $end = strlen($text); $at < $end; $at += 0x10000) {
 			$window = substr($text, $at, 0x10000);
-			$slack += strlen((string) preg_replace('/[0-9A-Fa-f\s]+/', '', $window));
+			$slack += strlen((string) preg_replace('/[0-9A-Fa-f\x09-\x0D\x20]+/', '', $window));
 			$hex = $odd . preg_replace('/[^0-9A-Fa-f]+/', '', $window);
 			$odd = strlen($hex) % 2 === 1 ? substr($hex, -1) : '';
 			$bytes .= hex2bin(substr($hex, 0, strlen($hex) - strlen($odd)));
@@ -1738,8 +1776,10 @@ class PNGImage extends ImageFile
 	 * ({@see ImageFile::getUnreadData()}), and image data it could not measure to its end:
 	 * a stream that does not inflate, or one of more picture than
 	 * {@see MaxMeasuredImageData}.  That is reported and not removed, being the picture
-	 * or what is left of one.  Where ext-zlib is not loaded no image data is measured,
-	 * and nothing is said of it.
+	 * or what is left of one.  So are the colors of a palette that no pixel was found
+	 * drawn in, as `colors not judged`, where not every pixel was looked at: the picture
+	 * is more than {@see setMaxPaletteWork()} allows, or its data is not whole.  Where
+	 * ext-zlib is not loaded no image data is measured, and nothing is said of it.
 	 * @param int $types The {@see PrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name, with what it is and its size.
 	 */
@@ -1751,8 +1791,41 @@ class PNGImage extends ImageFile
 		} finally {
 			$this->_asked = null;
 		}
-		$unmeasured = $types & PrivacyCategory::UnknownBlock ? $this->measureImageData()[1] : null;
-		return $unmeasured === null ? $unread : $unread + ['image data not measured' => $unmeasured];
+		[, $unmeasured, $unseen, $unjudged] = $types & PrivacyCategory::UnknownBlock ? $this->measureImageData() : [[], null, [], null];
+		if ($unmeasured !== null) {
+			$unread['image data not measured'] = $unmeasured;
+		}
+		if ($unjudged !== null) {
+			$unread['colors not judged'] = sprintf('%d entr%s of the palette that no pixel was found drawn in, but not every pixel was looked at (%s): kept', count($unseen), count($unseen) === 1 ? 'y' : 'ies', $unjudged);
+		}
+		return $unread;
+	}
+
+	/**
+	 * Returns how much work one report or scrub of the file does to find the colors of its
+	 * palette that no pixel is drawn in ({@see MaxPaletteWork}).
+	 * @return int The work.
+	 */
+	public function getMaxPaletteWork(): int
+	{
+		return $this->_maxPaletteWork ?? static::MaxPaletteWork;
+	}
+
+	/**
+	 * Sets how much work one report or scrub of the file does to find the colors of its
+	 * palette that no pixel is drawn in.  They are told only by going through the rows of
+	 * the picture and of each frame played, so a picture of more than this is not judged:
+	 * the colors not met by then are reported as `colors not judged` and kept.
+	 * @param ?int $value The work, about a byte of picture each: null for
+	 *   {@see MaxPaletteWork}, PHP_INT_MAX for any amount, and zero judges no palette.
+	 * @throws \InvalidArgumentException When the number is under zero.
+	 */
+	public function setMaxPaletteWork(?int $value): void
+	{
+		if ($value !== null && $value < 0) {
+			throw new \InvalidArgumentException(sprintf('The picture looked through for its colors, %d, must be a number of bytes from zero up.', $value));
+		}
+		$this->_maxPaletteWork = $value;
 	}
 
 	/**
@@ -2034,8 +2107,10 @@ class PNGImage extends ImageFile
 	/**
 	 * Finds what a PNG holds that this class does not read: the bytes after its last
 	 * chunk, the chunks {@see classifyChunks()} sorts out as read by nothing, the bytes a
-	 * chunk that is read or kept holds beside what it is defined to, and the image data
-	 * that follows the end of the picture.
+	 * chunk that is read or kept holds beside what it is defined to, the image data that
+	 * follows the end of the picture, and the colors of a palette picture that no pixel is
+	 * drawn in, which are zeroed where they lie: the palette keeps its length, and every
+	 * index its place.
 	 * @return array<string, array{0: int, 1: string, 2: \Closure}> By name: the flag, what
 	 *   it is and how much, and a function that removes it.
 	 */
@@ -2080,7 +2155,7 @@ class PNGImage extends ImageFile
 				fn () => $this->tidyChunks($beside),
 			];
 		}
-		$after = $this->isAsked(PrivacyCategory::UnknownBlock) ? $this->measureImageData()[0] : [];
+		[$after, , $unused, $unjudged] = $this->isAsked(PrivacyCategory::UnknownBlock) ? $this->measureImageData() : [[], null, [], null];
 		if ($after !== []) {
 			$bytes = 0;
 			foreach ($after as $place => $kept) {
@@ -2090,6 +2165,13 @@ class PNGImage extends ImageFile
 				PrivacyCategory::UnknownBlock,
 				self::describeUnread(count($after), 'chunk', $bytes, 'what follows the end of the compressed stream the picture is, where no decoder looks'),
 				fn () => $this->cutImageData(),
+			];
+		}
+		if ($unused !== [] && $unjudged === null) {
+			$found['colors no pixel uses'] = [
+				PrivacyCategory::UnknownBlock,
+				self::describeUnread(1, 'color table', 3 * count($unused), sprintf('%d entr%s that no pixel of the picture is drawn in, nor the background or a transparent color named', count($unused), count($unused) === 1 ? 'y' : 'ies')),
+				fn () => $this->blankColors($unused),
 			];
 		}
 		return $found;
@@ -2226,7 +2308,7 @@ class PNGImage extends ImageFile
 				$lengths = self::lengthsOf($type, $form);
 				$held = $chunk->getHeldSize();
 				if (!self::isInForm($chunk) || $lengths === null || $held < $lengths[0] || ($held > $lengths[1] && !self::trimsPast($type, $form)) || !self::fitsPicture($chunk, $form)) {
-					$sorted['unread'][$place] = ['chunks not in the form of their type', PrivacyCategory::UnknownBlock, 'a chunk of a length its type does not have in this picture, one this picture has no use for, a background of no color the palette has, or a calibration, a scale or a suggested palette that holds something else: no decoder reads it'];
+					$sorted['unread'][$place] = ['chunks not in the form of their type', PrivacyCategory::UnknownBlock, 'a chunk of a length its type does not have in this picture, one this picture has no use for, a background of no color the palette has, or a calibration, a scale or a suggested palette that is not as the format defines it'];
 					continue;
 				}
 				if ($type === PNGChunkType::ICCProfile) {
@@ -2297,8 +2379,10 @@ class PNGImage extends ImageFile
 	 * a unit, and that many parameters written as ASCII numbers, each after a NUL (one
 	 * more NUL at the end, which some writers leave, says nothing); a scale is a unit and
 	 * two ASCII numbers; a suggested palette is a name, a sample depth of 8 or 16, and
-	 * entries of six or ten bytes.  What their numbers are is the picture's to say, but
-	 * text where a number is defined is not a number.
+	 * entries of six or ten bytes, whose last two are how often the color is used and
+	 * which stand in decreasing order of it, equal ones side by side.  What their numbers
+	 * are is the picture's to say -- the colors of a suggested palette may be any, used by
+	 * the picture or not -- but text where a number is defined is not a number.
 	 * @param ImageChunk $chunk The chunk.
 	 * @return bool Whether it is in form.
 	 */
@@ -2318,7 +2402,18 @@ class PNGImage extends ImageFile
 		}
 		if ($type === PNGChunkType::SuggestedPalette) {
 			$entry = [8 => 6, 16 => 10][ord($data[$nul + 1] ?? "\0")] ?? 0;
-			return $entry > 0 && (strlen($data) - $nul - 2) % $entry === 0;
+			if ($entry === 0 || (strlen($data) - $nul - 2) % $entry !== 0) {
+				return false;
+			}
+			$most = "\xFF\xFF";
+			for ($at = $nul + $entry, $length = strlen($data); $at < $length; $at += $entry) {
+				$often = substr($data, $at, 2);
+				if (strcmp($often, $most) > 0) {
+					return false;
+				}
+				$most = $often;
+			}
+			return true;
 		}
 		// Past the name: two four-byte numbers, the equation type, the count of parameters.
 		$count = ord($data[$nul + 10] ?? "\0");
@@ -2557,6 +2652,84 @@ class PNGImage extends ImageFile
 	}
 
 	/**
+	 * Lists the entries of the palette of a palette picture that nothing but a pixel would
+	 * account for.  A palette is the colors a picture may use, and one that no pixel is
+	 * drawn in is shown by no decoder: it can hold any three bytes at all.  An entry is not
+	 * listed where it holds nothing -- a color of zeros, with an alpha that is none or
+	 * whole and no count in the histogram -- nor where the background names it, nor where
+	 * it is the picture's transparent color, the first the transparency makes clear: a
+	 * writer keeps one, as a GIF has one, and taking every clear entry for one would have
+	 * a transparency of zeros account for a whole palette.  The three chunks count only in
+	 * the form a scrub keeps them in ({@see lengthsOf()}).  A truecolor picture has no
+	 * indexes, and its palette is a suggestion, which may hold any color.
+	 * @return array<int, true> The entries, by index.
+	 */
+	private function findQuestionedColors(): array
+	{
+		$form = $this->getPictureForm();
+		if ($form === null || $form[0] !== 3 || $form[2] === null) {
+			return [];
+		}
+		$palette = (string) $this->getChunk(PNGChunkType::Palette)?->getData();
+		$alphas = $this->readByPicture(PNGChunkType::Transparency, $form);
+		$counts = $this->readByPicture(PNGChunkType::Histogram, $form);
+		$questioned = [];
+		for ($index = 0; $index < $form[2]; $index++) {
+			$alpha = ord($alphas[$index] ?? "\xFF");
+			if (substr_compare($palette, "\0\0\0", 3 * $index, 3) !== 0 || ($alpha !== 0 && $alpha !== 0xFF) || trim(substr($counts, 2 * $index, 2), "\0") !== '') {
+				$questioned[$index] = true;
+			}
+		}
+		$background = $this->readByPicture(PNGChunkType::BackgroundColor, $form);
+		if ($background !== '') {
+			unset($questioned[ord($background)]);
+		}
+		$clear = strpos($alphas, "\0");
+		if ($clear !== false) {
+			unset($questioned[$clear]);
+		}
+		return $questioned;
+	}
+
+	/**
+	 * Reads a chunk that goes by the picture, where it is in the form this picture gives it.
+	 * @param string $type The chunk type.
+	 * @param array{0: int, 1: int, 2: ?int} $form What {@see getPictureForm()} reads.
+	 * @return string Its data, or '' where there is none a decoder takes.
+	 */
+	private function readByPicture(string $type, array $form): string
+	{
+		$chunk = $this->getChunk($type);
+		$lengths = self::lengthsOf($type, $form);
+		$held = $chunk?->getHeldSize() ?? 0;
+		return $chunk !== null && $lengths !== null && $held >= $lengths[0] && $held <= $lengths[1] && self::fitsPicture($chunk, $form) ? $chunk->getData() : '';
+	}
+
+	/**
+	 * Makes the entries of the palette that no pixel is drawn in zero, with what goes by
+	 * them: an alpha that is neither none nor whole is made whole, and a count in the
+	 * histogram none.  Every chunk keeps its length.
+	 * @param array<int, int> $indexes The entries ({@see findQuestionedColors()}).
+	 */
+	private function blankColors(array $indexes): void
+	{
+		$form = (array) $this->getPictureForm();
+		foreach ([PNGChunkType::Palette => "\0\0\0", PNGChunkType::Transparency => "\xFF", PNGChunkType::Histogram => "\0\0"] as $type => $blank) {
+			$data = $this->readByPicture($type, $form);
+			$size = strlen($blank);
+			$was = $data;
+			foreach ($indexes as $index) {
+				if ($size * ($index + 1) <= strlen($data) && ($size > 1 || $data[$index] !== "\0")) {
+					$data = substr_replace($data, $blank, $size * $index, $size);
+				}
+			}
+			if ($data !== $was) {
+				$this->getChunk($type)->setData($data);
+			}
+		}
+	}
+
+	/**
 	 * Measures the image data to its end.  The `IDAT` chunks are one zlib stream, and so
 	 * is the frame data of each frame of an animation; a decoder reads a stream to its end
 	 * and no further, so what follows in the same chunks is read by nobody.  Each stream
@@ -2573,17 +2746,25 @@ class PNGImage extends ImageFile
 	 * that one pass: looked up again for each stream, it was a search of every chunk for
 	 * every frame of an animation, and a file of 896 KB held a scrub for a quarter of a
 	 * minute.
-	 * @return array{0: array<int, int>, 1: ?string} By the place of each image-data chunk
+	 *
+	 * On the way the pixels of a palette picture, and of each frame played, are gone
+	 * through for the colors {@see findQuestionedColors()} asks about, where there are any.
+	 * @return array{0: array<int, int>, 1: ?string, 2: array<int, int>, 3: ?string} By the place of each image-data chunk
 	 *   that holds bytes after the end of its stream, how many of its bytes are the
-	 *   stream's -- none for a chunk that follows the end; and why the data could not be
-	 *   measured, or null where it was, or where ext-zlib is not loaded.
+	 *   stream's -- none for a chunk that follows the end; why the data could not be
+	 *   measured, or null where it was, or where ext-zlib is not loaded; the entries of the
+	 *   palette no pixel was met of; and why those are not known to be unused, or null
+	 *   where they are.
 	 */
 	private function measureImageData(): array
 	{
 		// The image data, then each frame an animation reaches, as the chunks they are
 		// read from and the bytes of each that are not the stream's: a sequence number.
 		$streams = [[]];
-		$key = [static::MaxMeasuredImageData];
+		$header = str_pad((string) $this->getChunk(PNGChunkType::Header)?->getData(), 13, "\0");
+		$questioned = $this->findQuestionedColors();
+		$sizes = [substr($header, 0, 8)];   // of the pictures, as their two four-byte sides
+		$key = [static::MaxMeasuredImageData, $this->getMaxPaletteWork(), static::getMaxInflatedSize(), $header, $questioned];
 		$played = $this->getPlayedFrameCount();
 		$controls = 0;
 		$open = false;   // whether the frame data that follows is a frame's that is measured
@@ -2600,6 +2781,7 @@ class PNGImage extends ImageFile
 				$open = $controls++ < $played && $streams[0] !== [];
 				if ($open) {
 					$streams[++$frame] = [];
+					$sizes[$frame] = str_pad(substr($chunk->getData(), 4, 8), 8, "\0");
 				}
 			} elseif ($type === PNGChunkType::FrameData && $open) {
 				$streams[$frame][] = [$place, 4];
@@ -2611,7 +2793,7 @@ class PNGImage extends ImageFile
 			$key[] = [$place, $type, $chunk->getDeferredRange() ?? $chunk->getData()];
 		}
 		if (!$this->hasZlib()) {
-			return [[], null];
+			return [[], null, [], null];
 		}
 		if (($this->_measured[0] ?? null) === $key) {
 			return $this->_measured[1];
@@ -2619,13 +2801,16 @@ class PNGImage extends ImageFile
 		$after = [];
 		$unmeasured = null;
 		$left = static::MaxMeasuredImageData;
-		foreach ($streams as $stream) {
-			$end = $stream === [] ? null : $this->findStreamEnd($stream, $left, $encoding);
+		$scan = $questioned === [] ? null : new (static::PaletteScanClass)(ord($header[8]), $header[12] !== "\0", $questioned, $this->getMaxPaletteWork(), static::getMaxInflatedSize());
+		foreach ($streams as $frame => $stream) {
+			$scan?->begin(...array_values(unpack('N2', $sizes[$frame])));
+			$end = $stream === [] ? null : $this->findStreamEnd($stream, $left, $encoding, $scan);
 			if ($end === null && $stream !== []) {
 				// What follows the last byte the stream was read to may be the picture's or
 				// anybody's: the stream does not say where it ends, so nothing does.
 				$end = 'the image data ends before the compressed stream it holds does, so where the picture ends in it is not known';
 			}
+			$scan?->end();
 			if (is_string($end)) {
 				$unmeasured = $end;
 				break;
@@ -2637,7 +2822,9 @@ class PNGImage extends ImageFile
 				}
 			}
 		}
-		$this->_measured = [$key, [$after, $unmeasured]];
+		$unseen = $scan?->getUnseen() ?? [];
+		$unjudged = $unseen === [] ? null : $scan->getReason() ?? ($unmeasured === null ? null : 'the image data is not measured');
+		$this->_measured = [$key, [$after, $unmeasured, $unseen, $unjudged]];
 		return $this->_measured[1];
 	}
 
@@ -2649,11 +2836,12 @@ class PNGImage extends ImageFile
 	 * @param int $encoding How the streams of the file are wrapped, which
 	 *   {@see measureImageData()} finds once for all of them: `ZLIB_ENCODING_DEFLATE`, or
 	 *   `ZLIB_ENCODING_RAW` for one of Apple's optimized pictures.
+	 * @param ?PNGPaletteScan $scan What goes through the pixels, or null where nothing does.
 	 * @return null|array{0: int, 1: int}|string Which of the chunks the stream ends in
 	 *   and after how many of its bytes; null for a stream that does not end in them; or
 	 *   why it could not be measured.
 	 */
-	private function findStreamEnd(array $stream, int &$left, int $encoding): null|array|string
+	private function findStreamEnd(array $stream, int &$left, int $encoding, ?PNGPaletteScan $scan): null|array|string
 	{
 		$context = inflate_init($encoding);
 		foreach ($stream as $index => [$place, $skip]) {
@@ -2668,6 +2856,7 @@ class PNGImage extends ImageFile
 					if ($inflated === false) {
 						return 'the image data is not a compressed stream that inflates, so where the picture ends in it is not known';
 					}
+					$scan?->add($inflated);
 					if (inflate_get_status($context) === ZLIB_STREAM_END) {
 						return [$index, $at + $in + inflate_get_read_len($context) - $read];
 					}
@@ -2782,7 +2971,7 @@ class PNGImage extends ImageFile
 		}
 		$this->_chunks = array_merge($chunks, $before[count($fresh)] ?? []);
 		$this->forgetFacts();
-		$this->setBytesDirect($this->compose());
+		$this->_held = strlen($this->compose());
 	}
 
 	/**
@@ -3005,7 +3194,9 @@ class PNGImage extends ImageFile
 		if (!isset($frames[$index])) {
 			throw new \RuntimeException(sprintf('APNG frame \'%s\' is not present in the image.', $index));
 		}
-		return static::GraphicsClass::decode($this->frameToPng($frames[$index]), $mode);
+		$png = $this->frameToPng($frames[$index]);
+		unset($frames);   // the data joined from its chunks, which would be a third copy while it is decoded
+		return static::GraphicsClass::decode($png, $mode);
 	}
 
 	/**
@@ -3101,9 +3292,7 @@ class PNGImage extends ImageFile
 			}
 		}
 		$this->spliceBeforeEnd($region);
-		// The bytes a picture is decoded from; one a lazy read left in its source is
-		// composed when it is asked for.
-		$this->setBytesDirect($this->getDeferredSize() > 0 ? '' : $this->compose());
+		$this->_held = $this->getDeferredSize() > 0 ? 0 : strlen($this->compose());
 	}
 
 	/**
@@ -3314,7 +3503,10 @@ class PNGImage extends ImageFile
 	protected function parse(): void
 	{
 		$bytes = $this->getBytesDirect();
-		$len = strlen($bytes);
+		// The chunks hold what they were read from, and the file is not held twice: kept
+		// beside them, it was a third copy of the image data while a picture was decoded.
+		$this->setBytesDirect('');
+		$this->_held = $len = strlen($bytes);
 		if (strncmp($bytes, self::Signature, 8) !== 0) {
 			throw new \UnexpectedValueException(sprintf('PNG data is invalid: %s.', 'missing PNG signature'));
 		}
@@ -3473,6 +3665,16 @@ class PNGImage extends ImageFile
 		}
 		// What follows the last chunk stays in the source, and is copied from there.
 		$this->_trailing = $at < $end ? new SourceRange($stream, $at, $end - $at) : '';
+	}
+
+	/**
+	 * Tells how many bytes of the file are held: all of one that was read whole, and none
+	 * of one opened lazily, a carrier of which is reckoned beside its own length alone.
+	 * @return int The bytes held.
+	 */
+	protected function getHeldSize(): int
+	{
+		return $this->_held;
 	}
 
 	/**

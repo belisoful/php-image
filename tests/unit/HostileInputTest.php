@@ -35,6 +35,11 @@ use Belisoful\Image\TIFF\TIFFRaster;
 use Belisoful\Image\TIFF\TIFFTag;
 use Belisoful\Image\TIFFImage;
 use Belisoful\Image\WebPImage;
+use Belisoful\Image\Meta\JFIF;
+use Belisoful\Image\Meta\PictureInfo;
+use Belisoful\Image\Meta\PrintIM;
+use Belisoful\Image\Meta\EXIFAudio;
+use Belisoful\Image\PhotoshopIRB;
 
 /**
  * Files made to cost far more than their size, and files that state one thing and hold
@@ -192,6 +197,93 @@ class HostileInputTest extends PHPUnit\Framework\TestCase
 	}
 
 	// ---- decoders stop at the length their caller's format states --------------------
+
+	public function testAStreamThatNeverEndsIsReadNoFurtherThanTheFileCeiling()
+	{
+		// Nothing says that a stream ends, and every class that reads a carrier out of one
+		// read until it did: only the containers stopped at the ceiling.
+		$readers = [
+			'EXIF' => EXIF::fromStream(...),
+			'TIFF document' => TIFFDocument::fromStream(...),
+			'XMP' => XMP::fromStream(...),
+			'IPTC' => static fn (mixed $stream): mixed => IPTC::parse($stream),
+			'Photoshop block' => PhotoshopIRB::fromStream(...),
+			'ICC profile' => ICCProfile::fromStream(...),
+			'print matching' => PrintIM::fromStream(...),
+			'picture information' => PictureInfo::fromStream(...),
+			'JFIF' => JFIF::parse(...),
+			'JFXX' => JFXX::parse(...),
+			'boxes' => BMFFBox::fromStream(...),
+			'JPEG' => JPEGImage::fromStream(...),
+			'WAVE' => EXIFAudio::fromStream(...),
+		];
+		$seen = [];
+		ImageFile::setMaxFileSize(10000);
+		try {
+			foreach ($readers as $what => $read) {
+				$stream = new TEndlessStream();
+				try {
+					$seen[$what] = [$read($stream), $stream->given];
+				} catch (\UnexpectedValueException $e) {
+					$seen[$what] = [str_contains($e->getMessage(), '10000 bytes'), $stream->given];
+				}
+			}
+			// A length that is stated is held to the ceiling before a byte is read.
+			$stream = new TEndlessStream();
+			try {
+				$region = [$stream, 10001];
+				IPTC::parse($region);
+			} catch (\UnexpectedValueException) {
+				$seen['a stated length'] = $stream->given;
+			}
+		} finally {
+			ImageFile::setMaxFileSize(null);
+		}
+		self::assertSame(array_fill_keys(array_keys($readers), [true, 10001]) + ['a stated length' => 0], $seen);
+	}
+
+	public function testAPacketRefusedUnderALowCeilingIsReadOnceItIsRaised()
+	{
+		// What a packet read as was kept until its text changed, a refusal too: a caller
+		// that raised the ceiling which had refused it was told there was none, for as long
+		// as the file was open.
+		$xmp = XMP::blank();
+		$xmp->setProperty(XMP::NS_DC, 'subject', array_fill(0, 300, 'keyword'));
+		$seen = [];
+		foreach (['AVI' => AVIImage::fromString(ContainerFixtures::avi()), 'WAVE' => EXIFAudio::fromString(ContainerFixtures::wave())] as $what => $file) {
+			$file->setXMP($xmp);
+			$file = $file::fromString($file->toBinary());
+			ImageFile::setMaxParts(20);
+			try {
+				$refused = [$file->getXMP(), array_keys($file->getUnreadData())];
+			} finally {
+				ImageFile::setMaxParts(null);
+			}
+			$seen[$what] = [...$refused, count($file->getXMP()?->getKeywords() ?? []), $file->getUnreadData()];
+		}
+		self::assertSame(array_fill_keys(['AVI', 'WAVE'], [null, ['XMP packet not read'], 300, []]), $seen);
+
+		// A file ceiling that is set takes the bytes held out of what the budget pays for,
+		// one of the length that was in force too.
+		$text = mb_convert_encoding($xmp->toPacketText(false), 'UTF-16LE', 'UTF-8');
+		$jpeg = JPEGImage::fromString($this->jpegHolding("\xFF\xE1" . pack('n', strlen($text) + 31) . "http://ns.adobe.com/xap/1.0/\0" . $text));
+		ImageFile::setMaxParts(100000);
+		ImageFile::setMemoryBudget(4 * strlen($text) + 1000);
+		try {
+			$refused = $jpeg->getXMP();
+			ImageFile::setMaxFileSize(ImageFile::getMaxFileSize());
+			self::assertSame([null, 300], [$refused, count($jpeg->getXMP()?->getKeywords() ?? [])]);
+		} finally {
+			ImageFile::setMaxParts(null);
+			ImageFile::setMemoryBudget(null);
+			ImageFile::setMaxFileSize(null);
+		}
+	}
+
+	private function jpegHolding(string $segment): string
+	{
+		return "\xFF\xD8" . $segment . "\xFF\xDA\0\2\xFF\xD9";
+	}
 
 	public function testLzwDecodingStopsAtTheLengthAskedFor()
 	{
@@ -661,7 +753,7 @@ class HostileInputTest extends PHPUnit\Framework\TestCase
 		$jpeg = "\xFF\xD8" . "\xFF\xC0\x00\x0B\x08" . pack('nn', 30000, 30000) . "\x01\x01\x11\x00" . "\xFF\xD9";
 		// A limit a coverage run can be given too: one under what the process already holds
 		// is refused.  The budget is 8 GiB, half of what the reserve leaves.
-		$limit = (string) ini_set('memory_limit', '16393M');
+		$limit = (string) ini_set('memory_limit', '16395M');
 		try {
 			self::assertSame(1 << 31, ImageGraphics::getMaxDecodedPixels(), 'four bytes of the budget a pixel');
 			ini_set('memory_limit', '-1');
@@ -1641,7 +1733,7 @@ class HostileInputTest extends PHPUnit\Framework\TestCase
 		$chunk = [ContainerFixtures::class, 'chunk'];
 		$file = static function (int $count) use ($chunk): string {
 			$stream = $chunk('LIST', 'strl' . $chunk('strh', str_repeat("\0", 56)) . str_repeat($chunk('vndr', 'SECRET-b') . $chunk('dmlh', pack('V', 1) . 'SECRET-c'), $count));
-			$header = $chunk('avih', pack('V14', 40000, 0, 0, 0x10, 12, 0, 1, 0, 320, 240, 0, 0, 0, 0)) . $stream
+			$header = $chunk('avih', pack('V14', 40000, 0, 0, 0x10, 12, 0, 1, 0, 320, 240, 0, 0, 0, 0) . 'SECRET-f') . $stream
 				. str_repeat($chunk('vndr', 'SECRET-a') . $chunk('JUNK', 'SECRET-d'), $count) . $chunk('LIST', 'vndrSECRET-e');
 			$body = 'AVI ' . $chunk('LIST', 'hdrl' . $header) . $chunk('LIST', 'movi' . $chunk('00dc', str_repeat("\x11", 64))) . $chunk('idx1', '00dc' . pack('V3', 0x10, 0, 64));
 			return 'RIFF' . pack('V', strlen($body)) . $body;
@@ -1686,6 +1778,75 @@ class HostileInputTest extends PHPUnit\Framework\TestCase
 	}
 
 	// ---- a field stored in a type its tag does not take --------------------------------
+
+	/**
+	 * A size table states sizes of eight bytes, so one may be a number to which no header
+	 * can be added: the sum is no integer, and where the next chunk lies was a type error.
+	 * A size is compared with the room left, wherever a RIFF file states one.
+	 */
+	public function testASizeNothingCanBeAddedToIsComparedWithTheRoomLeft()
+	{
+		$chunk = static fn (string $id, string $payload, ?int $size = null, string $pad = "\0"): string => $id . pack('V', $size ?? strlen($payload)) . $payload . (strlen($payload) & 1 ? $pad : '');
+		$riff = static fn (string $form, string $body, ?int $size = null): string => 'RIFF' . pack('V', $size ?? 4 + strlen($body)) . $form . $body;
+		$format = $chunk('fmt ', pack('vvVVvv', 1, 1, 8000, 8000, 1, 8));
+		$tags = $chunk('LIST', 'INFO' . $chunk('IART', "SECRET name\0"));
+		// A 64-bit file: what its table states for the container, for the sound and for the
+		// chunks of one more id, and what follows the format.
+		$long = static function (string $body, int $sound = 4, string $id = 'zzzz', int $size = 4, ?int $own = null) use ($chunk, $format): string {
+			$table = static fn (int $own): string => $chunk('ds64', pack('PPPV', $own, $sound, 0, 1) . $id . pack('P', $size));
+			$body = $format . $body;
+			return 'RF64' . pack('V', 0xFFFFFFFF) . 'WAVE' . $table($own ?? 4 + strlen($table(0) . $body)) . $body;
+		};
+		$sound = 'data' . pack('V', 0xFFFFFFFF) . 'SOUND';   // an odd length, with the end of the file after it
+		$movie = static fn (string $header, string $media): string => $riff('AVI ', $chunk('LIST', 'hdrl' . $chunk('avih', str_repeat("\0", 56)) . $header) . $chunk('LIST', 'movi' . $media));
+		$frame = $chunk('00dc', 'FRAME0..');
+		$places = [
+			'the sound' => static fn (int $size): string => $long($tags . $sound, $size),
+			'after an odd chunk, the next' => static fn (int $size): string => $long($tags . $chunk('JUNK', "\0", null, '') . $sound, $size),
+			'after an odd chunk, one behind its pad' => static fn (int $size): string => $long($chunk('JUNK', "\0", null, '') . $chunk('data', "\xFFSSS", 0xFFFFFFFF) . $tags, 4, "ata\xFF", $size),
+			'a chunk the table has a row for' => static fn (int $size): string => $long($tags . 'zzzz' . pack('V', 0xFFFFFFFF) . 'SECRET!', 4, 'zzzz', $size),
+			'the container' => static fn (int $size): string => $long($tags . $chunk('data', 'SOUND0..'), 4, 'zzzz', 4, $size),
+			'a list' => static fn (int $size): string => $long($chunk('data', 'SOUND0..') . $chunk('LIST', substr($tags, 8), 0xFFFFFFFF), 4, 'LIST', $size),
+			'a wave list' => static fn (int $size): string => $long($tags . $chunk('LIST', 'wavl' . $chunk('data', 'SOUND0..'), 0xFFFFFFFF), 4, 'LIST', $size),
+			'a chunk of a wave list' => static fn (int $size): string => $riff('WAVE', $format . $tags . $chunk('LIST', 'wavl' . $chunk('data', 'SOUND', null, '') . $chunk('data', 'SOUND0..', $size))),
+			'the header of a movie' => static fn (int $size): string => $movie($chunk('IDIT', 'SECRET', null) . $chunk('JUNK', "\0\0", $size), $frame),
+			'the media of a movie' => static fn (int $size): string => $movie('', $chunk('LIST', 'rec ' . $chunk('00dc', 'FRAME', null, '') . $chunk('00dc', 'FRAME0..', $size))),
+			'a further RIFF chunk' => static fn (int $size): string => $movie('', $frame) . $riff('AVIX', $chunk('LIST', 'movi' . $frame, $size), $size),
+			'a chunk of a frame' => static fn (int $size): string => $riff('WEBP', $chunk('VP8X', str_repeat("\0", 10)) . $chunk('ANMF', str_repeat("\0", 16) . $chunk('ALPH', "\0", $size))),
+		];
+		$classes = ['WAVE' => \Belisoful\Image\Meta\EXIFAudio::class, 'AVI ' => AVIImage::class, 'WEBP' => WebPImage::class];
+		$lazily = static function (string $class, string $bytes, mixed ...$more): object {
+			$stream = fopen('php://memory', 'w+b');
+			fwrite($stream, $bytes);
+			return $class::fromStreamLazy($stream, ...$more);
+		};
+		$read = static fn (RIFFContainer $riff): array => [$riff->toBinary(), array_map(static fn ($chunk): array => [$chunk->getType(), $chunk->getHeldSize(), $chunk->getPad()], $riff->getChunks())];
+		$faults = [];
+		foreach ($places as $place => $build) {
+			foreach ([PHP_INT_MAX, PHP_INT_MAX - 8, PHP_INT_MIN, 0xFFFFFFF7] as $size) {
+				$bytes = $build($size);
+				$class = $classes[substr($bytes, 8, 4)];
+				try {
+					$chunks = $read(RIFFContainer::fromString($bytes));
+					$file = $class::fromString($bytes);
+					$file->clearPrivateData();
+					$again = $class::fromString($file->toBinary());
+					$found = [$chunks[0] === $bytes, $chunks === $read($lazily(RIFFContainer::class, $bytes, [])), str_contains($file->toBinary(), 'SECRET'), $again->getUnreadData(), $again->clearPrivateData()];
+					if ($class !== \Belisoful\Image\Meta\EXIFAudio::class) {
+						$lazy = $lazily($class, $bytes);
+						$lazy->clearPrivateData();
+						$found[] = $lazy->toBinary() === $file->toBinary();
+					}
+				} catch (\Throwable $error) {
+					$found = $error::class . ': ' . $error->getMessage();
+				}
+				if ($found !== [true, true, false, [], 0] && $found !== [true, true, false, [], 0, true]) {
+					$faults["{$place}, {$size}"] = $found;
+				}
+			}
+		}
+		self::assertSame([], $faults);
+	}
 
 	public function testAFieldIsReadAsWholeNumbersOrBytesWhateverItsType()
 	{
@@ -2004,4 +2165,25 @@ class TAviOfCountingLists extends AVIImage
 	public const RiffClass = TRiffOfCountingLists::class;
 
 	public const ListClass = TCountingRiffList::class;
+}
+
+/** A stream that gives as much as it is asked for and never ends. */
+class TEndlessStream extends TestScriptedStream
+{
+	/** @var int The bytes it has given. */
+	public int $given = 0;
+
+	public function eof(): bool
+	{
+		return false;
+	}
+
+	public function read(int $length): string
+	{
+		$this->given += $length;
+		if ($this->given > 1 << 24) {
+			throw new \LogicException('A stream that never ends was read without end.');
+		}
+		return str_repeat("\xFF", $length);
+	}
 }

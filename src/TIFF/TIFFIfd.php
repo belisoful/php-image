@@ -67,10 +67,13 @@ class TIFFIfd implements \IteratorAggregate, \Countable
 
 	/**
 	 * Makes the copy a directory of no document, as a copied field is
-	 * ({@see TIFFTag::__clone()}), and one a change in progress does not keep.
+	 * ({@see TIFFTag::__clone()}), and one a change in progress does not keep.  Its fields
+	 * are copied with it; a directory one of them names is the same directory, which a
+	 * copy of the document copies ({@see TIFFDocument::__clone()}).
 	 */
 	public function __clone()
 	{
+		$this->_tags = array_map(static fn (TIFFTag $tag): TIFFTag => clone $tag, $this->_tags);
 		$this->_holder = null;
 		TIFFDocument::noteMade($this);
 	}

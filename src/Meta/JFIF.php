@@ -12,7 +12,6 @@ namespace Belisoful\Image\Meta;
 
 use Belisoful\Image\ImageGraphics;
 use Belisoful\Image\ImageGraphicsMode;
-use Belisoful\Image\Stream\StreamIO;
 use Psr\Http\Message\StreamInterface;
 
 /**
@@ -35,6 +34,8 @@ use Psr\Http\Message\StreamInterface;
  */
 class JFIF
 {
+	use \Belisoful\Image\StreamIOTrait;
+
 	/**
 	 * @var class-string<ImageGraphics> The graphics facade this class draws through.
 	 *   A subclass names its own here to have that used instead.
@@ -102,11 +103,13 @@ class JFIF
 	 * @param mixed $data The JFIF binary data as a string, a {@see StreamInterface}, or a
 	 *   PHP stream resource (read from its current position without taking ownership).
 	 * @throws \InvalidArgumentException When the data is none of those.
+	 * @throws \UnexpectedValueException When the stream holds more than the
+	 *   {@see \Belisoful\Image\ImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|JFIF The parsed JFIF, or false when the data is not JFIF.
 	 */
 	public static function parse(mixed $data): false|JFIF
 	{
-		$bytes = StreamIO::readAll($data);
+		$bytes = static::boundedBytes($data);
 		if (strlen($bytes) < self::HEADER_SIZE || !self::isJFIF($bytes)) {
 			return false;
 		}

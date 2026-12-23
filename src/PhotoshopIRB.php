@@ -118,6 +118,23 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	private ?\WeakMap $_gaps = null;
 
 	/**
+	 * Copies the resources with the block, and what lay after each, so that a change to
+	 * either block leaves the other as it was.
+	 */
+	public function __clone()
+	{
+		$gaps = $this->_gaps;
+		$this->_gaps = null;
+		foreach ($this->_resources as $index => $resource) {
+			$this->_resources[$index] = clone $resource;
+			if (isset($gaps[$resource])) {
+				$this->_gaps ??= new \WeakMap();
+				$this->_gaps[$this->_resources[$index]] = $gaps[$resource];
+			}
+		}
+	}
+
+	/**
 	 * Indicates whether a payload is a Photoshop APP13 block or bare 8BIM data.
 	 * @param string $data The candidate payload.
 	 * @return bool Whether 8BIM resources can be parsed from it.
@@ -236,11 +253,13 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 	 * Parses 8BIM resources from a PSR-7 stream or stream resource, reading from the
 	 * current position to the end.
 	 * @param mixed $stream The {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
+	 * @throws \UnexpectedValueException When the stream holds more than the
+	 *   {@see \Belisoful\Image\ImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|static The parsed set, or false when no resource was found.
 	 */
 	public static function fromStream(mixed $stream): false|static
 	{
-		return static::parse(static::sourceBytes($stream));
+		return static::parse(static::boundedBytes($stream));
 	}
 
 	/**
@@ -434,6 +453,7 @@ class PhotoshopIRB implements \IteratorAggregate, \Countable, PrivacyScrubbableI
 			$this->removeResource(PhotoshopResource::ExifData);
 			return;
 		}
+		$exif = $exif->toBlock();
 		$signature = $exif->getSignature();
 		$exif->setSignature('');
 		$data = $exif->toBinary();

@@ -104,6 +104,20 @@ class BinaryReaderTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	public function testReadBytesReadsOnPastAReadThatGivesNothing()
+	{
+		// It took a read of nothing for the end of the source, which every reader of a whole
+		// stream did not: the same file opened whole was refused read lazily.
+		$source = new TestScriptedStream(['ab', '', '', 'cd']);
+		$reader = new BinaryReader($source);
+		self::assertSame($source, $reader->getSource());
+		self::assertSame('abcd', $reader->readBytes(4));
+		$source->eofWhenDrained = false;
+		$this->expectException(\RuntimeException::class);
+		$this->expectExceptionMessage('gave nothing 16 times running');
+		$reader->readBytes(1);
+	}
+
 	public function testTypedReadsHonourTheByteOrder()
 	{
 		foreach (self::bothKinds("\x01\x02\x03\x04\x05\x06") as $kind => $source) {

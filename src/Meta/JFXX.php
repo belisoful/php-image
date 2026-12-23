@@ -12,7 +12,6 @@ namespace Belisoful\Image\Meta;
 
 use Belisoful\Image\ImageGraphics;
 use Belisoful\Image\ImageGraphicsMode;
-use Belisoful\Image\Stream\StreamIO;
 use Psr\Http\Message\StreamInterface;
 
 /**
@@ -39,6 +38,10 @@ use Psr\Http\Message\StreamInterface;
  */
 class JFXX
 {
+	use \Belisoful\Image\StreamIOTrait {
+		writeTo as protected writeComposed;
+	}
+
 	/**
 	 * @var class-string<ImageGraphics> The graphics facade this class draws through.
 	 *   A subclass names its own here to have that used instead.
@@ -88,11 +91,13 @@ class JFXX
 	 * @param mixed $data The JFXX binary data as a string, a {@see StreamInterface}, or a
 	 *   PHP stream resource (read from its current position without taking ownership).
 	 * @throws \InvalidArgumentException When the data is none of those.
+	 * @throws \UnexpectedValueException When the stream holds more than the
+	 *   {@see \Belisoful\Image\ImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|JFXX The parsed JFXX, or false when the data is not JFXX.
 	 */
 	public static function parse(mixed $data): false|JFXX
 	{
-		$bytes = StreamIO::readAll($data);
+		$bytes = static::boundedBytes($data);
 		if (strlen($bytes) < 6 || !self::isJFXX($bytes)) {
 			return false;
 		}
@@ -233,7 +238,7 @@ class JFXX
 	public function setThumbnail(?string $value, bool $jpegSizeData = false): void
 	{
 		$this->_thumbnail = $value;
-		if ($jpegSizeData && $value !== null && ($size = @getimagesizefromstring($value)) !== false) {
+		if ($jpegSizeData && $value !== null && ($size = static::GraphicsClass::getJpegSize($value)) !== null) {
 			$this->_xThumbnail = $size[0];
 			$this->_yThumbnail = $size[1];
 		}
@@ -345,6 +350,25 @@ class JFXX
 			$this->setThumbnail($jpeg ?? static::GraphicsClass::encodeJpeg($image, $quality));
 		}
 		return true;
+	}
+
+	/**
+	 * Writes the JFXX to a stream or stream resource, as {@see toBinary()} lays it out.  A
+	 * thumbnail it cannot lay out is refused: writing nothing for one, and answering so, told
+	 * the caller that it had been written.
+	 * @param mixed $target A writable {@see StreamInterface} or PHP stream resource.
+	 * @throws \InvalidArgumentException When the thumbnail is in no form a JFXX segment has, or
+	 *   a palette/color dimension exceeds 255 pixels.
+	 * @throws \InvalidArgumentException When the target is no stream.
+	 * @throws \RuntimeException When the target stops accepting bytes.
+	 * @return int The number of bytes written.
+	 */
+	public function writeTo(mixed $target): int
+	{
+		if ($this->toBinary() === false) {
+			throw new \InvalidArgumentException(sprintf('A JFXX thumbnail of format 0x%02X is in no form a JFXX segment has.', $this->getFormat()));
+		}
+		return $this->writeComposed($target);
 	}
 
 	/**

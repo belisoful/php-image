@@ -64,6 +64,39 @@ class SourceRangeTest extends PHPUnit\Framework\TestCase
 		fclose($source);
 	}
 
+	public function testAnEditIsMadeWhenTheBytesAreTakenAndGoesWithEverySlice()
+	{
+		$source = TestIOHelper::dataResource('....0123456789....');
+		$range = new SourceRange($source, 4, 10);
+		$asked = [];
+		$edited = $range->withPatches([[1, 'ab']])->withEdit(static function (string $bytes) use (&$asked): string {
+			$asked[] = $bytes;
+			return strrev($bytes);
+		});
+		self::assertSame([10, []], [$edited->getLength(), $asked], 'nothing is read until the bytes are taken');
+		self::assertSame('9876543ba0', $edited->read());
+		self::assertSame(['0ab3456789'], $asked, 'the edit is of the range as it was patched');
+		self::assertSame('0123456789', $range->read(), 'which is as it was');
+		// A slice of it, a slice of that, runs put over either, and an edit of an edit.
+		self::assertSame('6543', $edited->slice(3, 4)->read());
+		self::assertSame('54', $edited->slice(3, 4)->slice(1, 2)->read());
+		self::assertSame('9876', $edited->withLength(4)->read());
+		self::assertSame('6XY3', $edited->slice(3, 4)->withPatches([[1, 'XY']])->read());
+		self::assertSame("6X\0" . '3', $edited->withPatches([[4, 'X'], [5, 1]])->slice(3, 4)->read());
+		self::assertSame('3456', $edited->slice(3, 4)->withEdit(static fn (string $bytes): string => strrev($bytes))->read());
+		// One function serves many ranges, told which it is given by the number of each.
+		$numbered = static fn (string $bytes, int $number): string => str_repeat((string) $number, strlen($bytes));
+		self::assertSame(['000', '777', '77'], [$range->slice(0, 3)->withEdit($numbered)->read(), $range->slice(0, 3)->withEdit($numbered, 7)->read(), $range->withEdit($numbered, 7)->slice(4, 2)->read()]);
+		$target = TestIOHelper::memoryResource();
+		self::assertSame(4, $edited->slice(3, 4)->writeTo($target));
+		rewind($target);
+		self::assertSame('6543', stream_get_contents($target));
+
+		$this->expectException(\RuntimeException::class);
+		$this->expectExceptionMessage('An edit of a range of 10 bytes gave back 9.');
+		$range->withEdit(static fn (string $bytes): string => substr($bytes, 1))->read();
+	}
+
 	public function testRunsAddedLaterArePutAmongTheEarlierAsTheyWouldHaveBeenWhole()
 	{
 		// The runs are kept apart once given, so that a slice finds them by halving;

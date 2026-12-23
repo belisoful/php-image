@@ -10,6 +10,8 @@
 
 namespace Belisoful\Image;
 
+use Belisoful\Image\Stream\StreamIO;
+
 /**
  * Photoshop8BIM class.
  *
@@ -39,6 +41,7 @@ class Photoshop8BIM
 	 * @param resource|string &$data The data to inspect (string or stream resource).
 	 * @throws \InvalidArgumentException When the data is neither a string nor a stream,
 	 *   or is a stream that does not seek.
+	 * @throws \RuntimeException When the stream cannot be read.
 	 * @return bool Whether the data is a Photoshop resource block.
 	 */
 	public static function isPhotoshop(mixed &$data): bool
@@ -79,19 +82,13 @@ class Photoshop8BIM
 	 * taken for no header.
 	 * @param resource $stream The stream.
 	 * @param int $length The bytes wanted.
+	 * @throws \RuntimeException When the stream is not open for reading, or goes on giving
+	 *   nothing without ending ({@see StreamIO::readAll()}).
 	 * @return string The bytes read: fewer only where the stream ended.
 	 */
 	private static function readFully(mixed $stream, int $length): string
 	{
-		$bytes = '';
-		while (strlen($bytes) < $length && !feof($stream)) {
-			$part = fread($stream, $length - strlen($bytes));
-			if ($part === false || $part === '') {
-				break;
-			}
-			$bytes .= $part;
-		}
-		return $bytes;
+		return StreamIO::readAll($stream, $length);
 	}
 
 	/**
@@ -169,6 +166,7 @@ class Photoshop8BIM
 	 * the reading stopped.
 	 * @param resource|string &$stream The Photoshop resource data (string or stream).
 	 * @throws \InvalidArgumentException When the data is neither a string nor a stream.
+	 * @throws \RuntimeException When the stream cannot be read.
 	 * @return null|false|int The IPTC payload length, null when not a Photoshop block, or false on a malformed block.
 	 */
 	public static function iptcDecode(mixed &$stream): false|null|int

@@ -29,6 +29,7 @@ use Belisoful\Image\PhotoshopResource;
 use Belisoful\Image\PNGImage;
 use Belisoful\Image\RIFFContainer;
 use Belisoful\Image\RIFFList;
+use Belisoful\Image\TIFF\TIFFDataType;
 use Belisoful\Image\TIFF\TIFFDocument;
 use Belisoful\Image\TIFF\TIFFIfd;
 use Belisoful\Image\TIFF\TIFFRaster;
@@ -335,6 +336,19 @@ class ClassOverrideTest extends PHPUnit\Framework\TestCase
 		self::assertSame(2, TOwnFax::$created, 'and decoded by the one its raster decoder names');
 	}
 
+	public function testTheMarkersOfAJpegStripAreJudgedByTheJpegClassTheRasterNames()
+	{
+		$exif = new EXIF();
+		$exif->setSignature('');
+		$ifd = $exif->getIfd0();
+		foreach ([256 => 4, 257 => 2, 258 => 8, 259 => 7, 262 => 1, 277 => 1, 278 => 2] as $id => $value) {
+			$ifd->setTagValues($id, TIFFDataType::UShort, [$value]);
+		}
+		$strip = "\xFF\xD8\xFF\xF0\x00\x05own\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x12\xFF\xD9";
+		$ifd->setTagValues(273, TIFFDataType::ULong, [0])->setExternalData([$strip]);
+		self::assertSame([[], [273 => [1, 7, [0]]]], [TOwnRaster::measureBlocks($ifd)[3], TIFFRaster::measureBlocks($ifd)[3]]);
+	}
+
 	public function testTheGraphicsFacadeAndItsLibraries()
 	{
 		TestGraphics::requireGd();
@@ -558,8 +572,18 @@ class TOwnFax extends CCITTFaxCompressor
 	}
 }
 
+/** A JPEG that takes a segment under the reserved marker F0 for the picture's. */
+class TOwnMarkerJpeg extends JPEGImage
+{
+	protected static function isPictureMarker(int $marker, int $length): bool
+	{
+		return $marker === 0xF0 || parent::isPictureMarker($marker, $length);
+	}
+}
+
 class TOwnRaster extends TIFFRaster
 {
+	public const JpegClass = TOwnMarkerJpeg::class;
 	public const FaxCompressorClass = TOwnFax::class;
 }
 

@@ -149,6 +149,13 @@ class BMFFBox
 	private ?int $_statedLength = null;
 
 	/**
+	 * @var ?SourceRange The payload left in a source with what was written over it, once
+	 *   it was asked for ({@see getPayloadRange()}); null until then, and again after every
+	 *   change of either.
+	 */
+	private ?SourceRange $_range = null;
+
+	/**
 	 * Constructs a box.
 	 * @param string $type The four-character type.
 	 * @param string $payload The payload (ignored for a container with children).
@@ -222,6 +229,7 @@ class BMFFBox
 			$this->_type, $this->_payload, $this->_source, $this->_patches, $this->_children, $this->_remainder, $this->_fullBoxHeader,
 			$this->_keepsHeader, $this->_isOpaque, $this->_usesLargeSize, $this->_isSizeToEnd, $this->_statedLength, $children,
 		] = $state;
+		$this->_range = null;
 		foreach ($this->_children as $index => $child) {
 			$child->restoreState($children[$index]);
 		}
@@ -576,11 +584,13 @@ class BMFFBox
 	/**
 	 * Parses boxes from a PSR-7 stream or stream resource.
 	 * @param mixed $stream The {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
+	 * @throws \UnexpectedValueException When the stream holds more than the
+	 *   {@see \Belisoful\Image\ImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|static The first box, or false when nothing parses.
 	 */
 	public static function fromStream(mixed $stream): false|static
 	{
-		return static::parse(static::sourceBytes($stream));
+		return static::parse(static::boundedBytes($stream));
 	}
 
 	/**
@@ -664,7 +674,7 @@ class BMFFBox
 	 */
 	public function getPayloadRange(): ?SourceRange
 	{
-		return $this->_source?->withPatches($this->_patches);
+		return $this->_range ??= $this->_source?->withPatches($this->_patches);
 	}
 
 	/**
@@ -756,6 +766,7 @@ class BMFFBox
 			return;
 		}
 		$this->_patches = $this->mergePatches($fitted);
+		$this->_range = null;
 	}
 
 	/**
@@ -851,6 +862,7 @@ class BMFFBox
 		$this->_payload = $value;
 		$this->_source = null;   // and holds them: nothing of it is in a source any more
 		$this->_patches = [];
+		$this->_range = null;
 		$this->_isOpaque = true;   // these bytes are the payload, whatever the type means
 	}
 

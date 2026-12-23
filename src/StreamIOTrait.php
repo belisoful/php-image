@@ -125,7 +125,7 @@ trait StreamIOTrait
 			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be written: it names a stream wrapper, which has no file to write beside and rename over, and a write that failed there would destroy what it replaces; open a handle on it and hand it to writeTo().', $path));
 		}
 		$target = self::replaceableFile($name);
-		if ($target !== null && is_file($target) && !is_writable($target)) {
+		if ($target !== null && @is_file($target) && !is_writable($target)) {
 			// Renaming a new file over it asks leave of the directory alone, and so would
 			// replace a file that says it is not to be written to.
 			throw new \RuntimeException(sprintf('Image file \'%s\' cannot be written: the file does not allow writing. It is left as it was.', $path));
@@ -185,8 +185,8 @@ trait StreamIOTrait
 		$directory = dirname($target);
 		// Silenced: given a directory it cannot make a file in, PHP makes one in the
 		// system's temporary directory and says so with a notice, which is no use here.
-		$temp = is_dir($directory) ? (string) @tempnam($directory, '.') : '';
-		$handle = dirname($temp) === realpath($directory) ? @fopen($temp, 'wb') : false;
+		$temp = @is_dir($directory) ? (string) @tempnam($directory, '.') : '';
+		$handle = $temp !== '' && dirname($temp) === realpath($directory) ? @fopen($temp, 'wb') : false;
 		if ($handle === false) {
 			@unlink($temp);   // made elsewhere, or made and not to be opened; or not made at all
 			return [null, false];
@@ -270,18 +270,22 @@ trait StreamIOTrait
 	private static function replaceableFile(string $path): ?string
 	{
 		// PHP remembers where a link led for two minutes, and a link another process has
-		// pointed elsewhere since would have the file it used to name replaced.
-		clearstatcache(true, $path);
-		$target = realpath($path);
+		// pointed elsewhere since would have the file it used to name replaced.  All it
+		// remembers is let go, since it is each directory on the way that it remembers, and
+		// told of the path alone it forgets only the path.
+		clearstatcache(true);
+		// Silenced here and below: a path open_basedir keeps from the process is answered
+		// with a warning as well as with false, and is refused when it is written beside.
+		$target = @realpath($path);
 		if ($target !== false) {
 			return is_file($target) ? $target : null;
 		}
 		// It names nothing yet: itself, or, through links to nothing, the file they name.
-		for ($hops = 0; $hops < 16 && is_link($path); $hops++) {   // as many as a system follows, about
-			$next = (string) readlink($path);
+		for ($hops = 0; $hops < 16 && @is_link($path); $hops++) {   // as many as a system follows, about
+			$next = (string) @readlink($path);
 			$path = str_starts_with($next, DIRECTORY_SEPARATOR) ? $next : dirname($path) . DIRECTORY_SEPARATOR . $next;
 		}
-		return is_link($path) ? null : $path;
+		return @is_link($path) ? null : $path;
 	}
 
 	/**
@@ -327,6 +331,20 @@ trait StreamIOTrait
 		$bytes = static::sourceBytes($source, $ceiling === null ? null : min($ceiling, PHP_INT_MAX - 1) + 1);
 		ImageFile::assertFileSize(strlen($bytes));
 		return $bytes;
+	}
+
+	/**
+	 * Drains the byte source of a carrier: a string, which is held already, is returned as
+	 * it is, and a stream is read within the {@see ImageFile::getMaxFileSize() file ceiling}
+	 * as a whole file is, since nothing says that it ends.
+	 * @param mixed $source The string, stream, or stream resource.
+	 * @throws \InvalidArgumentException When the source is none of those.
+	 * @throws \UnexpectedValueException When a stream is longer than the ceiling.
+	 * @return string The bytes.
+	 */
+	protected static function boundedBytes(mixed $source): string
+	{
+		return is_string($source) ? $source : static::fileBytes($source);
 	}
 
 	/**

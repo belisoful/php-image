@@ -279,6 +279,16 @@ class MakernoteTest extends PHPUnit\Framework\TestCase
 		self::assertArrayHasKey('ISO Speed Used', $note->getValues());
 	}
 
+	public function testACopyOfANoteHoldsItsOwnFields()
+	{
+		$note = Makernote::fromNote("SONY DSC \x00\x00\x00" . $this->packIfd([[0x9001, TIFFDataType::UShort, 1, pack('n', 7)]], true, false), 'Sony', '', 0, true);
+		$copy = clone $note;
+		$copy->getIfd()->setTagValues(0x9001, TIFFDataType::UShort, [8]);
+		self::assertSame([7, 8], [$note->getIfd()->getTagValue(0x9001), $copy->getIfd()->getTagValue(0x9001)]);
+		// One that is plain text holds none.
+		self::assertNull((clone Makernote::fromNote('Rv1.00;Rg1.0;', 'RICOH', '', 0, true))->getIfd());
+	}
+
 	public function testANoteIsReadInTheByteOrderOfItsOwnDirectory()
 	{
 		// The values of a note are numbers in the order its directory was read in, and so

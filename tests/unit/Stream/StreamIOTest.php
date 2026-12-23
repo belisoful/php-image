@@ -302,6 +302,51 @@ class StreamIOTest extends PHPUnit\Framework\TestCase
 		fclose($target);
 	}
 
+	public function testCopyRangeReadsOnPastAReadThatGivesNothing()
+	{
+		// A read of nothing was taken for the end of the source, so a stream that had to
+		// wait for its next bytes lost the picture data that lay past them.
+		$source = new TestScriptedStream(['ab', '', 'cd', '', '']);
+		$source->seekable = true;
+		$target = TestIOHelper::memoryResource();
+		self::assertSame(4, StreamIO::copyRange($source, 0, 4, $target));
+		self::assertSame('abcd', TestIOHelper::contents($target));
+		// One that never ends and gives nothing is not waited on.
+		$source = new TestScriptedStream(['ab']);
+		$source->seekable = true;
+		$source->eofWhenDrained = false;
+		$this->expectException(\RuntimeException::class);
+		$this->expectExceptionMessage('gave nothing 16 times running');
+		StreamIO::copyRange($source, 0, 4, TestIOHelper::memoryResource());
+	}
+
+	public function testAStreamWhoseTimeRanOutIsNotReadAgain()
+	{
+		// A read of a socket waits for the whole of the timeout set on it before it gives
+		// nothing, and sixteen of them were waited for.
+		[$ours, $theirs] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+		stream_set_timeout($ours, 0, 1000);
+		fwrite($theirs, 'ab');
+		$source = new TestScriptedStream(['ab', '']);
+		$source->eofWhenDrained = false;
+		$source->timedOut = true;
+		$seen = [];
+		foreach (['a socket' => $ours, 'a PSR-7 stream' => $source] as $what => $stream) {
+			try {
+				$seen[$what] = StreamIO::readAll($stream, 9);
+			} catch (\RuntimeException $e) {
+				$seen[$what] = $e->getMessage();
+			}
+		}
+		$refusal = 'The source stream timed out before it ended; it is not read again.';
+		self::assertSame(['a socket' => $refusal, 'a PSR-7 stream' => $refusal], $seen);
+		self::assertSame([], $source->reads);
+		// One that has ended has not run out of time, whatever it says of itself.
+		$source = new TestScriptedStream(['ab']);
+		$source->timedOut = true;
+		self::assertSame('ab', StreamIO::readAll($source, 9));
+	}
+
 	public function testCopyRangeRejectsANonSeekableStreamSource()
 	{
 		self::expectException(\InvalidArgumentException::class);

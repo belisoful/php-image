@@ -370,6 +370,89 @@ class TIFFDocument
 	}
 
 	/**
+	 * Makes a copy of a document a document of its own: its directories and their fields are
+	 * copied, each once however many fields name it or directories hold it, and named and
+	 * held in the copy as they were.  What is left in the source stays there, and the copy
+	 * reads from it as this one does.  A copy of a scanned document counts what its own
+	 * fields hold, and nothing of what a change in progress keeps of the one it was copied
+	 * from ({@see keepChanges()}); the copy itself such a change does not keep
+	 * ({@see noteMade()}).
+	 */
+	public function __clone()
+	{
+		self::noteMade($this);
+		$kept = $this->_ifds === [] ? 0 : $this->countKeptBeside();
+		$ifds = $fields = $uses = [];
+		foreach ($this->getAllIfds() as $ifd) {
+			$ifds[spl_object_id($ifd)] = [$ifd, clone $ifd];
+		}
+		foreach ($ifds as [$ifd, $copy]) {
+			$copied = $copy->getTags();
+			foreach ($ifd->getTags() as $tagId => $tag) {
+				$id = spl_object_id($tag);
+				$uses[$id] = ($uses[$id] ?? 0) + 1;
+				if (isset($fields[$id])) {
+					$copy->setTag($fields[$id]);   // a field another of the directories holds as well
+					continue;
+				}
+				$fields[$id] = $copied[$tagId];
+				$named = [];
+				foreach ($tag->getNamedIfds() as $child) {
+					$named[] = $ifds[spl_object_id($child)][1];
+				}
+				$fields[$id]->setNamedIfds($named, $tag->getLinkedPlaces());
+			}
+		}
+		foreach ($this->_ifds as $index => $ifd) {
+			$this->_ifds[$index] = $ifds[spl_object_id($ifd)][1];
+		}
+		$unplaced = [];
+		foreach ($this->_unplaced as [$ifd, $tag, $why]) {
+			if (isset($ifds[spl_object_id($ifd)], $fields[spl_object_id($tag)])) {   // and none that has left the document
+				$unplaced[] = [$ifds[spl_object_id($ifd)][1], $fields[spl_object_id($tag)], $why];
+			}
+		}
+		$this->_unplaced = $unplaced;
+		// What a read or a layout in progress works with is of the document it is made for.
+		$this->_readIfds = $this->_readNexts = $this->_reading = $this->_waiting = [];
+		$this->_shared = $this->_runs = $this->_tables = $this->_nexts = [];
+		$this->_heldTags = $this->_heldIfds = [];
+		if (!$this->_scanned) {
+			return;
+		}
+		$held = 0;
+		foreach ($ifds as [, $copy]) {
+			$copy->setHeldBy($this, true);
+			$this->_heldIfds[spl_object_id($copy)] = $copy;
+		}
+		foreach ($fields as $id => $tag) {
+			$tag->setUsesIn($this, $uses[$id]);
+			$this->_heldTags[spl_object_id($tag)] = $tag;
+			$held += $tag->getHeld();
+		}
+		$this->_heldBytes += $held - $this->_heldValues - $kept;
+		$this->_heldValues = $held;
+		$this->_heldStale = false;
+		$this->_keptRecords = 0;
+	}
+
+	/**
+	 * Returns the bytes a change in progress keeps that the document this one was copied from
+	 * counts beside what it holds ({@see holdKept()}).  That document is known by the
+	 * directories the two still share.
+	 * @return int The bytes: none where no change is in progress.
+	 */
+	private function countKeptBeside(): int
+	{
+		foreach ($this->_ifds[0]->getHolders() as $holder) {
+			if ($holder->_ifds === $this->_ifds) {
+				return self::$_keepers[spl_object_id($holder)][1] ?? 0;
+			}
+		}
+		return 0;
+	}
+
+	/**
 	 * Parses a TIFF structure from bytes.
 	 * @param string $bytes The TIFF bytes (from the byte-order mark on).
 	 * @param ?int[] $subIfdTags The tag ids to parse as sub-IFD pointers; null for the
@@ -399,11 +482,13 @@ class TIFFDocument
 	 * current position to the end (so positioning the stream first scopes what is parsed).
 	 * @param mixed $stream The {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @param ?int[] $subIfdTags The tag ids to parse as sub-IFD pointers; null for the defaults.
+	 * @throws \UnexpectedValueException When the stream holds more than the
+	 *   {@see \Belisoful\Image\ImageFile::getMaxFileSize() file ceiling}.
 	 * @return static The parsed document.
 	 */
 	public static function fromStream(mixed $stream, ?array $subIfdTags = null): static
 	{
-		return static::fromString(static::sourceBytes($stream), $subIfdTags);
+		return static::fromString(static::boundedBytes($stream), $subIfdTags);
 	}
 
 	/**
@@ -1425,7 +1510,9 @@ class TIFFDocument
 	 * directory that several name ({@see TIFFTag::getNamedIfds()}): the first that comes
 	 * to it, which for a document that was read is the field it was read under.  So a
 	 * directory whose field has gone is held by the next that names it, and is gone only
-	 * when none does; and a page a field of an earlier page names is held there.
+	 * when none does; and a page a field of an earlier page names is held there.  One
+	 * field may lie in two directories, or in the one it names, and is come to in each: it
+	 * holds a directory from the first time, and coming to it again takes nothing from it.
 	 * @return TIFFIfd[] The directories.
 	 */
 	public function getAllIfds(): array
@@ -1433,6 +1520,7 @@ class TIFFDocument
 		$all = [];
 		$seen = [];
 		$linked = [];
+		$holding = [];   // the places of the fields that hold a directory
 		$fields = [];
 		$pending = [];
 		foreach (array_reverse($this->_ifds) as $ifd) {
@@ -1441,12 +1529,15 @@ class TIFFDocument
 		while ($pending !== []) {
 			[$ifd, $tag, $place] = array_pop($pending);
 			if (isset($seen[spl_object_id($ifd)])) {
-				if ($tag !== null) {
-					$linked[spl_object_id($tag)][] = $place;
+				if ($tag !== null && !isset($holding[spl_object_id($tag)][$place])) {
+					$linked[spl_object_id($tag)][$place] = $place;
 				}
 				continue;
 			}
 			$seen[spl_object_id($ifd)] = true;
+			if ($tag !== null) {
+				$holding[spl_object_id($tag)][$place] = true;
+			}
 			$all[] = $ifd;
 			$edges = [];
 			foreach ($ifd->getTags() as $field) {
@@ -3176,7 +3267,10 @@ class TIFFDocument
 				$layout['subs'][$id] = [];
 			}
 			foreach ($tag->getSubIfds() as $child) {
-				$layout['subs'][$id][] = $this->layoutIfd($child, $cursor, $pins);
+				// A field that lies in two directories holds what it names in the first.
+				if (!isset($this->_tables[spl_object_id($child)])) {
+					$layout['subs'][$id][] = $this->layoutIfd($child, $cursor, $pins);
+				}
 			}
 		}
 		return $layout;

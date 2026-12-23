@@ -20,7 +20,6 @@ use Belisoful\Image\ImageGraphicsMode;
 use Belisoful\Image\Photoshop8BIM;
 use Belisoful\Image\PrivacyCategory;
 use Belisoful\Image\Stream\BinaryReader;
-use Belisoful\Image\Stream\StreamIO;
 use Belisoful\Image\Util\EscCharsetConverter;
 use Belisoful\Image\Util\MultibyteString;
 use Belisoful\Image\Util\Utf8Converter;
@@ -441,6 +440,10 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 * Parses an IPTC block and returns a populated instance on success.
 	 * @param mixed &$iptc_block The data, a stream, or [source, length, offset].
 	 * @param ?string $charset The fallback charset; null uses the application globalization or 'ASCII'.
+	 * @throws \RuntimeException When a stream ends before the stated length, or cannot be
+	 *   read.
+	 * @throws \UnexpectedValueException When a stream holds, or the stated length is, more
+	 *   than the {@see ImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|IPTC The parsed metadata, or false on failure.
 	 */
 	public static function parse(mixed &$iptc_block, ?string $charset = null): false|IPTC
@@ -616,6 +619,10 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 	 * the surrounding parse.
 	 * @param mixed &$iptc_block The data, stream, or [source, length, offset].
 	 * @param ?string $charset The fallback charset; null uses the application globalization or 'ASCII'.
+	 * @throws \RuntimeException When a stream ends before the stated length, or cannot be
+	 *   read.
+	 * @throws \UnexpectedValueException When a stream holds, or the stated length is, more
+	 *   than the {@see ImageFile::getMaxFileSize() file ceiling}.
 	 * @return bool Whether the block parsed successfully.
 	 */
 	public function read(mixed &$iptc_block, ?string $charset = null): bool
@@ -640,9 +647,17 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			if ($restore !== null && $start !== $restore) {
 				$io->seek($start);
 			}
-			$iptc_block = $size === null ? StreamIO::readAll($source) : $io->readBytes((int) $size);
-			if ($restore !== null) {
-				$io->seek($restore);   // an inline read leaves the surrounding parse position intact
+			try {
+				if ($size === null) {
+					$iptc_block = static::boundedBytes($source);
+				} else {
+					ImageFile::assertFileSize((int) $size);
+					$iptc_block = $io->readBytes((int) $size);
+				}
+			} finally {
+				if ($restore !== null) {
+					$io->seek($restore);   // an inline read leaves the surrounding parse position intact
+				}
 			}
 			$position = 0;
 		}
@@ -1975,7 +1990,7 @@ class IPTC implements \IteratorAggregate, \ArrayAccess, \Countable, PrivacyScrub
 			is_int($item) => $item,
 			is_float($item) => is_finite($item) && floor($item) === $item && abs($item) < 2 ** 53 ? (int) $item : -1,
 			is_bool($item) => -1,
-			default => preg_match('/^\s*\+?(\d{1,19})\s*$/D', (string) $item, $digits) === 1 ? (int) $digits[1] : -1,
+			default => preg_match('/^[\x09-\x0D\x20]*\+?(\d{1,19})[\x09-\x0D\x20]*$/D', (string) $item, $digits) === 1 ? (int) $digits[1] : -1,
 		};
 		if ($number < 0 || $number > $greatest) {
 			throw new \InvalidArgumentException(sprintf('IPTC dataset \'%s\' holds a whole number from 0 to %d, and \'%s\' was given.', $key, $greatest, is_bool($item) ? var_export($item, true) : (string) $item));

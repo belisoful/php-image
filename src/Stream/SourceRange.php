@@ -26,6 +26,10 @@ use Psr\Http\Message\StreamInterface;
  * the source's own, which is how a part of a payload that was never read is blanked without
  * reading the rest of it.  Every way of taking the bytes gives the patched ones.
  *
+ * It may be **edited** ({@see withEdit()}) where the places are more than should be held:
+ * a function is given the bytes when they are taken and gives them back changed, so a
+ * range short enough to be read whole is changed in any number of places for nothing.
+ *
  * The source stream must stay open and seekable for the life of the range.
  *
  * @author Brad Anderson <belisoful@icloud.com>
@@ -51,6 +55,21 @@ final class SourceRange
 	 *   kept of began ({@see clip()}).
 	 */
 	private array $patches = [];
+
+	/** @var ?self The range whose bytes this one edits, or null when it is not edited or edits the source's own. */
+	private ?self $unedited = null;
+
+	/** @var ?\Closure(string, int): string What makes the bytes of this range of the unedited one's. */
+	private ?\Closure $edit = null;
+
+	/** @var int The number the edit is given with the bytes, which tells it which range they are of. */
+	private int $editNumber = 0;
+
+	/** @var int Where in the source the bytes the edit is given begin. */
+	private int $editFrom = 0;
+
+	/** @var int How many bytes the edit is given. */
+	private int $editLength = 0;
 
 	/**
 	 * Returns the payload length in bytes.
@@ -82,8 +101,35 @@ final class SourceRange
 	 */
 	public function withPatches(array $patches): self
 	{
-		$range = new self($this->source, $this->offset, $this->length);
+		$range = clone $this;
 		$range->patches = $this->clip(array_merge($this->patches, $patches), 0, $this->length);
+		return $range;
+	}
+
+	/**
+	 * Returns this range with its bytes changed by a function, which is given all of them
+	 * each time bytes of the range are taken and gives back as many.  Nothing is read
+	 * until then and nothing is held after, so what a function changes in any number of
+	 * places costs nothing to keep, where a run for each of them ({@see withPatches()})
+	 * would.  The range is read whole for it, though a slice of it be all that is asked
+	 * for: a caller edits no range longer than it may read whole.
+	 *
+	 * One function serves any number of ranges, which is what a caller with many of them
+	 * gives it: it is told which one the bytes are of by the number the range was edited
+	 * with, and what is held for each is the range and that number: the range that is
+	 * edited is kept beside it only where it is itself more than a place in the source.
+	 * @param \Closure(string, int): string $edit What changes the bytes, the same way each time.
+	 * @param int $number What the function is given beside the bytes. Default 0.
+	 * @return self The edited range, of the same length.
+	 */
+	public function withEdit(\Closure $edit, int $number = 0): self
+	{
+		$range = new self($this->source, $this->offset, $this->length);
+		$range->unedited = $this->edit === null && $this->patches === [] ? null : $this;
+		$range->edit = $edit;
+		$range->editNumber = $number;
+		$range->editFrom = $this->offset;
+		$range->editLength = $this->length;
 		return $range;
 	}
 
@@ -139,7 +185,9 @@ final class SourceRange
 	public function slice(int $from, int $length): self
 	{
 		$from = max(0, min($from, $this->length));
-		$range = new self($this->source, $this->offset + $from, max(0, min($length, $this->length - $from)));
+		$range = clone $this;
+		$range->offset += $from;
+		$range->length = max(0, min($length, $this->length - $from));
 		// The first run that ends after the slice begins.
 		$low = 0;
 		$high = count($this->patches);
@@ -161,11 +209,13 @@ final class SourceRange
 	}
 
 	/**
-	 * Copies the payload from the source to a target in bounded memory.
+	 * Copies the payload from the source to a target in bounded memory; an edited range
+	 * ({@see withEdit()}) is read whole for it.
 	 * @param mixed $target A writable {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @throws \InvalidArgumentException When the target is neither.
 	 * @throws \RuntimeException When the source was closed or no longer seeks, ends before
-	 *   the range does or cannot be read, or the target stops accepting bytes.
+	 *   the range does or cannot be read, the target stops accepting bytes, or an edit gave
+	 *   back another number of bytes than it was given.
 	 * @return int The number of bytes written (equal to {@see getLength()}).
 	 */
 	public function writeTo(mixed $target): int
@@ -176,12 +226,16 @@ final class SourceRange
 		if (!$open) {
 			throw new \RuntimeException('The source stream of a range left in it was closed, or no longer seeks.');
 		}
+		$edited = $this->edit === null ? null : ($this->edit)(($this->unedited ?? new self($this->source, $this->editFrom, $this->editLength))->read(), $this->editNumber);
+		if ($edited !== null && strlen($edited) !== $this->editLength) {
+			throw new \RuntimeException(sprintf('An edit of a range of %d bytes gave back %d.', $this->editLength, strlen($edited)));
+		}
 		$written = 0;
 		$at = 0;
 		// The runs lie in order and none over another ({@see clip()}).
 		foreach ($this->patches as [$from, $bytes]) {
 			if ($from > $at) {
-				$written += StreamIO::copyRange($this->source, $this->offset + $at, $from - $at, $target);
+				$written += $this->copyRun($edited, $at, $from - $at, $target);
 			}
 			if (is_int($bytes)) {
 				for ($left = $bytes; $left > 0; $left -= $piece) {
@@ -192,7 +246,22 @@ final class SourceRange
 			}
 			$at = $from + (is_int($bytes) ? $bytes : strlen($bytes));
 		}
-		return $written + StreamIO::copyRange($this->source, $this->offset + $at, $this->length - $at, $target);
+		return $written + $this->copyRun($edited, $at, $this->length - $at, $target);
+	}
+
+	/**
+	 * Copies a run of the range that no patch covers.
+	 * @param ?string $edited The edited bytes, or null when the range is not edited.
+	 * @param int $at Where the run begins in this range.
+	 * @param int $length Its length.
+	 * @param mixed $target The target.
+	 * @return int The number of bytes written.
+	 */
+	private function copyRun(?string $edited, int $at, int $length, mixed $target): int
+	{
+		return $edited === null
+			? StreamIO::copyRange($this->source, $this->offset + $at, $length, $target)
+			: StreamIO::writeAll($target, substr($edited, $this->offset - $this->editFrom + $at, $length));
 	}
 
 	/**

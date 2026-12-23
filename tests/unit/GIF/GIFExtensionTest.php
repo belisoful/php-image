@@ -86,4 +86,52 @@ class GIFExtensionTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], GIFExtension::truncateSubBlocks($blocks, -3));
 		self::assertSame([], GIFExtension::truncateSubBlocks([], 4));
 	}
+
+	public function testAnExtensionIsRefusedForWhatItCannotBeWrittenWith()
+	{
+		// A graphic control of fewer than its four bytes was written, and no reader opened
+		// the file; a sub-block that is no string was found out only when it was.
+		$control = new GIFExtension(GIFBlockType::GraphicControlLabel, ["\x00\x05", "\x00\x00"]);
+		$comment = GIFExtension::comment('abc');
+		$refused = [];
+		foreach ([
+			static fn () => new GIFExtension(GIFBlockType::GraphicControlLabel),
+			static fn () => new GIFExtension(GIFBlockType::GraphicControlLabel, ["\x04"]),
+			static fn () => new GIFExtension(GIFBlockType::CommentLabel, [['no string']]),
+			static fn () => $control->setSubBlocks(["\x00\x05", "\x00"]),
+			static fn () => $control->setData("\x00\x05"),
+			static fn () => $comment->setLabel(GIFBlockType::GraphicControlLabel),
+		] as $index => $call) {
+			try {
+				$call();
+			} catch (\InvalidArgumentException $e) {
+				$refused[$index] = $e->getMessage();
+			}
+		}
+		self::assertSame([
+			'A GIF graphic control extension holds four bytes; 0 were given.',
+			'A GIF graphic control extension holds four bytes; 1 were given.',
+			'A GIF sub-block list holds a array; every entry must be a string of bytes.',
+			'A GIF graphic control extension holds four bytes; 3 were given.',
+			'A GIF graphic control extension holds four bytes; 2 were given.',
+			'A GIF graphic control extension holds four bytes; 3 were given.',
+		], $refused);
+		self::assertSame(["\x00\x05", "\x00\x00"], $control->getSubBlocks());
+		self::assertSame([GIFBlockType::CommentLabel, 'abc'], [$comment->getLabel(), $comment->getData()]);
+		$comment->setData('abcd');
+		$comment->setLabel(GIFBlockType::GraphicControlLabel);
+		self::assertSame("\x21\xf9\x04abcd\x00", $comment->toBinary());
+	}
+
+	public function testOnlyAnApplicationOfElevenBytesIsWrittenRaw()
+	{
+		// The raw form is told by the eleven bytes of the identity: under any other name, or
+		// another label, it is read as sub-blocks, and the payload's bytes as their lengths.
+		$long = GIFExtension::rawApplication(GIFImage::XmpIdentity, '<x/>');
+		$long->setSubBlocks([GIFImage::XmpIdentity . '!', '<x/>']);
+		self::assertSame("\x21\xff\x0c" . GIFImage::XmpIdentity . "!\x04<x/>\x00", $long->toBinary());
+		$other = GIFExtension::rawApplication(GIFImage::XmpIdentity, '<x/>');
+		$other->setLabel(GIFBlockType::CommentLabel);
+		self::assertSame("\x21\xfe\x0b" . GIFImage::XmpIdentity . "\x04<x/>\x00", $other->toBinary());
+	}
 }

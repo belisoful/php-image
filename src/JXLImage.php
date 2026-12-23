@@ -14,6 +14,7 @@ use Belisoful\Image\BMFF\BMFFBox;
 use Belisoful\Image\Meta\EXIF;
 use Belisoful\Image\Meta\IPTC;
 use Belisoful\Image\Meta\JUMBF\JUMBFBox;
+use Belisoful\Image\Meta\XMP;
 use Belisoful\Image\Stream\BinaryReader;
 use Belisoful\Image\Stream\SourceRange;
 use Belisoful\Image\Stream\StreamIO;
@@ -63,7 +64,8 @@ use Belisoful\Image\Stream\StreamIO;
  * is taken from what the boxes after it may be, whether it opened or not, and no more
  * than {@see MaxOpenedBoxes} of them are measured, so that the time a file takes is
  * bounded by its length and not by what its boxes claim to hold.  A box past either is
- * not opened ({@see BrotliOverBudget}).
+ * not opened ({@see BrotliOverBudget}).  A scrub writes a box it has cleaned as the plain
+ * box, and one there is no room to write so is left as it was ({@see BrotliNoRoom}).
  * {@see getCanOpenBrotli()} tells whether compressed boxes are opened here, and
  * {@see getUnreadData()} says of each one that was not why it was not.
  *
@@ -88,8 +90,16 @@ use Belisoful\Image\Stream\StreamIO;
  * stands for one the format never compresses, a first `Exif` box that does not read, what
  * an `Exif` box holds ahead of its block, and bytes after the last box
  * ({@see getTrailingLength()}) are each reported and removed when that is asked.  Which
- * compressed boxes open is found once for all of them ({@see judgeBoxes()}), and no more
- * second copies of a carrier are read than a scrub cleans.
+ * compressed boxes open is found once for all of them ({@see judgeBoxes()}), and once for
+ * a whole scrub, and no more second copies of a carrier are read than a scrub cleans.
+ *
+ * What a scrub does not reach is inside the codestream: a codestream is coded data that
+ * says nowhere how long it is, and where it ends is found only by decoding it, so bytes
+ * after its end -- in its box, in its last part, or appended to a bare codestream, which
+ * has no box to end it -- are neither found nor removed.  A box of a gain map
+ * ({@see GainMapBox}) is kept with the picture and is named by {@see getUnreadData()} for
+ * as long as it is there, since nothing here reads what it holds
+ * ({@see setRemoveGainMap()}).
  *
  * @author Brad Anderson <belisoful@icloud.com>
  * @see https://www.iso.org/standard/85253.html ISO/IEC 18181-2 (JPEG XL file format)
@@ -158,6 +168,16 @@ class JXLImage extends ImageFile
 	 */
 	public const JpegReconstructionBox = 'jbrd';
 
+	/**
+	 * The box holding a gain map, by which a picture is shown on a display of another
+	 * range (ISO 21496-1): its numbers, the colour encoding or the compressed colour
+	 * profile it is applied in, and the map, a codestream of its own.
+	 */
+	public const GainMapBox = 'jhgm';
+
+	/** @var string What {@see getUnreadData()} calls a gain map, which is not read. */
+	public const GainMap = 'gain map not read';
+
 	/** The EXIF box: a four-byte offset to the TIFF header, then the TIFF block. */
 	public const ExifBox = 'Exif';
 
@@ -214,6 +234,15 @@ class JXLImage extends ImageFile
 	 */
 	public const MaxOpenedBoxes = 64;
 
+	/**
+	 * Why a scrub left a compressed box as it was: written as the plain box it is once it
+	 * is cleaned, it would leave a file there is no room to read again
+	 * ({@see undoWithoutRoom()}).  It opens and is read as before; the report names it
+	 * among the compressed boxes that were not opened, since it still holds what the scrub
+	 * was to remove.
+	 */
+	public const BrotliNoRoom = 'no room to write what it opens to once it is cleaned';
+
 	/** The name a scrub's report gives what compressed boxes hold after the end of their streams. */
 	public const StreamTails = 'bytes after the end of a compressed stream';
 
@@ -231,17 +260,20 @@ class JXLImage extends ImageFile
 
 	/**
 	 * @var string[] The boxes this class knows besides those: the signature and file
-	 *   type, the level, the codestream, JUMBF, and free space.  The frame index is not
+	 *   type, the level, the codestream, the gain map, JUMBF, and free space.  The frame index is not
 	 *   one of them: it holds numbers nothing here can check against the frames, a decoder
 	 *   shows the picture without it, and so it is a box of unknown purpose to a scrub.
 	 */
 	public const KnownBoxes = [
 		self::SignatureBoxType, self::FileTypeBox, self::LevelBox, self::CodestreamBox, self::PartialCodestreamBox,
-		self::JumbfBox, 'free', 'skip',
+		self::GainMapBox, self::JumbfBox, 'free', 'skip',
 	];
 
-	/** @var string[] The boxes a file has once: one of them found again is of unknown purpose. */
-	public const OnceBoxes = [self::SignatureBoxType, self::FileTypeBox, self::LevelBox];
+	/**
+	 * @var string[] The boxes a file has once: one of them found after one that is in the
+	 *   form the format gives it is of unknown purpose.
+	 */
+	public const OnceBoxes = [self::SignatureBoxType, self::FileTypeBox, self::LevelBox, self::GainMapBox];
 
 	/**
 	 * @var string[] The boxes the format never compresses.  A `brob` box that stands for
@@ -267,15 +299,36 @@ class JXLImage extends ImageFile
 	/** @var ?SourceRange A bare codestream that a lazy read left in its source; null for one that is held, and for a container. */
 	private ?SourceRange $_bare = null;
 
-	/** @var int How many bytes of the file are held: what a lazy read holds of its source, or all of a file read whole. */
-	private int $_held = 0;
+	/** @var bool Whether a scrub removes the gain map ({@see setRemoveGainMap()}). */
+	private bool $_removeGainMap = false;
 
 	/**
-	 * @var ?array{0: array<int, array{0: BMFFBox, 1: string}>, 1: int|string, 2: array<int, array{0: bool, 1: ?string, 2: int}>}
-	 *   What was found of the compressed boxes: each with the bytes it was judged from, the
-	 *   ceiling they were judged within or why none is opened, and of each box, by its
-	 *   object id, whether it opens, why not, and how long its stream is.  Found again
-	 *   when a box, its bytes or the ceiling is no longer what it was.
+	 * @var int How many bytes of the file were held as it was read: what a lazy read holds
+	 *   of its source, or all of a file read whole.
+	 */
+	private int $_held = 0;
+
+	/** @var int How much more than that the boxes hold since a scrub wrote out a compressed one. */
+	private int $_grown = 0;
+
+	/**
+	 * @var array<int, array{refused: array<int, BMFFBox>, prefixed: array<int, BMFFBox>, hasWritten: bool}|true>
+	 *   The files a report of or a scrub is under way ({@see holdInPass()}), by object id:
+	 *   kept here and not in the file, a clone made in the course of one is not in it.  Of a
+	 *   scrub, the compressed boxes there was no room to write ({@see undoWithoutRoom()}),
+	 *   the boxes that held bytes before the Exif block, and whether a compressed box was
+	 *   written out.
+	 */
+	private static array $_passes = [];
+
+	/**
+	 * @var ?array{0: array<int, array{0: BMFFBox, 1: string}>, 1: array{0: int|string, 1: ?int, 2: ?int}, 2: array<int, array{0: bool, 1: ?string, 2: int, 3: int}>, 3: int|string, 4: int}
+	 *   What was found of the compressed boxes, by the object id of each: the box with the
+	 *   bytes it was judged from; the ceiling they were judged within or why none is
+	 *   opened, the {@see ImageFile::getMaxFileSize() file ceiling} and the memory budget;
+	 *   whether each opens, why not, how long its stream is and what it opens to; then what
+	 *   was left of the ceiling, and how many were measured.  Found again when a box, its
+	 *   bytes or a ceiling is no longer what it was.
 	 */
 	private ?array $_judged = null;
 
@@ -285,6 +338,17 @@ class JXLImage extends ImageFile
 	 *   open to the ceiling, was otherwise twenty times the ceiling held.
 	 */
 	private ?array $_openedLast = null;
+
+	/**
+	 * Copies the boxes with the file.  What was found of the compressed ones is known by the
+	 * boxes it was found of, and is found again of the copies.
+	 */
+	public function __clone()
+	{
+		parent::__clone();
+		$this->_boxes = array_map(static fn (BMFFBox $box): BMFFBox => clone $box, $this->_boxes);
+		$this->_judged = $this->_openedLast = null;
+	}
 
 	/**
 	 * Returns the format name.
@@ -328,11 +392,15 @@ class JXLImage extends ImageFile
 	 * Replaces the boxes wholesale, which also makes the file a container.  Only the last
 	 * of them may run to the end of the file ({@see BMFFBox::boundSequence()}).  The first
 	 * is the signature box, as it is of every container: written without it, the boxes
-	 * were no JPEG XL file to this class or to any reader.
+	 * were no JPEG XL file to this class or to any reader.  A bare codestream the file was
+	 * is let go, since its picture is the one among the boxes, and the size is read again
+	 * from that, or is unknown where there is none.  Bytes after the last box stay
+	 * ({@see getTrailingData()}).
 	 * @param array<int, BMFFBox> $value The boxes in file order.
 	 * @throws \InvalidArgumentException When a value is not a {@see BMFFBox}, or the first
 	 *   is not the signature box.
-	 * @throws \RuntimeException When a box follows one that is cut short.
+	 * @throws \RuntimeException When a box follows one that is cut short, or the codestream
+	 *   among them was left in a source that can no longer be read.
 	 */
 	public function setBoxes(array $value): void
 	{
@@ -341,8 +409,18 @@ class JXLImage extends ImageFile
 		if (!$first instanceof BMFFBox || $first->toBinary() !== self::Signature) {
 			throw new \InvalidArgumentException('A JPEG XL box list begins with the signature box.');
 		}
+		$before = [$this->_boxes, $this->_isBareCodestream, $this->_codestream, $this->_bare];
 		$this->_boxes = static::BoxClass::boundSequence($value);
 		$this->_isBareCodestream = false;
+		$this->_codestream = '';
+		$this->_bare = null;
+		try {
+			$this->readDimensions();
+		} catch (\RuntimeException $e) {
+			[$this->_boxes, $this->_isBareCodestream, $this->_codestream, $this->_bare] = $before;
+			throw $e;
+		}
+		$this->countHeldAgain();
 	}
 
 	/**
@@ -421,9 +499,12 @@ class JXLImage extends ImageFile
 
 	/**
 	 * Lists the boxes the codestream is read from, in its order: the first `jxlc` box
-	 * alone, or else the `jxlp` parts by their index, the last of an index where one is
-	 * stated twice.  A codestream box that is none of these is no part of the picture as
-	 * it is read here, and is of unknown purpose to a scrub.
+	 * alone, or else the `jxlp` parts by their index, the first of an index where one is
+	 * stated twice, and none after the part that says it is the last.  A codestream box
+	 * that is none of these is no part of the picture as it is read here -- a decoder
+	 * refuses a file that holds one, or stops before it -- and is of unknown purpose to a
+	 * scrub.  The parts are sorted as a list: held in an array by their indexes, which the
+	 * file chooses, they could be made to share one place of its table.
 	 * @return array<int, BMFFBox> The boxes.
 	 */
 	protected function findCodestreamBoxes(): array
@@ -433,14 +514,26 @@ class JXLImage extends ImageFile
 			return [$whole];
 		}
 		$parts = [];
-		foreach ($this->_boxes as $box) {
+		foreach ($this->_boxes as $place => $box) {
 			if ($box->getType() === self::PartialCodestreamBox && $box->getPayloadLength() >= self::PartialCodestreamIndexLength) {
 				$index = (int) unpack('N', $box->readPayload(0, self::PartialCodestreamIndexLength))[1];
-				$parts[$index & ~self::PartialCodestreamLastFlag] = $box;
+				$parts[] = [$index & ~self::PartialCodestreamLastFlag, $place, ($index & self::PartialCodestreamLastFlag) !== 0];
 			}
 		}
-		ksort($parts);
-		return array_values($parts);
+		sort($parts);
+		$boxes = [];
+		$last = null;
+		foreach ($parts as [$index, $place, $isLast]) {
+			if ($index === $last) {
+				continue;
+			}
+			$last = $index;
+			$boxes[] = $this->_boxes[$place];
+			if ($isLast) {
+				break;
+			}
+		}
+		return $boxes;
 	}
 
 	/**
@@ -460,7 +553,9 @@ class JXLImage extends ImageFile
 	 * its header says it carries one: the profile is coded with the picture, and a scrub
 	 * keeps it, whatever it is asked -- removed, the colours of the picture would change,
 	 * and only encoding it again takes the profile out.  It is named here for as long as it
-	 * is there, so that a scrub of every category does not seem to have left nothing.
+	 * is there, so that a scrub of every category does not seem to have left nothing.  So is
+	 * a gain map ({@see GainMap}), which is part of how the picture is shown and is kept
+	 * unless {@see setRemoveGainMap()} says otherwise.
 	 * @param int $types The {@see PrivacyCategory::Unread} kinds to report. Default all three.
 	 * @return array<string, string> What is unread, by name, with what it is.
 	 */
@@ -470,7 +565,102 @@ class JXLImage extends ImageFile
 		if ($types & PrivacyCategory::UnreadCarrier && $this->getSizeHeader()?->getHoldsProfile() === true) {
 			$unread[self::CodestreamProfile] = '1 profile: coded with the picture, and kept: it cannot be taken out without encoding the picture again';
 		}
+		$map = $types & PrivacyCategory::UnreadCarrier && !$this->_removeGainMap ? $this->findGainMap() : null;
+		if ($map !== null) {
+			$unread[self::GainMap] = self::describeUnread(1, 'box', $map[0]->getPayloadLength(), 'kept with the picture, and not read: ' . $map[1]);
+		}
 		return $unread;
+	}
+
+	/**
+	 * Tells whether a scrub removes the gain map.
+	 * @return bool Whether it does; false unless {@see setRemoveGainMap()} asked for it.
+	 */
+	public function getRemoveGainMap(): bool
+	{
+		return $this->_removeGainMap;
+	}
+
+	/**
+	 * Says whether a scrub removes the gain map ({@see GainMapBox}).  It does not unless
+	 * this is asked for: the map is how the picture is shown on a display of another
+	 * range, and a scrubbed file is to stay the picture it was.  Nothing here reads what
+	 * the box holds, and its colour profile or its codestream may say more than the
+	 * picture does, so {@see getUnreadData()} names it whatever is asked and
+	 * {@see getGainMapLength()} says how long it is.  Asked for, it is an unread carrier
+	 * like any other, which a scrub of {@see PrivacyCategory::UnreadCarrier} removes.
+	 * @param bool $value Whether a scrub removes it.
+	 */
+	public function setRemoveGainMap(bool $value): void
+	{
+		$this->_removeGainMap = $value;
+	}
+
+	/**
+	 * Returns how long the box of the gain map is, which a scrub leaves unless
+	 * {@see setRemoveGainMap()} says otherwise.
+	 * @return int The bytes the box holds, those of a compressed box as they are
+	 *   compressed; zero where the file has no gain map.
+	 */
+	public function getGainMapLength(): int
+	{
+		return ($this->findGainMap()[0] ?? null)?->getPayloadLength() ?? 0;
+	}
+
+	/**
+	 * Finds the gain map of the file: the first box in the form of one.
+	 * @return ?array{0: BMFFBox, 1: string} The box, and what it holds in words
+	 *   ({@see describeGainMap()}); null where the file has none.
+	 */
+	private function findGainMap(): ?array
+	{
+		$judged = $this->judgeBoxes();
+		foreach ($this->_boxes as $box) {
+			$holds = $this->describeGainMap($box, $judged);
+			if ($holds !== null) {
+				return [$box, $holds];
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Tells whether a box is a gain map in the form the format gives one, and what it
+	 * holds: a version of zero, the numbers of the map behind their length in two bytes, a
+	 * colour encoding behind its length in one, a compressed colour profile behind its
+	 * length in four, and after them a codestream that states the size of its picture.  A
+	 * box of that type holding anything else is of unknown purpose.  How many bytes the
+	 * numbers are is not checked, and what they are is not read.
+	 * @param BMFFBox $box A box of the file.
+	 * @param array<int, array{0: bool, 1: ?string, 2: int, 3: int}> $judged What {@see judgeBoxes()} found.
+	 * @return ?string What the map holds, in words, and that its bytes are counted as
+	 *   compressed where they are; null for a box that is no gain map, or was not opened.
+	 */
+	protected function describeGainMap(BMFFBox $box, array $judged): ?string
+	{
+		$payload = $this->standsFor($box) === self::GainMapBox ? $this->openBox($box, $judged)[1] : null;
+		if ($payload === null || !str_starts_with($payload, "\0")) {
+			return null;
+		}
+		$at = 1;
+		$holds = [];
+		foreach (['its numbers' => ['n', 2], 'its colour encoding' => ['C', 1], 'its colour profile' => ['N', 4]] as $part => [$form, $size]) {
+			$stated = substr($payload, $at, $size);
+			if (strlen($stated) < $size) {
+				return null;
+			}
+			$length = (int) unpack($form, $stated)[1];
+			$at += $size + $length;
+			if ($length > 0) {
+				$holds[] = $part;
+			}
+		}
+		$head = substr($payload, $at, strlen(self::CodestreamSignature) + static::SizeHeaderClass::MetadataLength);
+		if (static::SizeHeaderClass::fromCodestream($head) === null) {
+			return null;
+		}
+		return ($holds === [] ? '' : implode(', ', $holds) . ' and ') . 'its own codestream'
+			. ($box->getType() === self::BrotliBox ? ' (in a compressed box, counted as compressed)' : '');
 	}
 
 	/**
@@ -478,7 +668,9 @@ class JXLImage extends ImageFile
 	 * gets null from {@see getXMP()} or {@see getEXIF()} can tell "absent" from "present
 	 * and not opened" with this: the `brotli` extension is not loaded, or the box holds
 	 * more than the {@see PNGImage::getMaxInflatedSize() inflation ceiling} allows, or it
-	 * is not a Brotli stream.
+	 * is not a Brotli stream.  Setting a carrier replaces every box of its kind, one that was
+	 * not opened among them and with nothing said, so a caller that sets a new packet where
+	 * {@see getXMP()} answers null asks this first.
 	 * @param string $type The four-character type the `brob` stands for (e.g. {@see XmlBox}).
 	 * @return bool Whether a `brob` box stands for that type.
 	 */
@@ -621,28 +813,45 @@ class JXLImage extends ImageFile
 	 * that was measured and not opened has spent what it was measured to all the same --
 	 * a file of three thousand boxes, each measured to the ceiling and refused, took half
 	 * a minute to be told so -- and no more than {@see MaxOpenedBoxes} are measured at
-	 * all.  What is found is kept until a box, its bytes or the ceiling changes.
-	 * @return array<int, array{0: bool, 1: ?string, 2: int}> For each compressed box, by
-	 *   its object id: whether it opens; why not, one of the `Brotli*` reasons; and how
-	 *   many bytes of it, after the type it stands for, are its stream.
+	 * all.  What is found is kept until a box, its bytes or a ceiling changes.
+	 *
+	 * Where it is a scrub that changes them ({@see holdInPass()}), what was found of a box
+	 * is kept whatever becomes of the others, then and after, and what a box that has gone
+	 * was measured to stays spent: judged again for each copy a scrub had written, the
+	 * boxes of a file of 14 MB took it over half a minute, and what opened could change
+	 * from one step of the scrub to the next, and to the next scrub.  A box that was cut to
+	 * its stream is the box it was.
+	 * @return array<int, array{0: bool, 1: ?string, 2: int, 3: int}> For each compressed box,
+	 *   by its object id: whether it opens; why not, one of the `Brotli*` reasons, or
+	 *   {@see BrotliNoRoom} of one that opens and that a scrub had no room to write; how many
+	 *   bytes of it, after the type it stands for, are its stream; and how many it opens to.
 	 */
 	protected function judgeBoxes(): array
 	{
-		$within = $this->getBrotliRefusal() ?? static::PngClass::getMaxInflatedSize();
+		$ceiling = $this->getBrotliRefusal() ?? static::PngClass::getMaxInflatedSize();
+		$within = [$ceiling, static::getMaxFileSize(), ImageFile::getMemoryBudget()];
 		$compressed = [];
 		foreach ($this->_boxes as $box) {
 			if ($box->getType() === self::BrotliBox) {
-				$compressed[] = [$box, $box->getPayload()];
+				$compressed[spl_object_id($box)] = [$box, $box->getPayload()];
 			}
 		}
-		if ($this->_judged !== null && $this->_judged[0] === $compressed && $this->_judged[1] === $within) {
+		$isKept = $this->_judged !== null && $this->_judged[1] === $within;
+		if ($isKept && $this->_judged[0] === $compressed) {
 			return $this->_judged[2];
 		}
+		[$known, , $before, $left, $measured] = $isKept && isset(self::$_passes[spl_object_id($this)]) ? $this->_judged : [[], $within, [], $ceiling, 0];
+		if ($known === []) {
+			$this->_openedLast = null;
+		}
 		$found = [];
-		$left = $within;
-		$measured = 0;
-		$this->_openedLast = null;
-		foreach ($compressed as [$box, $payload]) {
+		foreach ($compressed as $id => [$box, $payload]) {
+			// The box that was judged is held with what was found of it, so its id is no other's.
+			$was = $known[$id][1] ?? null;
+			if ($was !== null && ($was === $payload || ($before[$id][0] && substr($was, 0, 4 + $before[$id][2]) === $payload))) {
+				$found[$id] = $before[$id];
+				continue;
+			}
 			if (is_string($left)) {
 				$read = [null, $left, 0, 0];
 			} elseif (strlen($payload) <= 4) {
@@ -657,28 +866,251 @@ class JXLImage extends ImageFile
 			if ($read[0] !== null) {
 				$this->_openedLast = [$box, $read[0]];
 			}
-			$found[spl_object_id($box)] = [$read[0] !== null, $read[1], $read[3]];
+			$found[$id] = [$read[0] !== null, $read[1], $read[3], strlen((string) $read[0])];
 		}
-		$this->_judged = [$compressed, $within, $found];
+		$this->_judged = [$compressed, $within, $found, $left, $measured];
 		return $found;
+	}
+
+	/**
+	 * Runs a scrub or a report, through which what was found of the compressed boxes is
+	 * kept ({@see judgeBoxes()}): as the file stands when it begins, and with it for as long
+	 * as the file stays as it was left.
+	 * @param \Closure $work The scrub or the report.
+	 * @return mixed What it answers.
+	 */
+	protected function holdInPass(\Closure $work): mixed
+	{
+		$id = spl_object_id($this);
+		if (isset(self::$_passes[$id])) {
+			return parent::holdInPass($work);
+		}
+		$this->judgeBoxes();
+		self::$_passes[$id] = true;
+		try {
+			return parent::holdInPass($work);
+		} finally {
+			$this->judgeBoxes();
+			unset(self::$_passes[$id]);
+		}
+	}
+
+	/**
+	 * Removes identifying information from the whole file by category
+	 * ({@see ImageFile::clearPrivateData()}), in one pass.  Which compressed boxes open is
+	 * found before it and does not change in the course of it, nor afterwards while the file
+	 * is left as it is, so the same scrub called again removes nothing.
+	 *
+	 * A compressed box that does not open stays as it was, and so does one there is no room
+	 * to write once it is cleaned ({@see undoWithoutRoom()}), which is not counted as
+	 * cleaned; {@see getUnreadData()} reports both among the compressed boxes that were not
+	 * opened, with why.  A scrub of fewer categories leaves such boxes, whatever they hold,
+	 * so an answer of zero does not say that nothing is left: the report does.  One of
+	 * {@see PrivacyCategory::UnreadCarrier}, as the default is, removes them whole.
+	 * @param int $types The {@see PrivacyCategory} flags to remove. Default everything.
+	 * @return int The number of fields, properties, and blocks removed.
+	 */
+	public function clearPrivateData(int $types = PrivacyCategory::All): int
+	{
+		return $this->holdInPass(function () use ($types): int {
+			$scrub = &self::$_passes[spl_object_id($this)];
+			$scrub = ['refused' => [], 'prefixed' => [], 'hasWritten' => false];
+			$judged = $this->judgeBoxes();
+			foreach ($this->_boxes as $box) {
+				// One an earlier scrub had no room for is cleaned where there is room by now.
+				if (($judged[spl_object_id($box)][1] ?? null) === self::BrotliNoRoom) {
+					$scrub['refused'][spl_object_id($box)] = $box;
+				}
+			}
+			try {
+				return parent::clearPrivateData($types) + $this->settleRefused($types);
+			} finally {
+				$this->countHeldAgain($scrub['hasWritten']);
+			}
+		});
+	}
+
+	/**
+	 * Tries again the compressed boxes there was no room to write, once the rest of the file
+	 * is as the scrub leaves it: what it has removed since, and the copies that went with
+	 * the first of their kind, may have made the room.  Once is enough: a box makes room by
+	 * being written only where the file is shorter for it, and that one was never refused.
+	 * Those still left are not counted as cleaned, and are removed whole where unread
+	 * carriers are asked for, and named by the report otherwise.
+	 * @param int $types The {@see PrivacyCategory} flags the scrub removes.
+	 * @return int What is to be added to the number the scrub removed.
+	 */
+	private function settleRefused(int $types): int
+	{
+		$scrub = &self::$_passes[spl_object_id($this)];
+		$counted = [];
+		foreach ($scrub['refused'] as $id => $box) {
+			$counted[$id] = $this->writeRefused($box, $types);
+		}
+		$left = array_filter($scrub['refused'], fn (BMFFBox $box): bool => in_array($box, $this->_boxes, true));
+		$uncounted = array_sum(array_intersect_key($counted, $left));
+		if ($scrub['prefixed'] !== [] && array_diff_key($scrub['prefixed'], $left) === []) {
+			$uncounted++;   // counted once for all of them, and none was written
+		}
+		if ($left === []) {
+			return -$uncounted;
+		}
+		if ($types & PrivacyCategory::UnreadCarrier) {
+			$this->removeBoxes($left);
+			return 1 - $uncounted;
+		}
+		$this->judgeBoxes();
+		foreach ($left as $id => $box) {
+			$this->_judged[2][$id][1] = self::BrotliNoRoom;
+		}
+		return -$uncounted;
+	}
+
+	/**
+	 * Cleans and writes a compressed box there was no room for, as the scrub does.
+	 * @param BMFFBox $box The box.
+	 * @param int $types The {@see PrivacyCategory} flags the scrub removes.
+	 * @return int How much the scrub counted for it.
+	 */
+	private function writeRefused(BMFFBox $box, int $types): int
+	{
+		$count = 0;
+		foreach ($this->findCopies() as [$kind, $read, $write, $held, $isFirst]) {
+			$carrier = match (true) {
+				$held !== $box => null,
+				!$isFirst => $this->readFurtherCarrier($kind, $read()),
+				$kind === 'XMP' => $this->getXMP(),
+				default => $this->getEXIF(),
+			};
+			if ($carrier === null) {
+				continue;
+			}
+			$this->handProfileHeader($carrier);
+			$count = $carrier->clearPrivateData($types);
+			if ($count === 0) {
+				$this->clearExifPrefixes($types & PrivacyCategory::UnknownBlock ? $this->findExifPrefixes() : []);
+			} elseif (!$isFirst) {
+				$write($carrier instanceof XMP ? $carrier->toPacketText(false) : $carrier->toBinary());
+			} elseif ($carrier instanceof XMP) {
+				$this->setXMP($carrier);
+			} else {
+				$this->setEXIF($carrier);
+			}
+		}
+		return $count;
+	}
+
+	/**
+	 * Puts the boxes back as they were where a scrub has just written out a compressed box
+	 * and there is no room for it.  Cleaned, a box is written plain, which can be sixty
+	 * thousand times the box, and longer than what it opened to: a packet of `>` is written
+	 * as one of `&gt;`.  So it is asked here, of the boxes as they are to be written, and
+	 * nothing is reckoned ahead: what is held of them is to fit where the file does, with
+	 * room to read each carrier again ({@see hasRoom()}).  A box that is written no longer
+	 * than it was compressed is always written.
+	 * @param ?BMFFBox $box The box that was written over.
+	 * @param BMFFBox $with The box in its place.
+	 * @param array<int, BMFFBox> $before The boxes as they were.
+	 */
+	private function undoWithoutRoom(?BMFFBox $box, BMFFBox $with, array $before): void
+	{
+		$id = spl_object_id($this);
+		if (!is_array(self::$_passes[$id] ?? null) || $box?->getType() !== self::BrotliBox) {
+			return;
+		}
+		self::$_passes[$id]['hasWritten'] = true;
+		if ($with->getPayloadLength() > $box->getPayloadLength() && !$this->hasRoom($before, self::$_passes[$id]['refused'])) {
+			$this->_boxes = $before;
+			self::$_passes[$id]['refused'][spl_object_id($box)] = $box;
+		}
+	}
+
+	/**
+	 * Tells whether the boxes, with a compressed one just written out, fit where the file does --
+	 * under the {@see ImageFile::getMaxFileSize() file ceiling}, and in the
+	 * {@see ImageFile::getMemoryBudget() memory budget} whatever that ceiling was set to --
+	 * and leave the room to read each carrier again.  A block, and a packet after the first,
+	 * is read only where there is room for it ({@see allowsOpeningBox()}); one there was
+	 * none for before this one was written asks for none, and nor does one that is still to
+	 * be written.
+	 * @param array<int, BMFFBox> $before The boxes as they were.
+	 * @param array<int, BMFFBox> $refused The compressed boxes still to be written, by object id.
+	 * @return bool Whether there is room.
+	 */
+	private function hasRoom(array $before, array $refused): bool
+	{
+		$judged = $this->_judged[2] ?? [];
+		$was = max($this->getHeldSize(), $this->measureHeld($before));
+		$longest = 0;
+		$hasPacket = false;
+		foreach ($this->_boxes as $box) {
+			if (!in_array($box->getType(), [self::BrotliBox, ...self::ReadOnceBoxes], true)) {
+				continue;
+			}
+			[$type, $opens, , , $length] = $this->judgeBox($box, $judged);
+			if (!$opens || !in_array($type, self::ReadOnceBoxes, true)) {
+				continue;
+			}
+			$isRead = !isset($refused[spl_object_id($box)]) && ImageFile::allowsCost($length * ImageFile::BudgetBytesPerFileByte, $was);
+			if ($isRead && ($type === self::ExifBox || $hasPacket)) {
+				$longest = max($longest, $length);
+			}
+			$hasPacket = $hasPacket || $type === self::XmlBox;
+		}
+		$held = $this->measureHeld($this->_boxes);
+		$ceiling = static::getMaxFileSize();
+		// Where the caller set the ceiling the bytes held cost nothing: what was added does.
+		$grown = max(0, $held - $this->_held);
+		return ($ceiling === null || $held <= $ceiling)
+			&& ImageFile::allowsCost(($grown + $longest) * ImageFile::BudgetBytesPerFileByte, $held - $grown);
+	}
+
+	/**
+	 * Counts what is held again, from the boxes there are, where a scrub has written out a
+	 * compressed box, then or before.  Counted from them and not added up from what was
+	 * written, it goes down as well, with a copy a write drops or boxes that are put back,
+	 * and never under what was read: a carrier there was no room to read in a scrub would
+	 * be read, and cleaned, by the next.
+	 * @param bool $hasWritten Whether a scrub has just written one out.
+	 */
+	private function countHeldAgain(bool $hasWritten = false): void
+	{
+		if ($hasWritten || $this->_grown !== 0) {
+			$this->_grown = max(0, $this->measureHeld($this->_boxes) - $this->_held);
+		}
+	}
+
+	/**
+	 * Adds up the bytes boxes are written as, but for what a lazy read left in its source.
+	 * @param array<int, BMFFBox> $boxes The boxes of the file.
+	 * @return int The bytes held.
+	 */
+	private function measureHeld(array $boxes): int
+	{
+		$held = strlen($this->_remainder);
+		foreach ($boxes as $box) {
+			$held += ($box->getUsesLargeSize() ? 16 : 8) + ($box->getIsDeferred() ? 0 : $box->getPayloadLength());
+		}
+		return $held;
 	}
 
 	/**
 	 * Tells what a box is and whether it can be read, without reading it: a box that is
 	 * not compressed can, and a `brob` box when {@see judgeBoxes()} found that it opens.
 	 * @param BMFFBox $box A box of the file.
-	 * @param ?array<int, array{0: bool, 1: ?string, 2: int}> $judged What
+	 * @param ?array<int, array{0: bool, 1: ?string, 2: int, 3: int}> $judged What
 	 *   {@see judgeBoxes()} found, from a caller that asks of many boxes: found again for
 	 *   each, a file of ten thousand small compressed boxes was gone through ten thousand
 	 *   times.
-	 * @return array{0: string, 1: bool, 2: ?string, 3: int} The type the box is or stands
-	 *   for, whether it can be read, why not, one of the `Brotli*` reasons, and for a
-	 *   compressed box that opens how many bytes of it are its stream.
+	 * @return array{0: string, 1: bool, 2: ?string, 3: int, 4: int} The type the box is or
+	 *   stands for, whether it can be read, why not, one of the `Brotli*` reasons, for a
+	 *   compressed box that opens how many bytes of it are its stream, and how many bytes
+	 *   the box holds, opened.
 	 */
 	protected function judgeBox(BMFFBox $box, ?array $judged = null): array
 	{
 		if ($box->getType() !== self::BrotliBox) {
-			return [$box->getType(), true, null, 0];
+			return [$box->getType(), true, null, 0, $box->getPayloadLength()];
 		}
 		return [$this->standsFor($box), ...($judged ?? $this->judgeBoxes())[spl_object_id($box)]];
 	}
@@ -689,7 +1121,7 @@ class JXLImage extends ImageFile
 	 * held at a time, so a box asked for after another is read again: as the stream it was
 	 * measured to be, with no second measuring.
 	 * @param BMFFBox $box A box of the file.
-	 * @param ?array<int, array{0: bool, 1: ?string, 2: int}> $judged What
+	 * @param ?array<int, array{0: bool, 1: ?string, 2: int, 3: int}> $judged What
 	 *   {@see judgeBoxes()} found, from a caller that asks of many boxes.
 	 * @return array{0: string, 1: ?string, 2: ?string} The type; the payload, null for a
 	 *   compressed box that was not opened; and why it was not, one of the `Brotli*`
@@ -762,7 +1194,8 @@ class JXLImage extends ImageFile
 
 	/**
 	 * Returns the EXIF metadata of the `Exif` box, compressed or not, stepping over the
-	 * four-byte offset that precedes the TIFF header.
+	 * four-byte offset that precedes the TIFF header, and over the signature of a JPEG
+	 * segment, which some writers put there.
 	 * @return ?EXIF The EXIF, or null when absent or unparsable.
 	 */
 	public function getEXIF(): ?EXIF
@@ -777,7 +1210,7 @@ class JXLImage extends ImageFile
 			return null;
 		}
 		try {
-			$exif = static::ExifClass::fromTiffString($tiff);
+			$exif = static::ExifClass::fromSegment($tiff) ?: static::ExifClass::fromTiffString($tiff);
 		} catch (\RuntimeException $e) {
 			return null;
 		}
@@ -810,6 +1243,7 @@ class JXLImage extends ImageFile
 	 */
 	public function setEXIF(?EXIF $exif): void
 	{
+		$exif = $exif?->toBlock();
 		if ($exif !== null) {
 			$exif->setSignature('');   // the box holds no segment signature
 		}
@@ -853,7 +1287,7 @@ class JXLImage extends ImageFile
 	 * made ({@see BMFFBox::countSequence()}).  Read each with a count of its own, the
 	 * `jumb` boxes of a file of half a megabyte were seventy thousand boxes, and a scrub
 	 * of everything ran out of memory counting them.
-	 * @param array<int, array{0: bool, 1: ?string, 2: int}> $judged What {@see judgeBoxes()} found.
+	 * @param array<int, array{0: bool, 1: ?string, 2: int, 3: int}> $judged What {@see judgeBoxes()} found.
 	 * @return array<int, true> The `jumb` boxes that are read, each by its object id.
 	 */
 	protected function findReadJumbf(array $judged): array
@@ -879,7 +1313,7 @@ class JXLImage extends ImageFile
 
 	/**
 	 * Replaces the JUMBF boxes, writing one `jumb` box each.  An empty array drops them,
-	 * the compressed ones too.
+	 * the compressed ones too, and leaves a file that has none as it is.
 	 * @param array<int, JUMBFBox> $boxes The JUMBF boxes.
 	 * @throws \InvalidArgumentException When a value is not a {@see JUMBFBox}.
 	 */
@@ -887,11 +1321,16 @@ class JXLImage extends ImageFile
 	{
 		// Checked before anything is changed: a list that is refused leaves the file as it was.
 		$fresh = $this->toJumbBoxes($boxes);
-		$this->toContainer();
 		$kept = array_values(array_filter($this->_boxes, fn ($b) => $this->standsFor($b) !== self::JumbfBox));
-		$at = $this->metaInsertIndex($kept);
-		array_splice($kept, $at, 0, $fresh);
-		$this->setBoxes($kept);
+		if ($fresh === [] && count($kept) === count($this->_boxes)) {
+			return;   // nothing to put in and nothing to take out: a bare codestream stays one
+		}
+		if ($this->_isBareCodestream) {
+			$this->toContainer();
+			$kept = $this->_boxes;
+		}
+		array_splice($kept, $this->metaInsertIndex($kept), 0, $fresh);
+		$this->_boxes = static::BoxClass::boundSequence($kept);
 	}
 
 	/**
@@ -1017,13 +1456,15 @@ class JXLImage extends ImageFile
 	}
 
 	/**
-	 * Tells how many bytes of the file are held: all of one that was read whole, and of
-	 * one opened lazily everything but the codestream left in its source.
+	 * Tells how many bytes of the file are held: all of one that was read whole, and of one
+	 * opened lazily everything but the codestream left in its source.  After a scrub that
+	 * wrote out a compressed box it is what the boxes then hold: not counted, that was up to
+	 * sixty thousand times what was paid for.
 	 * @return int The bytes held.
 	 */
 	protected function getHeldSize(): int
 	{
-		return $this->_held;
+		return $this->_held + $this->_grown;
 	}
 
 	/**
@@ -1175,7 +1616,8 @@ class JXLImage extends ImageFile
 	 * Stores (or drops, when null) a metadata box of a type: the first box of that type,
 	 * or the first `brob` box standing for it, is replaced where it is by the plain box, and
 	 * a new one is placed before the codestream.  Every other box of the type goes,
-	 * compressed or not, so the file cannot hold two copies that disagree.
+	 * compressed or not, so the file cannot hold two copies that disagree.  Dropping a box
+	 * the file does not have changes nothing, and a bare codestream stays one.
 	 *
 	 * In a file made from a JPEG, an `Exif` or `xml ` box that replaces the one box of its
 	 * type keeps the length that box opened to, padded -- zeros after an Exif block,
@@ -1189,9 +1631,16 @@ class JXLImage extends ImageFile
 	 */
 	protected function setMetaBox(string $type, ?string $payload): void
 	{
-		$this->toContainer();
 		$old = array_values(array_filter($this->_boxes, fn (BMFFBox $box): bool => $this->standsFor($box) === $type));
+		if ($payload === null && $old === []) {
+			return;
+		}
+		$this->toContainer();
+		$before = $this->_boxes;
+		$isScrub = is_array(self::$_passes[spl_object_id($this)] ?? null);
+		$read = $isScrub && $payload !== null ? $this->findMetaBox($type) : null;
 		$payload = $payload === null || $old === [] ? $payload : $this->fitReconstructedBox($type, $old, $payload);
+		$with = new (static::BoxClass)($type, (string) $payload);
 		$boxes = [];
 		$replaced = false;
 		foreach ($this->_boxes as $box) {
@@ -1200,16 +1649,21 @@ class JXLImage extends ImageFile
 				continue;
 			}
 			if ($payload !== null && !$replaced) {
-				$boxes[] = new (static::BoxClass)($type, $payload);
+				$boxes[] = $with;
 				$replaced = true;
 			}
 		}
 		if ($payload !== null && !$replaced) {
-			array_splice($boxes, $this->metaInsertIndex($boxes), 0, [new (static::BoxClass)($type, $payload)]);
+			array_splice($boxes, $this->metaInsertIndex($boxes), 0, [$with]);
 		}
-		$this->setBoxes($boxes);
-		if ($payload === null && $old !== []) {
+		$this->_boxes = static::BoxClass::boundSequence($boxes);
+		if ($payload === null) {
 			$this->dropReconstruction($type);
+		} else {
+			$this->undoWithoutRoom($read, $with, $before);
+		}
+		if (!$isScrub) {
+			$this->countHeldAgain();
 		}
 	}
 
@@ -1275,17 +1729,15 @@ class JXLImage extends ImageFile
 	protected function readDimensions(): void
 	{
 		$header = $this->getSizeHeader();
-		if ($header !== null) {
-			$this->setWidthDirect($header->getWidth());
-			$this->setHeightDirect($header->getHeight());
-		}
+		$this->setWidthDirect($header?->getWidth());
+		$this->setHeightDirect($header?->getHeight());
 	}
 
 	/**
 	 * Finds what the container holds that this class does not read: boxes
 	 * ({@see classifyUnreadBoxes()}), what a compressed box holds after its stream
-	 * ({@see findStreamTails()}), what the Exif box holds before its block
-	 * ({@see findExifPrefix()}), and bytes after the last box.
+	 * ({@see findStreamTails()}), what an Exif box holds before its block
+	 * ({@see findExifPrefixes()}), and bytes after the last box.
 	 *
 	 * Each function removes the boxes that were found when it was made, and no others: one
 	 * that looked again for boxes of its kind found, once another had run, that the file
@@ -1319,12 +1771,12 @@ class JXLImage extends ImageFile
 				},
 			];
 		}
-		$prefix = $this->findExifPrefix();
-		if ($prefix !== null) {
+		$prefixes = $this->findExifPrefixes();
+		if ($prefixes !== []) {
 			$found['bytes before the Exif block'] = [
 				PrivacyCategory::UnknownBlock,
-				self::describeUnread(1, 'run', strlen($prefix), 'what the Exif box holds between its offset and the block'),
-				fn () => $this->clearExifPrefix(),
+				self::describeUnread(count($prefixes), 'run', array_sum(array_column($prefixes, 1)), 'what the Exif box holds between its offset and the block'),
+				fn () => $this->clearExifPrefixes($prefixes),
 			];
 		}
 		if ($this->getTrailingLength() > 0) {
@@ -1425,31 +1877,58 @@ class JXLImage extends ImageFile
 	}
 
 	/**
-	 * Finds what the Exif box that is read holds between the four-byte offset it opens
-	 * with and the block the offset leads to.  The format allows any offset, and nothing
-	 * defines what lies before the block; the signature of a JPEG segment, which some
-	 * writers put there, says nothing and is no finding.
-	 * @return ?string The bytes, or null when there are none, they are zeros or the
-	 *   signature, or the box does not read as an Exif block at all.
+	 * Finds what the Exif boxes that are read, the first and the copies a scrub cleans,
+	 * hold between the four-byte offset each opens with and the block the offset leads
+	 * to.  The format allows any offset, and nothing defines what lies before the block;
+	 * the signature of a JPEG segment, which some writers put there, says nothing and is
+	 * no finding, nor are zeros.  A box that does not read as a block at all is an unread
+	 * carrier, which goes whole: looked at in the first box alone, the bytes in the second
+	 * were reported by nothing, and were found by the next scrub once the first had gone.
+	 * @return array<int, array{0: BMFFBox, 1: int}> Each such box, and how many bytes lie
+	 *   before its block.
 	 */
-	protected function findExifPrefix(): ?string
+	protected function findExifPrefixes(): array
 	{
-		$payload = (string) $this->getMetaBox(self::ExifBox);
-		$prefix = substr($payload, 4, (int) unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]);
-		return trim($prefix, "\0") === '' || $prefix === EXIF::ExifSignature || $this->getEXIF() === null ? null : $prefix;
+		$judged = $this->judgeBoxes();
+		$first = null;
+		$held = [];
+		foreach ($this->_boxes as $index => $box) {
+			$payload = $this->standsFor($box) === self::ExifBox ? $this->openBox($box, $judged)[1] : null;
+			if ($payload === null) {
+				continue;
+			}
+			$first ??= $index;
+			$prefix = substr($payload, 4, (int) unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]);
+			if (trim($prefix, "\0") !== '' && $prefix !== static::ExifClass::ExifSignature) {
+				$held[$index] = [$box, strlen($prefix)];
+			}
+		}
+		if ($held === []) {
+			return [];
+		}
+		$read = $this->findReadCopies();
+		if ($this->getEXIF() !== null) {
+			$read[$first] = true;
+		}
+		return array_values(array_intersect_key($held, $read));
 	}
 
 	/**
-	 * Zeroes what {@see findExifPrefix()} finds: the box is written, plain, with the same
-	 * offset and zeros before the block, in the place it had.
+	 * Zeroes what {@see findExifPrefixes()} finds: each box is written, plain, with the
+	 * same offset and zeros before the block, in the place it had.
+	 * @param array<int, array{0: BMFFBox, 1: int}> $prefixes The boxes, and how many bytes
+	 *   lie before the block of each.
 	 */
-	protected function clearExifPrefix(): void
+	private function clearExifPrefixes(array $prefixes): void
 	{
-		$box = $this->findMetaBox(self::ExifBox);
-		$prefix = $this->findExifPrefix();
-		if ($box !== null && $prefix !== null) {
+		$id = spl_object_id($this);
+		foreach ($prefixes as [$box, $length]) {
+			self::$_passes[$id]['prefixed'][spl_object_id($box)] = $box;
 			$payload = (string) $this->openBox($box)[1];
-			$this->replaceBox($box, new (static::BoxClass)(self::ExifBox, substr($payload, 0, 4) . str_repeat("\0", strlen($prefix)) . substr($payload, 4 + strlen($prefix))));
+			$before = $this->_boxes;
+			$with = new (static::BoxClass)(self::ExifBox, substr($payload, 0, 4) . str_repeat("\0", $length) . substr($payload, 4 + $length));
+			$this->replaceBox($box, $with);
+			$this->undoWithoutRoom($box, $with, $before);
 		}
 	}
 
@@ -1465,15 +1944,33 @@ class JXLImage extends ImageFile
 
 	/**
 	 * Lists the copies of the Exif block and the XMP packet after the first of each that
-	 * can be read.  A compressed one is given as what it opens to, and is written back as
-	 * the plain box in its place, of the length it had where the file was made from a
-	 * JPEG ({@see fitReconstructedBox()}).  No more are listed than a scrub reads
-	 * ({@see ImageFile::MaxFurtherCopies}): every one after those is an unread carrier,
-	 * found as that without a row here ({@see classifyUnreadBoxes()}).
+	 * can be read ({@see findCopies()}).
 	 * @return array<int, array{0: string, 1: \Closure|string, 2: \Closure}> The copies by the place
 	 *   of each, as {@see ImageFile::findFurtherCopies()} gives them.
 	 */
 	protected function findFurtherCopies(): array
+	{
+		$further = [];
+		foreach ($this->findCopies() as $index => [$kind, $read, $write, , $isFirst]) {
+			if (!$isFirst) {
+				$further[$index] = [$kind, $read, $write];
+			}
+		}
+		return $further;
+	}
+
+	/**
+	 * Lists the Exif and XMP boxes that can be read, the first of each and the copies after
+	 * it.  A compressed one is given as what it opens to, and is written back as the plain
+	 * box in its place, of the length it had where the file was made from a JPEG
+	 * ({@see fitReconstructedBox()}).  No more copies are listed than a scrub reads
+	 * ({@see ImageFile::MaxFurtherCopies}): every one after those is an unread carrier,
+	 * found as that without a row here ({@see classifyUnreadBoxes()}).
+	 * @return array<int, array{0: string, 1: \Closure, 2: \Closure, 3: BMFFBox, 4: bool}> By
+	 *   the place of each: `Exif` or `XMP`, a function that reads its bytes, one that takes
+	 *   the bytes to put in its place, the box, and whether it is the first of its kind.
+	 */
+	private function findCopies(): array
 	{
 		$copies = [];
 		$seen = [];
@@ -1483,30 +1980,48 @@ class JXLImage extends ImageFile
 			if (!$opens || !in_array($type, self::ReadOnceBoxes, true)) {
 				continue;
 			}
-			if (isset($seen[$type])) {
-				if (count($copies) >= static::MaxFurtherCopies) {
-					break;
-				}
-				$read = function () use ($box, $type): string {
-					// One the budget has no room to clean is not read, and is an unread carrier.
-					$payload = (string) $this->openBox($box)[1];
-					$payload = $this->allowsOpeningBox(strlen($payload)) ? $payload : '';
-					// An Exif box opens with the four-byte offset of its TIFF header.
-					$skip = $type === self::ExifBox ? 4 + (int) (unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]) : 0;
-					return substr($payload, $skip);
-				};
-				$copies[$index] = [$type === self::ExifBox ? 'Exif' : 'XMP', $read, function (string $bytes) use ($box, $type): void {
-					$this->replaceBox($box, new (static::BoxClass)($type, $this->fitReconstructedBox($type, [$box], ($type === self::ExifBox ? pack('N', 0) : '') . $bytes)));
-				}];
+			$isFirst = !isset($seen[$type]);
+			if (!$isFirst && count($copies) - count($seen) >= static::MaxFurtherCopies) {
+				continue;
 			}
 			$seen[$type] = true;
+			$read = function () use ($box, $type): string {
+				// One the budget has no room to clean is not read, and is an unread carrier.
+				$payload = (string) $this->openBox($box)[1];
+				$payload = $this->allowsOpeningBox(strlen($payload)) ? $payload : '';
+				// An Exif box opens with the four-byte offset of its TIFF header.
+				$skip = $type === self::ExifBox ? 4 + (int) (unpack('N', str_pad(substr($payload, 0, 4), 4, "\0"))[1]) : 0;
+				return substr($payload, $skip);
+			};
+			$copies[$index] = [$type === self::ExifBox ? 'Exif' : 'XMP', $read, fn (string $bytes) => $this->writeCopy($box, $type, $bytes), $box, $isFirst];
 		}
 		return $copies;
 	}
 
 	/**
+	 * Writes a further copy of a carrier in the place of the box it was read from, plain:
+	 * an Exif block behind an offset of zero and without the signature of a segment, the
+	 * form {@see setEXIF()} writes.
+	 * @param BMFFBox $box The box the copy was read from.
+	 * @param string $type {@see ExifBox} or {@see XmlBox}.
+	 * @param string $bytes The block or the packet.
+	 */
+	private function writeCopy(BMFFBox $box, string $type, string $bytes): void
+	{
+		if ($type === self::ExifBox) {
+			$signature = static::ExifClass::ExifSignature;
+			$bytes = pack('N', 0) . (str_starts_with($bytes, $signature) ? substr($bytes, strlen($signature)) : $bytes);
+		}
+		$before = $this->_boxes;
+		$with = new (static::BoxClass)($type, $this->fitReconstructedBox($type, [$box], $bytes));
+		$this->replaceBox($box, $with);
+		$this->undoWithoutRoom($box, $with, $before);
+	}
+
+	/**
 	 * Says which boxes a scrub should know of.  A Brotli-compressed box that was not
-	 * opened is a carrier this library did not read, named apart and with why it was not.
+	 * opened is a carrier this library did not read, named apart and with why it was not,
+	 * and so is one a scrub had no room to write ({@see BrotliNoRoom}).
 	 * The JPEG reconstruction box holds the segments of the JPEG the picture was made
 	 * from, its Exif, IPTC and comments among them, and is an unread carrier; so is an
 	 * `Exif` or `xml ` box after the first that is not read and cleaned by category, a
@@ -1515,9 +2030,13 @@ class JXLImage extends ImageFile
 	 * is the box it stands for, padding that holds data included -- unless it stands for
 	 * a box the format never compresses ({@see PlainBoxes}).  That, a box the file has
 	 * once and that is found again ({@see OnceBoxes}), a level box that is not the one
-	 * byte it is, a codestream box the codestream is not read from
+	 * byte it is, a gain map that is not in the form of one ({@see describeGainMap()}), a
+	 * codestream box the codestream is not read from
 	 * ({@see findCodestreamBoxes()}), and a box of any type this class does not know are
-	 * blocks of unknown purpose.
+	 * blocks of unknown purpose.  Such a block is not the box it is named as, and does not
+	 * make the box after it a second one: a level box that was none took the level of the
+	 * picture with it.  Where a scrub is to remove the gain map ({@see setRemoveGainMap()})
+	 * each box in the form of one is a gain map, however many there are.
 	 * @return array<int, array{0: string, 1: int, 2: string}> By the box's place in the
 	 *   file: the name of its kind, the {@see PrivacyCategory::Unread} flag, and what it is.
 	 */
@@ -1535,12 +2054,15 @@ class JXLImage extends ImageFile
 		$unknown = ['boxes of unknown purpose', PrivacyCategory::UnknownBlock, 'not a box this library knows, or not one in the form the format gives it'];
 		$carrier = ['metadata boxes not read', PrivacyCategory::UnreadCarrier, 'a second copy, a block that does not read, or the segments of the JPEG the picture came from'];
 		$jumbf = $this->findReadJumbf($judged);
+		// A scrub tries again a box there was no room to write, and settles it at its end.
+		$isScrubbed = is_array(self::$_passes[spl_object_id($this)] ?? null);
 		foreach ($this->_boxes as $index => $box) {
 			[$type, $opens, $refused] = $this->judgeBox($box, $judged);
 			$isRepeat = isset($seen[$type]);
 			$isCarrier = in_array($type, self::ReadOnceBoxes, true);
+			$map = $type === self::GainMapBox ? $this->describeGainMap($box, $judged) : null;
 			$kind = match (true) {
-				!$opens => ['compressed boxes not opened', PrivacyCategory::UnreadCarrier, (string) $refused],
+				!$opens, $refused !== null && !$isScrubbed => ['compressed boxes not opened', PrivacyCategory::UnreadCarrier, (string) $refused],
 				$box->getType() === self::BrotliBox && in_array($type, self::PlainBoxes, true) => $unknown,
 				$type === self::JpegReconstructionBox,
 				$isCarrier && $isRepeat && !isset($further[$index]),
@@ -1549,8 +2071,10 @@ class JXLImage extends ImageFile
 				in_array($type, ['free', 'skip'], true) => trim((string) $this->openBox($box, $judged)[1], "\0") === ''
 					? null
 					: ['padding that holds data', PrivacyCategory::UnknownBlock, 'bytes left where free space is declared'],
+				$map !== null && $this->_removeGainMap => [self::GainMap, PrivacyCategory::UnreadCarrier, $map],
 				$isRepeat && in_array($type, self::OnceBoxes, true),
 				$type === self::LevelBox && strlen($box->getPayload()) !== 1,
+				$type === self::GainMapBox && $map === null,
 				in_array($type, self::CodestreamBoxes, true) && !isset($codestream[spl_object_id($box)]),
 				!$isCarrier && !in_array($type, self::KnownBoxes, true) => $unknown,
 				default => null,
@@ -1558,7 +2082,7 @@ class JXLImage extends ImageFile
 			if ($kind !== null) {
 				$unread[$index] = $kind;
 			}
-			if ($opens) {
+			if ($opens && $kind !== $unknown) {
 				$seen[$type] = true;
 			}
 		}

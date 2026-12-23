@@ -136,11 +136,13 @@ class PrintIM
 	 * current position to the end.
 	 * @param mixed $stream The {@see \Psr\Http\Message\StreamInterface} or PHP stream resource.
 	 * @param bool $bigEndian The byte order of the surrounding EXIF block. Default true.
+	 * @throws \UnexpectedValueException When the stream holds more than the
+	 *   {@see \Belisoful\Image\ImageFile::getMaxFileSize() file ceiling}.
 	 * @return false|static The parsed block, or false when the signature is absent.
 	 */
 	public static function fromStream(mixed $stream, bool $bigEndian = true): false|static
 	{
-		return static::parse(static::sourceBytes($stream), $bigEndian);
+		return static::parse(static::boundedBytes($stream), $bigEndian);
 	}
 
 	/**

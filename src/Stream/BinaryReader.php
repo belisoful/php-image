@@ -59,6 +59,15 @@ class BinaryReader
 	}
 
 	/**
+	 * Returns the source the reader reads.
+	 * @return resource|StreamInterface The stream or stream resource.
+	 */
+	public function getSource(): mixed
+	{
+		return $this->_source;
+	}
+
+	/**
 	 * Sets the byte order used by the multi-byte reads.
 	 * @param bool $value True to decode most-significant byte first.
 	 */
@@ -137,7 +146,8 @@ class BinaryReader
 	 * hundred bytes — would exhaust the memory limit instead of meeting the end of the
 	 * stream.
 	 * @param int $length The number of bytes to read.
-	 * @throws \RuntimeException When the source ends before $length bytes are read.
+	 * @throws \RuntimeException When the source ends before $length bytes are read, or goes
+	 *   on giving nothing without ending ({@see StreamIO::readSome()}).
 	 * @return string The bytes read.
 	 */
 	public function readBytes(int $length): string
@@ -148,9 +158,7 @@ class BinaryReader
 		$data = '';
 		while (strlen($data) < $length) {
 			$want = min($length - strlen($data), StreamIO::ReadSize);
-			$chunk = $this->_source instanceof StreamInterface
-				? $this->_source->read($want)
-				: (string) @fread($this->_source, $want);
+			$chunk = StreamIO::readSome($this->_source, $want);   // nothing only at the end
 			if ($chunk === '') {
 				throw new \RuntimeException(sprintf('Unexpected end of stream: %s bytes were needed but only %s were read.', $length, strlen($data)));
 			}

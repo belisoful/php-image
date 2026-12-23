@@ -102,6 +102,15 @@ class Makernote
 	private ?TIFFDocument $_counted = null;
 
 	/**
+	 * Copies the directories the note was decoded into with it.
+	 */
+	public function __clone()
+	{
+		$this->_ifd = $this->_ifd === null ? null : clone $this->_ifd;
+		$this->_subIfds = array_map(static fn (TIFFIfd $ifd): TIFFIfd => clone $ifd, $this->_subIfds);
+	}
+
+	/**
 	 * Registers (or unregisters, when null) the subclass decoding a maker.
 	 * @param string $maker The maker name (a {@see MakernoteTags::Headers} key).
 	 * @param ?string $class The {@see Makernote} subclass, or null to restore the default.
