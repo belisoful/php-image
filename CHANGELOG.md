@@ -8,7 +8,7 @@ This library is mirrored by [prado-image](https://github.com/belisoful/prado-ima
 carries the same features under its own naming. Entries applying to only one of the two say
 so.
 
-## [0.2.0] — unreleased
+## [0.2.0] — 2026-12-28
 
 ### Added
 
@@ -527,7 +527,8 @@ entry marked *also in v0.1.0* is in that release as well.
 The advisories published with this release, one for each vulnerability. An advisory covers
 php-image and prado-image alike unless the table says otherwise. Those credited to
 Olav Seyfarth ([nursoda](https://github.com/nursoda)) were reported privately, with files that
-show them; the others were found in the maintainer's own reviews.
+show them; the others were found in the maintainer's own reviews. A CVE identifier marked
+*pending* has been requested; once assigned, it is shown on the advisory.
 
 | CVE | Advisory | Vulnerability | Found by |
 |---|---|---|---|
