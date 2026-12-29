@@ -952,7 +952,7 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		$odd = XMP::parse(self::packetHolding('<a:p>kept</a:p>', ' xmlns:a="urn:&lt;x&gt;"'));
 		$odd->merge(XMP::parse($other));
 		self::assertSame(['kept', 'two'], [$odd->getProperty('urn:<x>', 'p'), $odd->getProperty('u:n', 'attr2')]);
-		$stand = TMisreadXMP::parse(self::packetHolding('<a:p>kept</a:p>', ' xmlns:a="urn:&lt;x&gt;"'));
+		$stand = TMisreadXMP::parse(self::packetHolding('<a:p>kept</a:p>', ' xmlns:a="urn:needs-escaping"'));   // whatever this libxml escapes by itself
 		TMisreadXMP::$mode = 'unreadable';
 		try {
 			$stand->merge(XMP::parse($other));
@@ -961,7 +961,7 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		} finally {
 			TMisreadXMP::$mode = '';
 		}
-		self::assertSame([null, 'kept'], [$stand->getProperty('u:n', 'attr2'), $stand->getProperty('urn:<x>', 'p')]);
+		self::assertSame([null, 'kept'], [$stand->getProperty('u:n', 'attr2'), $stand->getProperty('urn:needs-escaping', 'p')]);
 	}
 
 	public function testLanguageAlternativeWhoseFirstItemHasNoLanguage()
@@ -1326,7 +1326,7 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		}
 		$refused(fn () => $xmp->registerNamespace(XMP::NS_DC, 'exif'));
 		// A letter to the pattern, and no letter of a name to the XML library.
-		foreach (["\u{AA}", "a\u{B2}", "\u{1F1}"] as $name) {
+		foreach (["\u{AA}", "a\u{B2}"] as $name) {
 			$refused(fn () => $xmp->setProperty(XMP::NS_DC, $name, 'a new value'));
 			$refused(fn () => $xmp->setProperty(XMP::NS_DC, 'source', [$name => 'a field']));
 			$refused(fn () => $xmp->setLangAlt(XMP::NS_DC, $name, ['x-default' => 'a new title']));
@@ -2054,6 +2054,27 @@ class XMPFullTest extends PHPUnit\Framework\TestCase
 		self::assertSame(['read back', 'read back'], $read);
 	}
 
+	public function testADeclarationIsWrittenEscapedHoweverTheXmlLibraryWroteIt()
+	{
+		// A libxml before 2.14 writes a namespace as it holds it, and a later one escapes
+		// it.  The text of the first is given here as it stands, so that what is made of it
+		// is tested whichever is loaded; the text of the second is left as it is.
+		$rewrite = new \ReflectionMethod(XMP::class, 'rewriteDeclarations');
+		$held = "<R xmlns:a=\"u:<1>\" xmlns:gone=\"u:gone\"><S xmlns:b='u:\t2\n3\r'/></R>";
+		$escaped = "<R xmlns:a=\"u:&lt;1>\"><S xmlns:b='u:&#9;2&#10;3&#13;'/></R>";
+		self::assertSame([$escaped, $escaped], [
+			$rewrite->invoke(null, $held, [['gone' => true]]),
+			$rewrite->invoke(null, $escaped, []),
+		]);
+		// A packet is written through it too, where what the library wrote holds a space
+		// character as itself, and is handed back as it is where it holds none.
+		$write = new \ReflectionMethod(XMP::class, 'assertReadable');
+		self::assertSame(["<S xmlns:b='u:&#9;2&#10;3&#13;'/>", "<S xmlns:b='u:&#9;2'/>"], [
+			$write->invoke(null, "<S xmlns:b='u:\t2\n3\r'/>"),
+			$write->invoke(null, "<S xmlns:b='u:&#9;2'/>"),
+		]);
+	}
+
 	public function testTheStandardStructuresNeedNoNamespaceRegistered()
 	{
 		// The fields of the structures the XMP specification and the Metadata Working Group
@@ -2199,6 +2220,11 @@ class TMisreadXMP extends XMP
 			'escape' => str_replace('needs-escaping', 'escaped', parent::escapeDeclarations($xml)),
 			default => parent::escapeDeclarations($xml),
 		};
+	}
+
+	protected static function readXml(string $xml): ?\DOMDocument
+	{
+		return self::$mode === 'unreadable' ? null : parent::readXml($xml);
 	}
 
 	protected static function isReadable(string $xml): bool

@@ -2199,7 +2199,7 @@ Passing the memory limit is a fatal error that no caller can catch.
 - **The setters of XMP, IPTC, File Info and the Photoshop resources took values the next
   write would fail on, or lose** (also in v0.1.0). Each is now refused with
   `\InvalidArgumentException` before anything changes: an XMP value that lies more than
-  `XMP::MaxValueDepth` (253) elements inside its property, which libxml cannot read back once
+  `XMP::MaxValueDepth` (252) elements inside its property, which libxml cannot read back once
   written, a structure field named by a number, and a field prefix that names no namespace,
   where `foo:bar` was written in the namespace of the property; an IPTC dataset IIM does not
   define, a list for a dataset of one value, a value that is neither text nor a number, and a

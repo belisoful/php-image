@@ -1078,6 +1078,7 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 
 	public function testAFailureToOpenOrWriteIsTheDocumentedExceptionUnderAStrictHandler()
 	{
+		$picture = JPEGImage::fromString($this->jpegBytes());
 		TestErrors::throwOnWarnings();
 		try {
 			// Asked of a scheme PHP does not know, even is_dir() warns.
@@ -1092,7 +1093,7 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 				[$near, $far] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
 				fclose($far);
 				try {
-					JPEGImage::fromString($this->jpegBytes())->writeTo($near);
+					$picture->writeTo($near);
 					self::fail('a write to a broken socket was reported as made');
 				} catch (\RuntimeException $e) {
 					self::assertStringContainsString('stopped accepting bytes', $e->getMessage());

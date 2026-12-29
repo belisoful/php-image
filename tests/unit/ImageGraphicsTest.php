@@ -340,6 +340,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 	public function testGdLibraryRejectsImagickImage()
 	{
 		$this->requireImagick();
+		TestGraphics::requireGd();
 		$image = ImageGraphics::fromRgbPixels("\x00\x00\x00", 1, 1, ImageGraphicsMode::Imagick);
 		self::expectException(\InvalidArgumentException::class);
 		ImageGraphics::getLibrary(ImageGraphicsMode::GD)->rgbPixels($image);
@@ -912,13 +913,13 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 	public function testAJpegIsSizedByTheWalkItsDecoderMakes()
 	{
 		// PHP's helper gives a restart marker a length, and steps over the segments after
-		// it: one that stood before the frame hid a frame of 20,000 by 20,000 behind the
+		// it: one that stood before the frame hid a frame of 15,000 by 15,000 behind the
 		// 8 by 8 of another, and the ceiling was asked about the second.
 		$frame = static fn (int $width, int $height, int $marker = 0xC0): string => "\xFF" . chr($marker) . pack('nCnnC', 11, 8, $height, $width, 1) . "\1\x11\0";
 		$comment = "\xFF\xFE" . pack('n', 4) . 'hi';
-		$fake = $frame(20000, 20000);
+		$fake = $frame(15000, 15000);
 		$files = [
-			'hidden behind a restart marker' => ["\xFF\xD8\xFF\xD0" . pack('n', strlen($fake) + 2) . $fake . $frame(8, 8), [20000, 20000]],
+			'hidden behind a restart marker' => ["\xFF\xD8\xFF\xD0" . pack('n', strlen($fake) + 2) . $fake . $frame(8, 8), [15000, 15000]],
 			'plain' => ["\xFF\xD8" . $comment . $frame(6, 4), [6, 4]],
 			'progressive' => ["\xFF\xD8" . $frame(6, 4, 0xC2), [6, 4]],
 			'fill, stray bytes and markers of no length' => ["\xFF\xD8xx\xFF\xFF\xFF\x01\xFF\x00\xFF\xD7" . $comment . $frame(6, 4), [6, 4]],
@@ -942,11 +943,11 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 		self::assertSame($files, $seen);
 		$hidden = $files['hidden behind a restart marker'][0];
 		self::assertSame([8, 8], array_slice((array) @getimagesizefromstring($hidden), 0, 2));
-		self::assertSame([20000, 20000], (new ImageGraphicsGD())->getEncodedSize($hidden));
+		self::assertSame([15000, 15000], (new ImageGraphicsGD())->getEncodedSize($hidden));
 		TestGraphics::requireLibrary();
 		ImageGraphics::setMaxDecodedPixels(1 << 20);
 		$this->expectException(\UnexpectedValueException::class);
-		$this->expectExceptionMessage('A 20000x20000 picture exceeds the ceiling of 1048576 pixels');
+		$this->expectExceptionMessage('A 15000x15000 picture exceeds the ceiling of 1048576 pixels');
 		ImageGraphics::decode($hidden, ImageGraphics::hasGd() ? ImageGraphicsMode::GD : ImageGraphicsMode::Imagick);
 	}
 
@@ -1153,18 +1154,19 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 		self::assertSame([8, 6], ImageGraphics::getEncodedSize(ImageGraphics::encodeJpeg($image, 90), ImageGraphicsMode::Imagick));
 
 		// A GIF whose frame is larger than its screen: PHP's helper reads the screen, one
-		// pixel, and ImageMagick decodes the frame, 3,600 million.  The library that
-		// decodes is the one whose reading counts.
+		// pixel, and ImageMagick decodes the frame, 225 million.  The library that
+		// decodes is the one whose reading counts.  A side stays under the 16,000 pixels a
+		// Linux distribution's policy for ImageMagick allows, past which it sizes nothing.
 		$gif = 'GIF89a' . pack('vv', 1, 1) . "\x80\x00\x00" . "\0\0\0\xFF\xFF\xFF"
-			. ',' . pack('vvvv', 0, 0, 60000, 60000) . "\x00" . "\x02\x02\x44\x01\x00" . ';';
+			. ',' . pack('vvvv', 0, 0, 15000, 15000) . "\x00" . "\x02\x02\x44\x01\x00" . ';';
 		self::assertSame([1, 1], array_slice((array) @getimagesizefromstring($gif), 0, 2));
-		self::assertSame([60000, 60000], ImageGraphics::getEncodedSize($gif, ImageGraphicsMode::Imagick));
+		self::assertSame([15000, 15000], ImageGraphics::getEncodedSize($gif, ImageGraphicsMode::Imagick));
 		ImageGraphics::setMaxDecodedPixels(1 << 20);
 		try {
 			ImageGraphics::decode($gif, ImageGraphicsMode::Imagick);
-			self::fail('a frame of 3,600 million pixels was given to a graphics library');
+			self::fail('a frame of 225 million pixels was given to a graphics library');
 		} catch (\UnexpectedValueException $e) {
-			self::assertStringContainsString('A 60000x60000 picture exceeds the ceiling', $e->getMessage());
+			self::assertStringContainsString('A 15000x15000 picture exceeds the ceiling', $e->getMessage());
 		}
 
 		// Every frame is decoded, so every frame is counted: as wide as the widest and as
@@ -1332,6 +1334,7 @@ class ImageGraphicsTest extends PHPUnit\Framework\TestCase
 	public function testJfifCrossLibrary()
 	{
 		$this->requireImagick();
+		TestGraphics::requireGd();
 		$rgb = str_repeat("\x40\x80\xC0", 6 * 4);
 		$thumb = ImageGraphics::fromRgbPixels($rgb, 6, 4, ImageGraphicsMode::Imagick);
 

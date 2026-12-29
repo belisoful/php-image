@@ -748,9 +748,9 @@ class HostileInputTest extends PHPUnit\Framework\TestCase
 	public function testAPictureOverTheCeilingIsNotGivenToAGraphicsLibrary()
 	{
 		// A graphics library sizes a picture from its header before it reads a pixel: 693
-		// bytes that state 30,000 by 30,000 took gigabytes, in memory PHP's limit does not
+		// bytes that state 15,000 by 15,000 took gigabytes, in memory PHP's limit does not
 		// count where the library is the system's own.
-		$jpeg = "\xFF\xD8" . "\xFF\xC0\x00\x0B\x08" . pack('nn', 30000, 30000) . "\x01\x01\x11\x00" . "\xFF\xD9";
+		$jpeg = "\xFF\xD8" . "\xFF\xC0\x00\x0B\x08" . pack('nn', 15000, 15000) . "\x01\x01\x11\x00" . "\xFF\xD9";
 		// A limit a coverage run can be given too: one under what the process already holds
 		// is refused.  The budget is 8 GiB, half of what the reserve leaves.
 		$limit = (string) ini_set('memory_limit', '16395M');
@@ -761,11 +761,12 @@ class HostileInputTest extends PHPUnit\Framework\TestCase
 			ImageGraphics::setMaxDecodedPixels(1000000);
 			self::assertSame(1000000, ImageGraphics::getMaxDecodedPixels());
 			ImageGraphics::assertDecodedPixelCount(1000, 1000);
+			TestGraphics::requireLibrary();
 			try {
 				JPEGImage::fromString($jpeg)->getImage();
-				self::fail('a picture of 900 million pixels was given to a graphics library');
+				self::fail('a picture of 225 million pixels was given to a graphics library');
 			} catch (\UnexpectedValueException $e) {
-				self::assertStringContainsString('30000x30000', $e->getMessage());
+				self::assertStringContainsString('15000x15000', $e->getMessage());
 				self::assertStringContainsString('setMaxDecodedPixels', $e->getMessage());
 			}
 		} finally {
