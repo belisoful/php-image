@@ -219,6 +219,118 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 		self::assertSame('BMFF', BMFFFile::fromString($this->ftyp('zzzz', 'zzzz'))->getFormat(), 'an unknown brand is still readable');
 	}
 
+	/** @return array{0: ?int, 1: ?int} The size of a file, the same read whole and lazily. */
+	private function sizeOf(string $bytes): array
+	{
+		$file = BMFFFile::fromString($bytes);
+		$handle = fopen('php://memory', 'w+b');
+		fwrite($handle, $bytes);
+		$lazy = BMFFFile::fromStreamLazy($handle);
+		self::assertSame([$file->getWidth(), $file->getHeight()], [$lazy->getWidth(), $lazy->getHeight()]);
+		self::assertSame(bin2hex($bytes), bin2hex($file->toBinary()));
+		return [$file->getWidth(), $file->getHeight()];
+	}
+
+	/** A still of the given properties, associated with items by their one-based indexes. */
+	private function stillOfProperties(string $pitm, string $properties, array $associations): string
+	{
+		$rows = '';
+		foreach ($associations as $item => $indexes) {
+			$rows .= pack('nC', $item, count($indexes)) . pack('C*', ...$indexes);
+		}
+		return ContainerFixtures::box('ftyp', 'heic' . pack('N', 0) . 'mif1') . ContainerFixtures::fullBox('meta', $pitm
+			. ContainerFixtures::box('iprp', ContainerFixtures::box('ipco', $properties) . ContainerFixtures::fullBox('ipma', pack('N', count($associations)) . $rows)));
+	}
+
+	public function testAStillStatesTheSizeOfItsPrimaryItem(): void
+	{
+		$extents = static fn (int $width, int $height): string => ContainerFixtures::fullBox('ispe', pack('NN', $width, $height));
+		$primary = ContainerFixtures::fullBox('pitm', pack('n', 2));
+		$seen = [
+			'one picture' => $this->sizeOf(ContainerFixtures::heif()),
+			// The thumbnail comes first, and a rotation is not applied.
+			'with a thumbnail' => $this->sizeOf($this->stillOfProperties($primary, $extents(160, 120) . ContainerFixtures::box('irot', "\x01") . $extents(4032, 3024), [1 => [1], 2 => [0x82, 3]])),
+			'an extent of none, then one' => $this->sizeOf($this->stillOfProperties($primary, $extents(0, 9) . $extents(8, 0) . $extents(8, 9), [2 => [1, 2, 3]])),
+			'an extent cut short' => $this->sizeOf($this->stillOfProperties($primary, ContainerFixtures::fullBox('ispe', pack('N', 8)), [2 => [1]])),
+			'no such property' => $this->sizeOf($this->stillOfProperties($primary, $extents(8, 9), [2 => [0, 7]])),
+			'another item' => $this->sizeOf($this->stillOfProperties($primary, $extents(8, 9), [1 => [1]])),
+			'no primary item' => $this->sizeOf($this->stillOfProperties('', $extents(8, 9), [1 => [1]])),
+			'no properties' => $this->sizeOf($this->stillOfProperties($primary, '', [2 => [1]])),
+		];
+		$none = [null, null];
+		self::assertSame([
+			'one picture' => [6, 4],
+			'with a thumbnail' => [4032, 3024],
+			'an extent of none, then one' => [8, 9],
+			'an extent cut short' => $none,
+			'no such property' => $none,
+			'another item' => $none,
+			'no primary item' => $none,
+			'no properties' => $none,
+		], $seen);
+	}
+
+	public function testAMovieStatesTheSizeOfItsPictures(): void
+	{
+		// A track with the header, the coded size and the handler given; the header states
+		// its size in fixed point after the matrix.
+		$track = static function (string $handler, string $format, int $flags, float $width, float $height, int $version = 0, array $coded = [0, 0]): string {
+			$description = ContainerFixtures::sampleEntry($format, str_repeat("\0", 16) . pack('nn', ...$coded) . str_repeat("\0", 50));
+			$bytes = ContainerFixtures::track(1, $handler, $description, version: $version);
+			$at = (int) strpos($bytes, 'tkhd') + 4;
+			$bytes[$at + 3] = chr($flags);
+			return substr_replace($bytes, pack('NN', (int) ($width * 65536), (int) ($height * 65536)), $at + ($version === 1 ? 88 : 76), 8);
+		};
+		$sound = $track('soun', 'mp4a', 1, 7, 7);
+		$movie = fn (string ...$tracks): array => $this->sizeOf(ContainerFixtures::box('ftyp', 'isom' . pack('N', 0) . 'isommp41')
+			. ContainerFixtures::box('moov', ContainerFixtures::fullBox('mvhd', str_repeat("\0", 96)) . implode('', $tracks)));
+		$seen = [
+			'after the sound' => $movie($sound, $track('vide', 'avc1', 3, 1920, 1080)),
+			'a header of version 1' => $movie($track('vide', 'hvc1', 3, 3840, 2160, 1)),
+			'a part of a pixel' => $movie($track('vide', 'avc1', 3, 853.33, 479.6)),
+			'the track in use' => $movie($track('vide', 'jpeg', 0, 160, 90), $track('vide', 'avc1', 1, 640, 360)),
+			'none in use' => $movie($track('vide', 'avc1', 0, 640, 360), $track('vide', 'avc1', 0, 160, 90)),
+			'the coded size' => $movie($track('vide', 'avc1', 1, 0, 0, 0, [720, 576])),
+			'a size of none, then one' => $movie($track('vide', 'avc1', 1, 0, 0), $track('vide', 'avc1', 1, 640, 360)),
+			'a sequence of pictures' => $movie($track('pict', 'hvc1', 1, 64, 48)),
+			'a damaged handler' => $movie($track('vXde', 'avc1', 1, 640, 360)),
+			'an alpha plane' => $movie($track('auxv', 'hvc1', 1, 640, 360)),
+			'text' => $movie($track('text', 'text', 1, 640, 40)),
+			'sound alone' => $movie($sound),
+			'a movie of no tracks' => $this->sizeOf(ContainerFixtures::movie()),
+			'no header' => $movie(str_replace('tkhd', 'free', $track('vide', 'avc1', 1, 640, 360, 0, [32, 24]))),
+			'no tables' => $movie(ContainerFixtures::box('trak', ContainerFixtures::box('mdia', ContainerFixtures::fullBox('hdlr', "\0\0\0\0vide" . str_repeat("\0", 13))))),
+		];
+		$none = [null, null];
+		self::assertSame([
+			'after the sound' => [1920, 1080],
+			'a header of version 1' => [3840, 2160],
+			'a part of a pixel' => [853, 480],
+			'the track in use' => [640, 360],
+			'none in use' => [640, 360],
+			'the coded size' => [720, 576],
+			'a size of none, then one' => [640, 360],
+			'a sequence of pictures' => [64, 48],
+			'a damaged handler' => [640, 360],
+			'an alpha plane' => $none,
+			'text' => $none,
+			'sound alone' => $none,
+			'a movie of no tracks' => $none,
+			'no header' => [32, 24],
+			'no tables' => $none,
+		], $seen);
+	}
+
+	public function testAScrubAndAProfileLeaveTheSize(): void
+	{
+		$file = BMFFFile::fromString(ContainerFixtures::heif());
+		$file->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>');
+		$file->clearPrivateData();
+		self::assertSame([6, 4], [$file->getWidth(), $file->getHeight()]);
+		$file->setBoxes([$file->getBoxes()[0]]);
+		self::assertSame([null, null], [$file->getWidth(), $file->getHeight()], 'the size is that of the boxes the file has');
+	}
+
 	public function testSomethingWithoutAFtypIsRefused(): void
 	{
 		$this->expectException(\RuntimeException::class);

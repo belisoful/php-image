@@ -3301,7 +3301,7 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		}
 		self::assertSame([], $faults);
 		self::assertSame([], $file->getUnreadData(0), 'asked for no kind of unread data, the report has none');
-		self::assertSame('1 track, 309 bytes: no pictures and no sound, and kept with its samples: the tables of the movie do not say where those lie in this file', $report[BMFFFile::UnlocatedTracks]);
+		self::assertSame('1 track, 313 bytes: no pictures and no sound, and kept with its samples: the tables of the movie do not say where those lie in this file', $report[BMFFFile::UnlocatedTracks]);
 
 		// A fragment that holds no sample says nothing of any; one held as bytes may hold any.
 		$file = BMFFFile::fromString($this->movieWithTelemetry($whole, $fragment(0)));

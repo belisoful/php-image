@@ -194,6 +194,9 @@ class BMFFFile extends ImageFile
 	/** The reference type that says "this item is a small copy of that one": a thumbnail. */
 	public const ThumbnailReference = 'thmb';
 
+	/** The image spatial extents property: the width and the height of an item, as it is stored. */
+	public const SpatialExtentsProperty = 'ispe';
+
 	/** The colour information box, which is where a still keeps its ICC profile. */
 	public const ColourBox = 'colr';
 
@@ -7880,6 +7883,128 @@ class BMFFFile extends ImageFile
 	//
 	// ─── The ICC colour property ─────────────────────────────────────────────
 	//
+
+	/**
+	 * Returns the width of the picture as it is stored, before any rotation or crop the
+	 * file asks a viewer for (`irot`, `clap`, the matrix of a movie's track), as the width
+	 * of a JPEG is the one before its Exif orientation.  For a file with a primary item
+	 * it is what the item's `ispe` property states, and for a movie what the header of its
+	 * first picture track that is in use states ({@see readMovieSize()}).
+	 * @return ?int The width in pixels, or null when the file states no size, or a size of
+	 *   none in either direction.
+	 */
+	public function getWidth(): ?int
+	{
+		return $this->readPictureSize()[0] ?? null;
+	}
+
+	/**
+	 * Returns the height of the picture as it is stored ({@see getWidth()}).
+	 * @return ?int The height in pixels, or null when the file states no size, or a size of
+	 *   none in either direction.
+	 */
+	public function getHeight(): ?int
+	{
+		return $this->readPictureSize()[1] ?? null;
+	}
+
+	/**
+	 * Reads the size of the picture, or of the movie where no primary item states one.  It
+	 * is read each time it is asked for, since the boxes can be changed.
+	 * @return ?array{0: int, 1: int} The width and the height; null when there is none.
+	 */
+	private function readPictureSize(): ?array
+	{
+		return $this->readItemSize() ?? $this->readMovieSize();
+	}
+
+	/**
+	 * Reads the size the primary item is associated with, its first `ispe` property that
+	 * states one: a file holds one for its thumbnail and for each tile of a grid as well.
+	 * @return ?array{0: int, 1: int} The width and the height; null when there is none.
+	 */
+	private function readItemSize(): ?array
+	{
+		$primary = $this->getPrimaryItemId();
+		$properties = $this->getPropertyContainer()?->getChildren() ?? [];
+		if ($primary === null || $properties === []) {
+			return null;
+		}
+		foreach ($this->findAssociationBoxes() as $ipma) {
+			foreach ($this->readAssociations($ipma->getPayload())[2] as [$id, $associations]) {
+				foreach ($id === $primary ? $associations : [] as [, $index]) {
+					$property = $properties[$index - 1] ?? null;
+					$size = $property?->getType() === self::SpatialExtentsProperty ? self::sizeAt($property->getPayload(), 4, 4) : null;
+					if ($size !== null) {
+						return $size;
+					}
+				}
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Reads the size of the movie: that of its first track of pictures that is in use, or
+	 * else of its first that is not.  A track that is not in use is an alternative, or the
+	 * pictures of the chapters.  A track states the size it is shown at in its header, in
+	 * fixed point, and where that is none the size its pictures are coded in is taken
+	 * from the description of its samples.
+	 * @return ?array{0: int, 1: int} The width and the height; null when there is none.
+	 */
+	private function readMovieSize(): ?array
+	{
+		$unused = null;
+		foreach ($this->findTracks() as [$trak, , $category, $stbl]) {
+			if ($category !== 0 || !$this->isPictureTrack($trak)) {
+				continue;
+			}
+			$header = (string) $trak->getChild('tkhd')?->getPayload();
+			$size = self::sizeAt($header, str_starts_with($header, "\x01") ? 88 : 76, 4, 65536)
+				?? ($stbl instanceof BMFFBox ? self::sizeAt((string) $stbl->getChild('stsd')?->getPayload(), 40, 2) : null);
+			if ($size !== null && (ord($header[3] ?? "\0") & 1) === 1) {
+				return $size;
+			}
+			$unused ??= $size;
+		}
+		return $unused;
+	}
+
+	/**
+	 * Says whether a track is of the pictures a movie shows, by its handler, or by how it
+	 * describes its samples where its handler is of no known type.  The alpha plane of
+	 * another track is not one.
+	 * @param BMFFBox $trak The track.
+	 * @return bool Whether it is.
+	 */
+	private function isPictureTrack(BMFFBox $trak): bool
+	{
+		$media = $trak->getChild('mdia');
+		$handler = substr((string) $media?->getChild(self::HandlerBox)?->getPayload(), 8, 4);
+		if (!in_array($handler, self::MediaHandlers, true)) {
+			$descriptions = (string) $media?->getChild('minf')?->getChild('stbl')?->getChild('stsd')?->getPayload();
+			$handler = self::handlerOfEntries(array_column(iterator_to_array(static::BoxClass::scan($descriptions, min(8, strlen($descriptions))), false), 0));
+		}
+		return $handler === 'vide' || $handler === 'pict';
+	}
+
+	/**
+	 * Reads a width and the height after it.
+	 * @param string $bytes What holds them.
+	 * @param int $at Where the width begins.
+	 * @param int $width How many bytes each takes, two or four.
+	 * @param int $unit What a pixel is stated as: 65536 for a number in fixed point.
+	 * @return ?array{0: int, 1: int} The two, to the nearest pixel; null where the bytes
+	 *   end before them or either is none.
+	 */
+	private static function sizeAt(string $bytes, int $at, int $width, int $unit = 1): ?array
+	{
+		if (strlen($bytes) < $at + 2 * $width) {
+			return null;
+		}
+		$size = array_map(static fn (int $value): int => (int) round($value / $unit), array_values((array) unpack($width === 2 ? 'n2' : 'N2', $bytes, $at)));
+		return $size[0] > 0 && $size[1] > 0 ? [$size[0], $size[1]] : null;
+	}
 
 	/**
 	 * Returns the item property container, `meta`/`iprp`/`ipco`.

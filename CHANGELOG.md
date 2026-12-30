@@ -18,6 +18,10 @@ so.
   the process, the limits of one were the limits of all. The static setters work as before, and
   change the limits that apply where they are called. `Limits::setReserve()` states what a
   framework holds before a file is read.
+- **`BMFFFile::getWidth()` and `getHeight()`** answer for HEIF, AVIF, MP4 and QuickTime, where
+  they were null for every file: the size of the primary item, or that of the movie's first
+  picture track in use. It is the size as stored, before a rotation or crop the file asks for,
+  as a JPEG's is before its Exif orientation.
 - `StreamIO::registerDecorator()` says what the streams of a class wrap, so that a lazily read
   file is not written over its own source through one of them.
 
