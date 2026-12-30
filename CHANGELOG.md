@@ -24,6 +24,14 @@ its own naming. From 0.3 it requires this library.
 - `StreamIO::registerDecorator()` says what the streams of a class wrap, so that a lazily read
   file is not written over its own source through one of them.
 
+### Changed
+
+- **The memory reserve is 12 MiB**, from 11 (`ImageFile::BudgetReserve`). The library has grown,
+  and with all of its classes loaded a TIFF as long as the limits allow was a fatal error under
+  21 MiB, as was a PNG with alpha at the ceiling on decoding under 64 MiB. Every ceiling that
+  follows the budget is a little lower: under 128M a file of 14.5 MiB is read whole, where it
+  was 14.625.
+
 ### Fixed
 
 - **An exception of a stream's own kind reached the caller as it was.** PSR-7 asks a stream for a

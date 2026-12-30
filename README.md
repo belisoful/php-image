@@ -159,10 +159,10 @@ asked. And the Brotli-compressed boxes of a JPEG XL file are measured within one
 file, no more than `JXLImage::MaxOpenedBoxes` of them.
 
 All four are sized from one number, the memory budget, which unless one is set is half of what
-PHP's `memory_limit` leaves after the 11 MiB that PHP and the library's own classes stand in
-(`ImageFile::BudgetReserve`): under the stock 128M that is a file of 14.625 MiB or 29,952 parts
-— four bytes of the budget for a byte held and 2,048 for a part, so 7.3125 MiB of file with
-14,976 parts — 7.3125 MiB inflated and some 3.8 million pixels (a 1872 by 2048 raster), and a
+PHP's `memory_limit` leaves after the 12 MiB that PHP and the library's own classes stand in
+(`ImageFile::BudgetReserve`): under the stock 128M that is a file of 14.5 MiB or 29,696 parts
+— four bytes of the budget for a byte held and 2,048 for a part, so 7.25 MiB of file with
+14,848 parts — 7.25 MiB inflated and some 3.8 million pixels (a 1856 by 2048 raster), and a
 larger limit allows more in proportion. A ceiling set under zero is refused, and the one
 already set kept. A file that opens, made of every part its length left room for, was measured
 at seven eighths of the budget or under, read, scrubbed and written back. A process with no

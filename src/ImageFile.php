@@ -235,25 +235,26 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	/**
 	 * What a share of the memory limit is taken of: the limit less this much, which is what
 	 * PHP, the autoloader and the classes of this library hold before a file is read and
-	 * while one is.  Measured without opcache on PHP 8.2, 8.4 and 8.5: 1.3 MiB once the
-	 * autoloader is in, 5.0 to 5.1 MiB after the read, scrub and write of a JPEG, 8.3 to
-	 * 8.7 MiB after a TIFF, 10.4 to 10.9 MiB after a file of each of the nine containers in
-	 * one process, and 13.2 to 13.8 MiB with every source file loaded.  The ratios have no
+	 * while one is.  Measured without opcache on PHP 8.2, 8.4, 8.5 and 8.6: 1.2 MiB once the
+	 * autoloader is in, 4.9 to 5.1 MiB after the read, scrub and write of a JPEG, 8.3 to
+	 * 8.8 MiB after a TIFF, 10.4 to 10.9 MiB after a file of each of the nine containers in
+	 * one process, and 13.3 to 13.9 MiB with every source file loaded.  The ratios have no
 	 * term for it, so under a small limit a file at its ceiling otherwise ran out of memory
 	 * for want of the room the library itself stands in: with every source file loaded, a
-	 * reserve of 10.5 MiB left a TIFF the ceilings allowed a fatal error at 19 MiB on each
-	 * of those versions -- PHP takes memory in chunks of 2 MiB, so an odd limit holds what
-	 * the even one under it does while the budget is a share of more.  This is the least
-	 * whole number of MiB that left none at any limit measured from 18 to 32 MiB.  At 16
-	 * and 17 MiB the classes alone leave no room for one: with every source file loaded
-	 * such a TIFF can still be a fatal error there, as it could with every reserve
-	 * measured, up to 13 MiB; with the classes loaded as they are needed there was none
-	 * from 16 to 19 MiB either.  prado-image states 15 MiB of its own
-	 * ({@see Limits::setReserve()}), since the framework holds memory as well.  Opcache
+	 * reserve of 11 MiB left a TIFF the ceilings allowed a fatal error at 21 MiB on PHP 8.5
+	 * and 8.6 -- PHP takes memory in chunks of 2 MiB, so an odd limit holds what
+	 * the even one under it does while the budget is a share of more -- and an RGBA PNG at the
+	 * ceiling on decoding one at 64 MiB.  This is the least whole number of MiB that left
+	 * neither: no file at any limit from 18 to 32 MiB, and no such PNG at any from 64 to 256 MiB.
+	 * At 16 and 17 MiB the classes alone leave no room for one: with every source file loaded
+	 * such a TIFF can still be a fatal error there, whatever the reserve; with the classes
+	 * loaded as they are needed there was none from 16 to 19 MiB either.  A framework holds
+	 * memory as well and says how much with {@see Limits::setReserve()}: prado-image states
+	 * 19 MiB, measured in the request of a page.  Opcache
 	 * keeps the classes in shared memory: every source file loaded then holds 1.9 to 2.1 MiB
 	 * of the limit, so there this leaves room to spare.
 	 */
-	public const BudgetReserve = 0xB00000;
+	public const BudgetReserve = 0xC00000;
 
 	/** @var ?Limits The limits of the process, made when they are first asked for ({@see getDefaultLimits()}). */
 	private static ?Limits $_defaultLimits = null;

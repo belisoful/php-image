@@ -753,7 +753,7 @@ class HostileInputTest extends PHPUnit\Framework\TestCase
 		$jpeg = "\xFF\xD8" . "\xFF\xC0\x00\x0B\x08" . pack('nn', 15000, 15000) . "\x01\x01\x11\x00" . "\xFF\xD9";
 		// A limit a coverage run can be given too: one under what the process already holds
 		// is refused.  The budget is 8 GiB, half of what the reserve leaves.
-		$limit = (string) ini_set('memory_limit', '16395M');
+		$limit = (string) ini_set('memory_limit', '16396M');
 		try {
 			self::assertSame(1 << 31, ImageGraphics::getMaxDecodedPixels(), 'four bytes of the budget a pixel');
 			ini_set('memory_limit', '-1');
