@@ -56,6 +56,9 @@ class TIFFDocument
 	 */
 	public const TagClass = TIFFTag::class;
 
+	/** @var class-string<TIFFChangeLog> What the changes in progress are kept in ({@see keepChanges()}). */
+	public const ChangeLogClass = TIFFChangeLog::class;
+
 	/** The TIFF magic number following the byte-order mark. */
 	public const Magic = 42;
 
@@ -272,42 +275,13 @@ class TIFFDocument
 	private bool $_heldStale = false;
 
 	/**
-	 * @var ?list<mixed> What puts back what the changes in progress have changed, four
-	 *   entries a record: what puts it back, the object, the part of it, and what that
-	 *   part was ({@see keepChange()}); null when no change is in progress.
+	 * @var ?\WeakMap<object, TIFFChangeLog> What the changes in progress keep, by the fiber
+	 *   each is made in ({@see ImageFile::getContext()}); null when none is in progress.
 	 */
-	private static ?array $_log = null;
-
-	/**
-	 * @var array<int|string, int|true> The objects the innermost change in progress has
-	 *   kept whole, by object id, each with where its record lies in the log
-	 *   ({@see keeps()}), and the parts of directories it has kept, by object id and part
-	 *   ({@see keepsPart()}).
-	 */
-	private static array $_kept = [];
-
-	/** @var int The number of the innermost change in progress, or none ({@see getChange()}). */
-	private static int $_change = 0;
+	private static ?\WeakMap $_logs = null;
 
 	/** @var int How many changes have begun, by which each is numbered. */
 	private static int $_changes = 0;
-
-	/**
-	 * @var array<int, int> The documents, blocks and directories made while a change was
-	 *   in progress, by object id, each with the number of the change that made it
-	 *   ({@see noteMade()}): that change does not keep them, and a change inside it does.
-	 */
-	private static array $_made = [];
-
-	/** @var int The number of the outermost change in progress, or none ({@see getFirstChange()}). */
-	private static int $_first = 0;
-
-	/**
-	 * @var array<int, array{0: TIFFDocument, 1: int}> The documents that count what the changes
-	 *   in progress keep, by object id, each with the bytes of the values it counts
-	 *   ({@see holdKept()}); the records it counts as parts ({@see countRecord()}).
-	 */
-	private static array $_keepers = [];
 
 	/** @var array<string, ?\Closure> What puts back a place in each list of what the document holds ({@see register()}). */
 	private static array $_putBack = ['_heldTags' => null, '_heldIfds' => null];
@@ -446,7 +420,7 @@ class TIFFDocument
 	{
 		foreach ($this->_ifds[0]->getHolders() as $holder) {
 			if ($holder->_ifds === $this->_ifds) {
-				return self::$_keepers[spl_object_id($holder)][1] ?? 0;
+				return self::getLog()?->keepers[spl_object_id($holder)][1] ?? 0;
 			}
 		}
 		return 0;
@@ -2070,7 +2044,7 @@ class TIFFDocument
 		if ($old === $value) {
 			return;
 		}
-		if (self::$_log !== null && ($value !== null || !($old instanceof TIFFTag ? $old->getIsNew() : self::isMade($id)))) {
+		if (($log = self::getLog()) !== null && ($value !== null || !($old instanceof TIFFTag ? $old->getIsNew() : self::isMade($id, $log)))) {
 			self::keepChange(self::$_putBack[$list] ??= static function (self $document, int $id, ?object $value) use ($list): void {
 				if ($value === null) {
 					unset($document->$list[$id]);
@@ -2176,11 +2150,11 @@ class TIFFDocument
 	 */
 	private function holdKept(int $bytes): void
 	{
-		if ($bytes > 0 && self::$_log !== null) {
+		if ($bytes > 0 && ($log = self::getLog()) !== null) {
 			$this->keepState();
 			$this->_heldBytes += $bytes;
 			$id = spl_object_id($this);
-			self::$_keepers[$id] = [$this, (self::$_keepers[$id][1] ?? 0) + $bytes];
+			$log->keepers[$id] = [$this, ($log->keepers[$id][1] ?? 0) + $bytes];
 		}
 	}
 
@@ -2191,17 +2165,17 @@ class TIFFDocument
 	 * for another part ({@see ImageFile::getPartAllowance()}).  Uncounted, a scrub that cut
 	 * every field of a file of two thousand pages kept a copy of each, and a process
 	 * allowed 128 MB ran out of memory.
+	 * @param TIFFChangeLog $log What the change is kept in.
 	 * @throws \UnexpectedValueException When the document would hold more parts than are
 	 *   allowed.
 	 */
-	private function countRecord(): void
+	private function countRecord(TIFFChangeLog $log): void
 	{
 		$this->keepState();
 		if (++$this->_keptRecords % static::KeptRecordsPerPart === 0) {
 			$this->assertCounts();
 		}
-		$id = spl_object_id($this);
-		self::$_keepers[$id] ??= [$this, 0];
+		$log->keepers[spl_object_id($this)] ??= [$this, 0];
 	}
 
 	/**
@@ -2237,6 +2211,10 @@ class TIFFDocument
 	 * counted; a document read whole is not, and its change is kept only inside
 	 * another's: a HEIF whose Exif block held a Photoshop field of 15 MB, scrubbed, held
 	 * both and ran out of memory.
+	 *
+	 * A change is that of the fiber it is made in ({@see ImageFile::getContext()}): one
+	 * begun in another fiber while this one waits is no part of it, and stands where this
+	 * one is refused.
 	 * @param \Closure $change The change.
 	 * @param bool $keep Whether to keep what it changes, where no change around it does.
 	 *   Default true.
@@ -2248,45 +2226,59 @@ class TIFFDocument
 		if (!$keep) {
 			return $change();
 		}
-		$outer = self::$_log === null;
-		$mark = $outer ? 0 : count(self::$_log);
-		$kept = self::$_kept;
-		$keepers = self::$_keepers;
-		$outerChange = self::$_change;
-		self::$_log ??= [];
-		self::$_kept = [];
-		self::$_change = ++self::$_changes;
+		$log = self::getLog();
+		$outer = $log === null;
 		if ($outer) {
-			self::$_first = self::$_change;
+			$log = new (static::ChangeLogClass)();
+			self::$_logs ??= new \WeakMap();
+			self::$_logs[ImageFile::getContext()] = $log;
+		}
+		$mark = count($log->records);
+		$kept = $log->kept;
+		$keepers = $log->keepers;
+		$outerChange = $log->change;
+		$log->kept = [];
+		$log->change = ++self::$_changes;
+		if ($outer) {
+			$log->first = $log->change;
 		}
 		try {
 			$result = $change();
 			if (!$outer) {
-				$kept = self::carryKept($kept, $mark);
+				$kept = self::carryKept($log, $kept, $mark);
 			}
 			return $result;
 		} catch (\Throwable $e) {
-			for ($at = count(self::$_log) - 4; $at >= $mark; $at -= 4) {
-				(self::$_log[$at])(self::$_log[$at + 1], self::$_log[$at + 2], self::$_log[$at + 3]);
+			for ($at = count($log->records) - 4; $at >= $mark; $at -= 4) {
+				($log->records[$at])($log->records[$at + 1], $log->records[$at + 2], $log->records[$at + 3]);
 			}
 			static::cutLog($mark);
-			self::$_keepers = $keepers;   // as the documents that counted them are put back
+			$log->keepers = $keepers;   // as the documents that counted them are put back
 			throw $e;
 		} finally {
-			self::$_kept = $kept;
-			self::$_change = $outerChange;
+			$log->kept = $kept;
+			$log->change = $outerChange;
 			if ($outer) {
-				self::$_log = null;
-				self::$_made = [];
-				self::$_first = 0;
-				$counted = self::$_keepers;
-				self::$_keepers = [];
-				foreach ($counted as [$document, $held]) {
+				unset(self::$_logs[ImageFile::getContext()]);
+				if (count(self::$_logs) === 0) {
+					self::$_logs = null;
+				}
+				foreach ($log->keepers as [$document, $held]) {
 					$document->_heldBytes -= $held;
 					$document->_keptRecords = 0;
 				}
 			}
 		}
+	}
+
+	/**
+	 * Returns what the changes in progress keep in the fiber that asks
+	 * ({@see ImageFile::getContext()}).
+	 * @return ?TIFFChangeLog What they keep, or null where none is in progress in it.
+	 */
+	private static function getLog(): ?TIFFChangeLog
+	{
+		return self::$_logs === null ? null : self::$_logs[ImageFile::getContext()] ?? null;
 	}
 
 	/**
@@ -2297,16 +2289,17 @@ class TIFFDocument
 	 * a change keeps was kept once for each of them -- a file scrubbed 7,000 times in one
 	 * change kept its document, its Exif block and itself 35,000 times, none of it
 	 * counted, and was a fatal error at 128 MB.
+	 * @param TIFFChangeLog $log What the changes are kept in.
 	 * @param array<int|string, int|true> $outer What the change around has kept.
 	 * @param int $mark Where in the log this change's records begin.
 	 * @return array<int|string, int|true> What the change around has kept, with this
 	 *   change's objects.
 	 */
-	private static function carryKept(array $outer, int $mark): array
+	private static function carryKept(TIFFChangeLog $log, array $outer, int $mark): array
 	{
 		$drop = [];
 		$carry = [];
-		foreach (self::$_kept as $key => $at) {
+		foreach ($log->kept as $key => $at) {
 			if (is_int($at)) {
 				if (isset($outer[$key])) {
 					$drop[$at] = true;
@@ -2316,13 +2309,13 @@ class TIFFDocument
 			}
 		}
 		$to = $mark;
-		for ($at = $mark, $end = count(self::$_log); $at < $end; $at += 4) {
+		for ($at = $mark, $end = count($log->records); $at < $end; $at += 4) {
 			if (isset($drop[$at])) {
 				continue;
 			}
 			if ($to !== $at) {
 				for ($slot = 0; $slot < 4; $slot++) {
-					self::$_log[$to + $slot] = self::$_log[$at + $slot];
+					$log->records[$to + $slot] = $log->records[$at + $slot];
 				}
 			}
 			if (isset($carry[$at])) {
@@ -2347,9 +2340,10 @@ class TIFFDocument
 	 */
 	protected static function cutLog(int $length): int
 	{
-		$count = count(self::$_log);
+		$log = self::getLog();
+		$count = count($log->records);
 		for ($left = $count; $left > $length; $left--) {
-			array_pop(self::$_log);
+			array_pop($log->records);
 		}
 		return $count - $left;
 	}
@@ -2361,7 +2355,7 @@ class TIFFDocument
 	 */
 	public static function getIsKeeping(): bool
 	{
-		return self::$_log !== null;
+		return self::getLog() !== null;
 	}
 
 	/**
@@ -2372,7 +2366,7 @@ class TIFFDocument
 	 */
 	public static function getChange(): int
 	{
-		return self::$_change;
+		return self::getLog()->change ?? 0;
 	}
 
 	/**
@@ -2386,19 +2380,20 @@ class TIFFDocument
 	 */
 	public static function noteMade(object $object): void
 	{
-		if (self::$_log !== null) {
-			self::$_made[spl_object_id($object)] = self::$_change;
+		if (($log = self::getLog()) !== null) {
+			$log->made[spl_object_id($object)] = $log->change;
 		}
 	}
 
 	/**
 	 * Indicates whether the change in progress made an object ({@see noteMade()}).
 	 * @param int $id The object id.
+	 * @param TIFFChangeLog $log What the change is kept in.
 	 * @return bool Whether it did.
 	 */
-	private static function isMade(int $id): bool
+	private static function isMade(int $id, TIFFChangeLog $log): bool
 	{
-		return (self::$_made[$id] ?? 0) === self::$_change;
+		return ($log->made[$id] ?? 0) === $log->change;
 	}
 
 	/**
@@ -2408,7 +2403,7 @@ class TIFFDocument
 	 */
 	public static function getFirstChange(): int
 	{
-		return self::$_first;
+		return self::getLog()->first ?? 0;
 	}
 
 	/**
@@ -2439,7 +2434,7 @@ class TIFFDocument
 	 */
 	private static function keptOf(TIFFTag $tag): int
 	{
-		return self::$_log === null || $tag->getIsNew() ? 0 : $tag->getHeld();
+		return self::getLog() === null || $tag->getIsNew() ? 0 : $tag->getHeld();
 	}
 
 	/**
@@ -2458,11 +2453,11 @@ class TIFFDocument
 	 */
 	public static function keepChange(\Closure $putBack, object $object, int|string $part, mixed $value, array $holders): void
 	{
-		if (self::$_log !== null) {
+		if (($log = self::getLog()) !== null) {
 			foreach ($holders as $holder) {
-				$holder->countRecord();
+				$holder->countRecord($log);
 			}
-			array_push(self::$_log, $putBack, $object, $part, $value);
+			array_push($log->records, $putBack, $object, $part, $value);
 		}
 	}
 
@@ -2481,10 +2476,11 @@ class TIFFDocument
 	public static function keeps(object $object): bool
 	{
 		$id = spl_object_id($object);
-		if (self::$_log === null || isset(self::$_kept[$id]) || self::isMade($id)) {
+		$log = self::getLog();
+		if ($log === null || isset($log->kept[$id]) || self::isMade($id, $log)) {
 			return false;
 		}
-		self::$_kept[$id] = count(self::$_log);
+		$log->kept[$id] = count($log->records);
 		return true;
 	}
 
@@ -2501,10 +2497,11 @@ class TIFFDocument
 	public static function keepsPart(object $object, int|string $part): bool
 	{
 		$key = spl_object_id($object) . ' ' . $part;
-		if (self::$_log === null || isset(self::$_kept[$key]) || self::isMade(spl_object_id($object))) {
+		$log = self::getLog();
+		if ($log === null || isset($log->kept[$key]) || self::isMade(spl_object_id($object), $log)) {
 			return false;
 		}
-		self::$_kept[$key] = true;
+		$log->kept[$key] = true;
 		return true;
 	}
 
@@ -2516,7 +2513,7 @@ class TIFFDocument
 	 */
 	public static function kept(\Closure $restore): void
 	{
-		array_push(self::$_log, $restore, null, null, null);
+		array_push(self::getLog()->records, $restore, null, null, null);
 	}
 
 	/**

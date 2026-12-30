@@ -447,6 +447,7 @@ class ImageGraphicsImagick implements ImageGraphicsLibraryInterface
 		}
 		$encoded = clone $this->imagickImage($image);
 		try {
+			$encoded->setFormat($format);   // a decoded picture names the format it was read in, which goes first
 			$encoded->setImageFormat($format);
 			if ($format !== self::FormatPng) {
 				$encoded->setImageCompressionQuality(max(self::MinQuality, min(self::MaxQuality, $quality)));

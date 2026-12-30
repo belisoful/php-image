@@ -100,7 +100,10 @@ class CharsetConverterTest extends PHPUnit\Framework\TestCase
 		// iconv returns false for bytes that are invalid in the source charset, and for a
 		// character with no representation in the target; both fall back to the input.
 		self::assertSame("\xFF", @Utf8Converter::toUTF8("\xFF", 'ASCII'));
-		self::assertSame("\u{4E2D}", @Utf8Converter::fromUTF8("\u{4E2D}", 'ISO-8859-1'));
+		// musl's iconv writes a `*` for such a character and reports no failure.
+		$written = function_exists('iconv') ? @iconv('UTF-8', 'ISO-8859-1', "\u{4E2D}") : false;
+		self::assertContains($written, [false, '*']);
+		self::assertSame($written === false ? "\u{4E2D}" : $written, Utf8Converter::fromUTF8("\u{4E2D}", 'ISO-8859-1'));
 	}
 
 	public function testParseEncodingLanguage()

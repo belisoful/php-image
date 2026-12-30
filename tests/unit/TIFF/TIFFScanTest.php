@@ -1291,7 +1291,7 @@ class TIFFScanTest extends PHPUnit\Framework\TestCase
 					$ifd->getTag(1000 + $id)->setValues($type === TIFFDataType::URational || $type === TIFFDataType::SRational ? [[7, 8]] : [9]);
 				}
 				$ifd->getTag(1000)->setPreserveOffset(true);
-				$log = (new \ReflectionProperty(TIFFDocument::class, '_log'))->getValue();
+				$log = (new \ReflectionMethod(TIFFDocument::class, 'getLog'))->invoke(null)->records;
 				for ($at = 0; $at < count($log); $at += 4) {
 					$kept[] = is_int($log[$at + 2]) ? gettype($log[$at + 3]) : $log[$at + 2];
 				}
@@ -1441,7 +1441,7 @@ class TIFFScanTest extends PHPUnit\Framework\TestCase
 						$ifd->getTag(270)->setValues(str_repeat('f', 499) . "\0");   // kept again, and counted
 					}
 				});
-				$log = (new \ReflectionProperty(TIFFDocument::class, '_log'))->getValue();
+				$log = (new \ReflectionMethod(TIFFDocument::class, 'getLog'))->invoke(null)->records;
 				$kept = 0;
 				for ($at = 0; $at < count($log); $at += 4) {
 					if ($log[$at + 1] instanceof TIFFTag && is_string($log[$at + 3])) {
@@ -1450,7 +1450,7 @@ class TIFFScanTest extends PHPUnit\Framework\TestCase
 						$kept += $log[$at + 3]->getHeldBytes();   // a field removed
 					}
 				}
-				$counted = (new \ReflectionProperty(TIFFDocument::class, '_keepers'))->getValue()[spl_object_id($document)][1];
+				$counted = (new \ReflectionMethod(TIFFDocument::class, 'getLog'))->invoke(null)->keepers[spl_object_id($document)][1];
 				$found = [$kept - $counted, $counted];
 				throw new \RuntimeException('put back');
 			});
@@ -1472,7 +1472,7 @@ class TIFFScanTest extends PHPUnit\Framework\TestCase
 			$p->getIfd(0)->setTag($q->getIfd(0)->getTag(315));
 			$p->getIfd(0)->getTag(315)->setValues("b\0\0\0\0\0");
 			$p->getIfd(0)->getTag(270)->setValues("c\0\0\0\0\0");
-			$counted = (new \ReflectionProperty(TIFFDocument::class, '_keepers'))->getValue()[spl_object_id($p)][1];
+			$counted = (new \ReflectionMethod(TIFFDocument::class, 'getLog'))->invoke(null)->keepers[spl_object_id($p)][1];
 		});
 		// Once the change is made, nothing is changed by one in progress.
 		self::assertSame([1000, false], [$counted, $p->getIfd(0)->getTag(315)->getIsChanged()]);
@@ -1851,7 +1851,7 @@ class TIFFScanTest extends PHPUnit\Framework\TestCase
 				for ($i = 0; $i < 3; $i++) {
 					$add($first);
 				}
-				$log = (new \ReflectionProperty(TIFFDocument::class, '_log'))->getValue();
+				$log = (new \ReflectionMethod(TIFFDocument::class, 'getLog'))->invoke(null)->records;
 				$whole = 0;
 				for ($at = 0; $at < count($log); $at += 4) {
 					$whole += $log[$at + 1] === null ? 1 : 0;
@@ -1967,7 +1967,7 @@ class TWatchedDocument extends TIFFDocument
 
 	public function settleHeld(): void
 	{
-		self::$journal[] = intdiv(count((new \ReflectionProperty(TIFFDocument::class, '_log'))->getValue() ?? []), 4);
+		self::$journal[] = intdiv(count((new \ReflectionMethod(TIFFDocument::class, 'getLog'))->invoke(null)?->records ?? []), 4);
 		self::$seen[] = self::$watch?->get() !== null;
 		parent::settleHeld();
 	}
@@ -2042,7 +2042,7 @@ class TRecordedTiff extends TIFFImage
 	protected function clearFilePrivateData(int $types): int
 	{
 		$removed = parent::clearFilePrivateData($types);
-		$log = (new \ReflectionProperty(TIFFDocument::class, '_log'))->getValue() ?? [];
+		$log = (new \ReflectionMethod(TIFFDocument::class, 'getLog'))->invoke(null)?->records ?? [];
 		self::$records = [];
 		for ($at = 0; $at < count($log); $at += 4) {
 			if (is_object($log[$at + 1])) {
