@@ -83,7 +83,7 @@ class BinaryReader
 	public function isSeekable(): bool
 	{
 		if ($this->_source instanceof StreamInterface) {
-			return $this->_source->isSeekable();
+			return StreamIO::ask(fn (): bool => $this->_source->isSeekable());
 		}
 		return (bool) stream_get_meta_data($this->_source)['seekable'];
 	}
@@ -97,7 +97,7 @@ class BinaryReader
 	public function getSize(): ?int
 	{
 		if ($this->_source instanceof StreamInterface) {
-			return $this->_source->getSize();
+			return StreamIO::ask(fn (): ?int => $this->_source->getSize());
 		}
 		// Silenced: a stream wrapper that does not answer for its size makes PHP warn, and
 		// "no size" is the answer here.
@@ -113,7 +113,7 @@ class BinaryReader
 	public function tell(): int
 	{
 		if ($this->_source instanceof StreamInterface) {
-			return $this->_source->tell();
+			return StreamIO::ask(fn (): int => $this->_source->tell());
 		}
 		$pos = ftell($this->_source);
 		if ($pos === false) {
@@ -131,7 +131,7 @@ class BinaryReader
 	public function seek(int $offset, int $whence = SEEK_SET): void
 	{
 		if ($this->_source instanceof StreamInterface) {
-			$this->_source->seek($offset, $whence);
+			StreamIO::ask(fn () => $this->_source->seek($offset, $whence));
 			return;
 		}
 		if (@fseek($this->_source, $offset, $whence) !== 0) {

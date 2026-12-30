@@ -10,6 +10,7 @@ use Belisoful\Image\Meta\XMP;
 use Belisoful\Image\TIFF\TIFFDataType;
 use Belisoful\Image\TIFF\TIFFDocument;
 use Belisoful\Image\JPEGImage;
+use Belisoful\Image\Stream\BinaryReader;
 use Belisoful\Image\PhotoshopIRB;
 use Belisoful\Image\PhotoshopResource;
 use Belisoful\Image\Stream\StreamIO;
@@ -869,6 +870,138 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 				fclose($second);
 			}
 		});
+	}
+
+	public function testALazyFileIsNotStreamedOverADecoratorOfTheStreamItIsReadFrom()
+	{
+		// PSR-7 gives a decorator no way to say what it wraps, so one over the source was
+		// another stream to the check: the picture was written over while it was read from.
+		$bytes = $this->jpegBytes();
+		$source = new TestPsr7Stream($bytes);
+		$other = new TestPsr7Stream();
+		$handle = TestStreamWrapper::open($source);
+		$twice = new TestDecoratorStream($source);
+		$loop = new TestDecoratorStream(null);
+		$loop->inner = [$loop, $source];
+		$resource = TestIOHelper::dataResource($bytes);
+		// What a lazy file is read from, and what it is then written to.
+		$same = [
+			'a decorator over the source' => [$source, new TestDecoratorStream($source)],
+			'one over another' => [$source, new TestDecoratorStream(new TestDecoratorStream($source))],
+			'the stream under a decorator it was read through' => [new TestDecoratorStream($source), $source],
+			'two decorators over one stream' => [new TestDecoratorStream($source), new TestDecoratorStream($source)],
+			'one that names several, the source twice' => [$source, new TestDecoratorStream([$other, $twice, $source])],
+			'a handle made of the source' => [$source, $handle],
+			'the source of a handle' => [$handle, $source],
+			'a decorator over a resource' => [$resource, new TestDecoratorStream($resource)],
+			'streams that wrap one another' => [$source, $loop],
+		];
+		$apart = [
+			'a decorator over another stream' => [$source, new TestDecoratorStream($other)],
+			'a handle made of another stream' => [$source, TestStreamWrapper::open($other)],
+			'one over nothing that is a stream' => [$source, new TestDecoratorStream(['text', 7])],
+			'one over none' => [$source, new TestDecoratorStream([])],
+		];
+		$isRefused = static function (array $pair): bool {
+			try {
+				StreamIO::assertNotSource($pair[1], $pair[0]);
+				return false;
+			} catch (\InvalidArgumentException) {
+				return true;
+			}
+		};
+		$plain = array_map($isRefused, $same);
+		StreamIO::registerDecorator('\\' . TestDecoratorStream::class, static fn (TestDecoratorStream $stream): mixed => $stream->getInner());
+		StreamIO::registerDecorator(strtoupper(TestStreamWrapper::class), static fn (TestStreamWrapper $wrapper): mixed => $wrapper->inner);
+		StreamIO::registerDecorator('No\\Such\\Decorator', static fn (): mixed => null);
+		try {
+			self::assertSame(array_fill_keys(array_keys($same), true), array_map($isRefused, $same));
+			self::assertSame(array_fill_keys(array_keys($apart), false), array_map($isRefused, $apart));
+
+			// Through a whole read and write: refused, and the source is as it was.
+			$source->rewind();
+			$jpeg = JPEGImage::fromStreamLazy(new TestDecoratorStream($source));
+			$jpeg->setEXIF($this->sampleExif());
+			foreach ([$source, new TestDecoratorStream($source), $handle] as $index => $target) {
+				try {
+					$jpeg->streamTo($target);
+					self::fail("target $index was written over");
+				} catch (\InvalidArgumentException $e) {
+					self::assertStringContainsString('is the source the file was read from lazily', $e->getMessage());
+				}
+			}
+			self::assertSame(bin2hex($bytes), bin2hex((string) $source));
+			self::assertSame($jpeg->streamTo(new TestDecoratorStream($other)), $other->getSize());
+
+			// One that was closed does not say what it is on, and nothing is written to it.
+			try {
+				$jpeg->streamTo(new TestDecoratorStream(null));
+				self::fail('a closed decorator was taken for a target');
+			} catch (\RuntimeException $e) {
+				self::assertInstanceOf(\Error::class, $e->getPrevious());
+			}
+		} finally {
+			foreach ([TestDecoratorStream::class, TestStreamWrapper::class, 'no\\such\\decorator'] as $class) {
+				StreamIO::registerDecorator($class, null);
+			}
+		}
+		self::assertSame($plain, array_map($isRefused, $same), 'and forgotten again');
+		self::assertFalse($plain['a decorator over the source']);
+	}
+
+	public function testAWrappedStreamsFileIsNotedWhenALazyReadIsMadeThroughIt()
+	{
+		$this->withSavedFile(function (string $path, string $dir): void {
+			$original = (string) file_get_contents($path);
+			$work = (string) getcwd();
+			StreamIO::registerDecorator(TestDecoratorStream::class, static fn (TestDecoratorStream $stream): mixed => $stream->getInner());
+			$target = fopen($path, 'r+b');
+			try {
+				chdir($dir);
+				$jpeg = JPEGImage::fromStreamLazy(new TestDecoratorStream(new TFileNamingStream('picture.jpg', $original)));
+				chdir($work);   // the relative path leads nowhere from here
+				$jpeg->setEXIF($this->sampleExif());
+				$this->expectException(\InvalidArgumentException::class);
+				$jpeg->streamTo($target);
+			} finally {
+				chdir($work);
+				fclose($target);
+				StreamIO::registerDecorator(TestDecoratorStream::class, null);
+				self::assertSame(bin2hex($original), bin2hex((string) file_get_contents($path)));
+			}
+		});
+	}
+
+	public function testWhateverAStreamThrowsIsTheDocumentedException()
+	{
+		// PSR-7 asks a stream for a \RuntimeException and holds none to it: a framework's own
+		// exception, which is none, went past every catch the documentation names.
+		$bytes = $this->jpegBytes();
+		$work = [
+			'read' => static fn ($stream) => JPEGImage::fromStream($stream),
+			'eof' => static fn ($stream) => StreamIO::readAll($stream),
+			'isSeekable' => static fn ($stream) => JPEGImage::fromStreamLazy($stream),
+			'seek' => static fn ($stream) => StreamIO::copyRange($stream, 0, 4, new TestPsr7Stream()),
+			'tell' => static fn ($stream) => JPEGImage::fromStreamLazy($stream),
+			'write' => static fn ($stream) => JPEGImage::fromString($bytes)->writeTo($stream),
+			'getMetadata' => static fn ($stream) => JPEGImage::fromStreamLazy($stream),
+			'getSize' => static fn ($stream) => (new BinaryReader($stream))->getSize(),
+		];
+		$seen = $expected = [];
+		foreach ($work as $method => $run) {
+			foreach ([new \LogicException('of its own'), new \Error('of its own'), new \RuntimeException('of its own')] as $thrown) {
+				$what = $method . ' ' . $thrown::class;
+				$expected[$what] = $thrown instanceof \RuntimeException ? [\RuntimeException::class, 'of its own', true]
+					: [\RuntimeException::class, 'The stream could not be read or written: of its own', true];
+				try {
+					$run(new TestThrowingStream($bytes, $method, $thrown));
+					$seen[$what] = 'nothing';
+				} catch (\Throwable $e) {
+					$seen[$what] = [$e::class, $e->getMessage(), $e === $thrown || $e->getPrevious() === $thrown];
+				}
+			}
+		}
+		self::assertSame($expected, $seen);
 	}
 
 	public function testTheFileALazyReadLeavesItsDataInIsToldByAnyNameItIsOpenedBy()

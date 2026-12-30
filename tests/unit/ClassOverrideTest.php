@@ -44,13 +44,17 @@ use Belisoful\Image\TIFFImage;
  */
 class ClassOverrideTest extends PHPUnit\Framework\TestCase
 {
-	/** The classes that move or transform bytes and are never part of what a caller gets back. */
+	/**
+	 * The classes that move or transform bytes and are never part of what a caller gets back;
+	 * and the limits, which are the process's and no one class's: a host that has a class of
+	 * its own answers with one (`ImageFile::setLimitsResolver()`).
+	 */
 	private const Plumbing = [
 		'BinaryReader', 'BitWriter', 'SourceRange', 'StreamIO',
 		'LZWEncoder', 'LZWDecoder', 'PackBitsEncoder', 'PackBitsDecoder',
 		'HorizontalPredictorEncoder', 'HorizontalPredictorDecoder',
 		'LZWCompressor', 'PackBitsCompressor', 'GIFLZWCompressor', 'HorizontalPredictor',
-		'Photoshop8BIM', 'Utf8Converter', 'EscCharsetConverter',
+		'Photoshop8BIM', 'Utf8Converter', 'EscCharsetConverter', 'Limits',
 	];
 
 	/** The static facades: every call on one from another class goes through a constant. */
@@ -77,8 +81,8 @@ class ClassOverrideTest extends PHPUnit\Framework\TestCase
 	}
 
 	/**
-	 * Whether a static method hands back an object of the library, or by its name parses
-	 * bytes into several: a factory.
+	 * Whether a static method hands back an object of the library that is not one of
+	 * {@see Plumbing}, or by its name parses bytes into several: a factory.
 	 * @param string $class
 	 * @param string $method
 	 */
@@ -96,7 +100,7 @@ class ClassOverrideTest extends PHPUnit\Framework\TestCase
 			return false;
 		}
 		foreach ($type instanceof ReflectionNamedType ? [$type] : $type->getTypes() as $named) {
-			if (in_array($named->getName(), ['static', 'self'], true) || self::isLibraryClass($named->getName())) {
+			if (in_array($named->getName(), ['static', 'self'], true) || (self::isLibraryClass($named->getName()) && !in_array(self::shortName($named->getName()), self::Plumbing, true))) {
 				return true;
 			}
 		}

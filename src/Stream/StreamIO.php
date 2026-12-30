@@ -51,6 +51,34 @@ class StreamIO
 	private static ?\WeakMap $_sources = null;
 
 	/**
+	 * @var array<string, \Closure> What answers for the streams each class or interface wraps,
+	 *   by its name in lower case ({@see registerDecorator()}).
+	 */
+	private static array $_decorators = [];
+
+	/**
+	 * Makes a call on a stream of another make, and answers whatever it throws with the
+	 * exception a caller of this library is told to expect.  PSR-7 asks a stream for a
+	 * `\RuntimeException` and holds none to it: one of a framework's own class, or the error
+	 * a decorator that was closed raises, went past every `catch` its documentation names.
+	 * What was thrown is kept as the previous one.
+	 * @template T
+	 * @param \Closure(): T $call The call.
+	 * @throws \RuntimeException When the stream throws.
+	 * @return T What the stream answers.
+	 */
+	public static function ask(\Closure $call): mixed
+	{
+		try {
+			return $call();
+		} catch (\RuntimeException $e) {
+			throw $e;
+		} catch (\Throwable $e) {
+			throw new \RuntimeException('The stream could not be read or written: ' . $e->getMessage(), 0, $e);
+		}
+	}
+
+	/**
 	 * Tells whether a value is an open PHP stream: a resource, and of the kind the stream
 	 * functions take.  A resource of another kind -- a stream context, a handle of some
 	 * other extension -- is a `TypeError` to every one of them.
@@ -132,12 +160,12 @@ class StreamIO
 		$isStream = $source instanceof StreamInterface;
 		for ($empty = 0; $empty < self::MaxEmptyReads; $empty++) {
 			// A failed read of a resource warns as well as answering false, which is no bytes.
-			$piece = (string) ($isStream ? $source->read($length) : @fread($source, $length));
-			if ($piece !== '' || ($isStream ? $source->eof() : feof($source))) {
+			$piece = (string) ($isStream ? self::ask(static fn (): string => $source->read($length)) : @fread($source, $length));
+			if ($piece !== '' || ($isStream ? self::ask(static fn (): bool => $source->eof()) : feof($source))) {
 				return $piece;
 			}
 			// PHP says nothing of the time for a `php://temp` stream, which waits for none.
-			if (($isStream ? $source->getMetadata('timed_out') : (stream_get_meta_data($source) + ['timed_out' => false])['timed_out']) === true) {
+			if (($isStream ? self::metadataOf($source, 'timed_out') : (stream_get_meta_data($source) + ['timed_out' => false])['timed_out']) === true) {
 				throw new \RuntimeException('The source stream timed out before it ended; it is not read again.');
 			}
 		}
@@ -169,13 +197,54 @@ class StreamIO
 			// square of their count.
 			$slice = $total === 0 ? $bytes : substr($bytes, $total, self::WriteSize);
 			// A write that fails says so with a notice as well as with what it returns.
-			$written = $isStream ? $target->write($slice) : @fwrite($target, $slice);
+			$written = $isStream ? self::ask(static fn (): int => $target->write($slice)) : @fwrite($target, $slice);
 			if ($written === false || $written < 1) {
 				throw new \RuntimeException(sprintf('The target stream stopped accepting bytes after %s of %s.', $total, $length));
 			}
 			$total += $written;
 		}
 		return $total;
+	}
+
+	/**
+	 * Asks a stream for one entry of its metadata.
+	 * @param StreamInterface $stream The stream.
+	 * @param string $key The entry.
+	 * @throws \RuntimeException When the stream throws.
+	 * @return mixed The value, or null where it has none.
+	 */
+	private static function metadataOf(StreamInterface $stream, string $key): mixed
+	{
+		return self::ask(static fn (): mixed => $stream->getMetadata($key));
+	}
+
+	/**
+	 * Says how to learn what the streams of a class wrap, so that a lazily read file is not
+	 * written over its own source through one of them ({@see assertNotSource()}).  PSR-7
+	 * gives a decorator no way to say it, so a library that has decorators, or a host that
+	 * knows them, says it here, once for the process:
+	 *
+	 * ```php
+	 * StreamIO::registerDecorator(MyDecorator::class, fn (MyDecorator $stream) => $stream->getInner());
+	 * ```
+	 *
+	 * The class is not loaded for this, so naming one that is never used costs nothing.  An
+	 * object of several registered classes and interfaces is asked through each.  The object
+	 * PHP makes of a stream wrapper written in PHP is asked as well: a handle on a stream
+	 * opened by such a wrapper gives it as its `wrapper_data`.
+	 * @param string $class The class or interface.
+	 * @param ?\Closure $wrapped Takes an object of it, and answers the PSR-7 stream or the
+	 *   stream resource it reads or writes, a list of them, or null for none.  Null forgets
+	 *   the class.
+	 */
+	public static function registerDecorator(string $class, ?\Closure $wrapped): void
+	{
+		$class = strtolower(ltrim($class, '\\'));
+		if ($wrapped === null) {
+			unset(self::$_decorators[$class]);
+		} else {
+			self::$_decorators[$class] = $wrapped;
+		}
 	}
 
 	/**
@@ -189,19 +258,21 @@ class StreamIO
 	 * handle has none.  A PSR-7 stream says only the address it was opened by, which is
 	 * followed to the file through all of those ({@see statOf()}); one opened by a relative
 	 * path is told by it while that path leads to it, and the source is
-	 * noted when it is measured ({@see noteSource()}) and a target is not.  A stream of
-	 * another make that wraps the same handle, other than a file's, cannot be told from
+	 * noted when it is measured ({@see noteSource()}) and a target is not.  A decorator over
+	 * the source is the source where its class is {@see registerDecorator() registered}, on
+	 * either side.  One that is not, over a stream other than a file's, cannot be told from
 	 * another stream and is not refused: PSR-7 gives a decorator no way to say which stream
 	 * it wraps, `detach()` takes the handle away from it, and the `uri` of a stream in
-	 * memory names no one stream.  (The sibling sees through its framework's decorators,
-	 * which say what they wrap; this library ships none.)
+	 * memory names no one stream.
 	 * @param mixed $target The write target.
 	 * @param mixed $source The source, or null where there is none.
 	 * @throws \InvalidArgumentException When the target is the source.
+	 * @throws \RuntimeException When a stream does not answer what it is, as one that was
+	 *   closed may not.
 	 */
 	public static function assertNotSource(mixed $target, mixed $source): void
 	{
-		if ($source !== null && array_intersect(self::identities($target), self::identities($source)) !== []) {
+		if ($source !== null && array_intersect_key(self::identities($target), self::identities($source)) !== []) {
 			throw new \InvalidArgumentException('The target stream is the source the file was read from lazily, which its picture data is still read from as it is written: write to another stream, or save() over the file.');
 		}
 	}
@@ -209,16 +280,19 @@ class StreamIO
 	/**
 	 * Notes which file a PSR-7 stream is on, for {@see assertNotSource()} to know it by
 	 * later: such a stream names its file by the path it was opened by, and a relative one
-	 * leads nowhere, or to another file, once the process has changed its directory.  A
+	 * leads nowhere, or to another file, once the process has changed its directory.  So
+	 * does every stream it wraps, as far as is known ({@see registerDecorator()}).  A
 	 * resource needs no note, PHP answering for the open file itself.
 	 * @param mixed $source The {@see StreamInterface} or stream resource a lazy read is
 	 *   made from.
 	 */
 	public static function noteSource(mixed $source): void
 	{
-		if ($source instanceof StreamInterface && ($file = self::fileOf($source)) !== null) {
-			self::$_sources ??= new \WeakMap();
-			self::$_sources[$source] = $file;
+		foreach (self::streamsOf($source) as $stream) {
+			if ($stream instanceof StreamInterface && ($file = self::fileOf($stream)) !== null) {
+				self::$_sources ??= new \WeakMap();
+				self::$_sources[$stream] = $file;
+			}
 		}
 	}
 
@@ -251,8 +325,8 @@ class StreamIO
 	 */
 	private static function statOf(StreamInterface $stream): array|false
 	{
-		$uri = $stream->getMetadata('uri');
-		$isPath = $stream->getMetadata('wrapper_type') === 'plainfile';
+		$uri = self::metadataOf($stream, 'uri');
+		$isPath = self::metadataOf($stream, 'wrapper_type') === 'plainfile';
 		while (!$isPath && is_string($uri) && preg_match('~^(?:php://filter/(?:.*?/)?resource=|compress\.(?:zlib|bzip2)://)(.*)$~is', $uri, $match) === 1) {
 			$uri = $match[1];
 			$isPath = !str_contains($uri, '://') || stripos($uri, 'file://') === 0;
@@ -267,21 +341,67 @@ class StreamIO
 	}
 
 	/**
-	 * Names what a stream is, for {@see assertNotSource()}: the object or the resource
-	 * itself and the file it is on, now and when it was {@see noteSource() noted}.
+	 * Gathers a stream and everything it is known to read from or write to: what its class
+	 * was {@see registerDecorator() registered} to wrap, what that wraps, and the object
+	 * behind a handle opened by a stream wrapper written in PHP.  Each is there once,
+	 * however many ways lead to it, so streams that wrap one another end.
 	 * @param mixed $stream A {@see StreamInterface} or PHP stream resource.
-	 * @return string[] Its identities; two streams that share one are one.
+	 * @throws \RuntimeException When a stream does not answer what it wraps.
+	 * @return array<string, object|resource> The streams, resources and objects, by what
+	 *   tells each from the others.  They are handed back and not only named, since the
+	 *   number of an object is another's once it is gone.
+	 */
+	private static function streamsOf(mixed $stream): array
+	{
+		$found = [];
+		$pending = [$stream];
+		while ($pending !== []) {
+			$stream = array_pop($pending);
+			$isResource = self::isResource($stream);
+			if (!$isResource && !is_object($stream)) {
+				continue;
+			}
+			$name = $isResource ? 'resource ' . get_resource_id($stream) : 'object ' . spl_object_id($stream);
+			if (isset($found[$name])) {
+				continue;
+			}
+			$found[$name] = $stream;
+			if ($isResource) {
+				$pending[] = stream_get_meta_data($stream)['wrapper_data'] ?? null;
+				continue;
+			}
+			if ($stream instanceof StreamInterface) {
+				$pending[] = self::metadataOf($stream, 'wrapper_data');
+			}
+			foreach (self::$_decorators as $class => $wrapped) {
+				if ($stream instanceof $class) {
+					$inner = self::ask(static fn (): mixed => $wrapped($stream));
+					array_push($pending, ...(is_array($inner) ? array_values($inner) : [$inner]));
+				}
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Names what a stream is, for {@see assertNotSource()}: each object and resource it is
+	 * known to be on ({@see streamsOf()}), and the files those are on, now and when they
+	 * were {@see noteSource() noted}.
+	 * @param mixed $stream A {@see StreamInterface} or PHP stream resource.
+	 * @throws \RuntimeException When a stream does not answer what it is.
+	 * @return array<string, mixed> Its identities as the keys; two streams that share one
+	 *   are one.
 	 */
 	private static function identities(mixed $stream): array
 	{
-		if (self::isResource($stream)) {
-			$ids = ['resource ' . get_resource_id($stream), self::fileOf($stream)];
-		} elseif ($stream instanceof StreamInterface) {
-			$ids = ['object ' . spl_object_id($stream), self::fileOf($stream), self::$_sources[$stream] ?? null];
-		} else {
-			return [];
+		$ids = self::streamsOf($stream);
+		foreach ($ids as $on) {
+			if (self::isResource($on) || $on instanceof StreamInterface) {
+				$files = [self::fileOf($on), $on instanceof StreamInterface ? self::$_sources[$on] ?? null : null];
+				$ids += array_fill_keys(array_filter($files, is_string(...)), true);
+			}
 		}
-		return array_filter($ids, is_string(...));
+		return $ids;
 	}
 
 	/**
@@ -296,9 +416,11 @@ class StreamIO
 	public static function rewind(mixed $source): void
 	{
 		if ($source instanceof StreamInterface) {
-			if ($source->isSeekable()) {
-				$source->seek(0);
-			}
+			self::ask(static function () use ($source): void {
+				if ($source->isSeekable()) {
+					$source->seek(0);
+				}
+			});
 			return;
 		}
 		// Silenced: the answer is the failure, and it is given as the exception.
@@ -355,10 +477,10 @@ class StreamIO
 			throw new \InvalidArgumentException(sprintf('A copy chunk size must be positive; \'%s\' given.', $chunkSize));
 		}
 		if ($source instanceof StreamInterface) {
-			if (!$source->isSeekable()) {
+			if (!self::ask(static fn (): bool => $source->isSeekable())) {
 				throw new \InvalidArgumentException('Copying a byte range requires a seekable source stream.');
 			}
-			$source->seek($offset);
+			self::ask(static fn () => $source->seek($offset));
 		} elseif (self::isResource($source)) {
 			if (@fseek($source, $offset) !== 0) {   // a non-seekable resource (a pipe) also warns; the return value is enough
 				throw new \RuntimeException(sprintf('The source stream cannot seek to offset %s.', $offset));

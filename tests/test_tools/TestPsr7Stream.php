@@ -323,3 +323,178 @@ class TestSuspendingStream extends TestPsr7Stream
 		return parent::read($length);
 	}
 }
+
+/**
+ * A PSR-7 stream over another, as the decorators of a framework are, that says which.
+ */
+class TestDecoratorStream extends TestPsr7Stream
+{
+	public function __construct(public mixed $inner)
+	{
+		parent::__construct();
+	}
+
+	/** @return mixed What is wrapped; a decorator that was closed has none, and says so with an error. */
+	public function getInner(): mixed
+	{
+		return $this->inner ?? throw new \Error('The stream decorator has no inner stream');
+	}
+
+	public function getSize(): ?int
+	{
+		return $this->getInner()->getSize();
+	}
+
+	public function tell(): int
+	{
+		return $this->getInner()->tell();
+	}
+
+	public function eof(): bool
+	{
+		return $this->getInner()->eof();
+	}
+
+	public function seek(int $offset, int $whence = SEEK_SET): void
+	{
+		$this->getInner()->seek($offset, $whence);
+	}
+
+	public function write(string $string): int
+	{
+		return $this->getInner()->write($string);
+	}
+
+	public function read(int $length): string
+	{
+		return $this->getInner()->read($length);
+	}
+
+	public function getContents(): string
+	{
+		return $this->getInner()->getContents();
+	}
+}
+
+/**
+ * A PSR-7 stream that throws what it was given from one of its methods.
+ */
+class TestThrowingStream extends TestPsr7Stream
+{
+	public function __construct(string $data, private string $method, private \Throwable $thrown)
+	{
+		parent::__construct($data);
+	}
+
+	private function reach(string $method): void
+	{
+		if ($method === $this->method) {
+			throw $this->thrown;
+		}
+	}
+
+	public function getSize(): ?int
+	{
+		$this->reach(__FUNCTION__);
+		return parent::getSize();
+	}
+
+	public function tell(): int
+	{
+		$this->reach(__FUNCTION__);
+		return parent::tell();
+	}
+
+	public function eof(): bool
+	{
+		$this->reach(__FUNCTION__);
+		return parent::eof();
+	}
+
+	public function isSeekable(): bool
+	{
+		$this->reach(__FUNCTION__);
+		return true;
+	}
+
+	public function seek(int $offset, int $whence = SEEK_SET): void
+	{
+		$this->reach(__FUNCTION__);
+		parent::seek($offset, $whence);
+	}
+
+	public function write(string $string): int
+	{
+		$this->reach(__FUNCTION__);
+		return parent::write($string);
+	}
+
+	public function read(int $length): string
+	{
+		$this->reach(__FUNCTION__);
+		return parent::read($length);
+	}
+
+	public function getMetadata(?string $key = null): mixed
+	{
+		$this->reach(__FUNCTION__);
+		return parent::getMetadata($key);
+	}
+}
+
+/**
+ * A PHP stream wrapper over a PSR-7 stream, as a framework makes a handle of one.
+ */
+class TestStreamWrapper
+{
+	/** @var mixed The context, which PHP sets. */
+	public $context;
+
+	public TestPsr7Stream $inner;
+
+	/** @return resource */
+	public static function open(TestPsr7Stream $inner)
+	{
+		if (!in_array('test-psr7', stream_get_wrappers(), true)) {
+			stream_wrapper_register('test-psr7', self::class);
+		}
+		return fopen('test-psr7://stream', 'r+b', false, stream_context_create(['test-psr7' => ['stream' => $inner]]));
+	}
+
+	public function stream_open(): bool
+	{
+		$this->inner = stream_context_get_options($this->context)['test-psr7']['stream'];
+		return true;
+	}
+
+	public function stream_read(int $length): string
+	{
+		return $this->inner->read($length);
+	}
+
+	public function stream_write(string $bytes): int
+	{
+		return $this->inner->write($bytes);
+	}
+
+	public function stream_eof(): bool
+	{
+		return $this->inner->eof();
+	}
+
+	public function stream_tell(): int
+	{
+		return $this->inner->tell();
+	}
+
+	public function stream_seek(int $offset, int $whence): bool
+	{
+		$this->inner->seek($offset, $whence);
+		return true;
+	}
+
+	public function stream_stat(): array
+	{
+		return ['size' => $this->inner->getSize()];
+	}
+}

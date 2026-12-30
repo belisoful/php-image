@@ -198,8 +198,17 @@ refused with `\RuntimeException`, since a name that comes from elsewhere would o
 whatever the wrapper reaches. Open such a stream yourself and hand it to `fromStream()`. A
 stream that has nothing to give for the moment is not taken to have ended: an empty read is
 the end only where the stream says it is at its end, and sixteen in a row throw, nothing
-being waited on. A file opened with `fromStreamLazy()` still reads its picture data from its
-source, so `streamTo()` refuses that source as its target.
+being waited on. Whatever a stream of yours throws comes out as a `\RuntimeException`, with
+what it threw as the previous one. A file opened with `fromStreamLazy()` still reads its
+picture data from its source, so `streamTo()` refuses that source as its target.
+
+It cannot tell that a decorator wraps that source, since PSR-7 gives a decorator no way to say
+so, and writing through one destroys the picture. If your streams have decorators, say what
+they wrap, once:
+
+```php
+StreamIO::registerDecorator(MyDecorator::class, fn (MyDecorator $stream) => $stream->getInner());
+```
 
 A lazy reader (`fromStreamLazy()`) reads by offsets and needs a source that seeks. It
 measures the source by seeking to its end, and one that refuses that seek and still seeks
@@ -239,9 +248,26 @@ running, with an object that stays the same for as long as the coroutine does:
 ImageFile::setContextResolver(fn (): ?object => $server->currentCoroutineContext());
 ```
 
-One object is still used by one fiber at a time. The ceilings above are the process's, and each
-file gone through may use all of them: where several are open at once, set a smaller
-`ImageFile::setMemoryBudget()`.
+One object is still used by one fiber at a time.
+
+The ceilings above are the process's, and each file gone through may use all of them: where
+several are open at once, set a smaller `ImageFile::setMemoryBudget()`. A process that runs
+several applications gives each its own, in a `Limits` object that holds the memory budget,
+every ceiling and the choice of graphics library:
+
+```php
+$limits = new Limits();
+$limits->setMemoryBudget('10%');
+$limits->setMaxFileSize(16 << 20);
+
+// Asked for every ceiling, so answer from what is at hand; null is the process's own.
+ImageFile::setLimitsResolver(fn (): ?Limits => $server->currentApplication()?->imageLimits);
+```
+
+The static setters (`ImageFile::setMaxFileSize()` and the others) change the limits that apply
+where they are called, and never another application's. With no resolver those are the
+process's, as they always were. `Limits::setReserve()` is for a framework that holds more
+memory than PHP and this library do before a file is read.
 
 ## Requirements
 

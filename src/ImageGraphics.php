@@ -66,17 +66,8 @@ class ImageGraphics
 	 */
 	public const SampleBytesPerPixel = 4;
 
-	/** @var ?string The explicit default mode, or null to auto-select. */
-	private static ?string $_defaultMode = null;
-
 	/** @var array<string, ImageGraphicsLibraryInterface> The resolved libraries, by class. */
 	private static array $_libraries = [];
-
-	/** @var ?int The pixel ceiling set at run time, or null for the budget's. */
-	private static ?int $_maxPixels = null;
-
-	/** @var ?int The ceiling on a picture a library decodes, set at run time, or null for the budget's. */
-	private static ?int $_maxDecodedPixels = null;
 
 	/**
 	 * Returns the pixel ceiling: the most pixels a raster may declare and still be decoded
@@ -91,7 +82,7 @@ class ImageGraphics
 	 */
 	public static function getMaxPixels(): int
 	{
-		return self::$_maxPixels ?? ImageFile::getBudgetCeiling(ImageFile::BudgetBytesPerPixel) ?? self::DefaultMaxPixels;
+		return ImageFile::getLimits()->getMaxPixels();
 	}
 
 	/**
@@ -103,8 +94,7 @@ class ImageGraphics
 	 */
 	public static function setMaxPixels(?int $pixels): void
 	{
-		ImageFile::assertCeiling($pixels, 'pixel');
-		self::$_maxPixels = $pixels;
+		ImageFile::getLimits()->setMaxPixels($pixels);
 	}
 
 	/**
@@ -140,9 +130,7 @@ class ImageGraphics
 	 */
 	public static function getMaxDecodedPixels(int $bytesPerPixel = ImageFile::BudgetBytesPerDecodedPixel): int
 	{
-		$held = ImageFile::getBudgetCeiling(ImageFile::BudgetBytesPerDecodedPixel);
-		return self::$_maxDecodedPixels
-			?? ($held === null ? self::DefaultMaxPixels : min($held, intdiv((int) ImageFile::getDecodingBudget(), max(1, $bytesPerPixel))));
+		return ImageFile::getLimits()->getMaxDecodedPixels($bytesPerPixel);
 	}
 
 	/**
@@ -155,8 +143,7 @@ class ImageGraphics
 	 */
 	public static function setMaxDecodedPixels(?int $pixels): void
 	{
-		ImageFile::assertCeiling($pixels, 'decoded pixel');
-		self::$_maxDecodedPixels = $pixels;
+		ImageFile::getLimits()->setMaxDecodedPixels($pixels);
 	}
 
 	/**
@@ -175,11 +162,9 @@ class ImageGraphics
 	 */
 	public static function assertDecodedPixelCount(int $width, int $height, int $bytesPerPixel = ImageFile::BudgetBytesPerDecodedPixel, int $beside = 0, int $encoded = 0): void
 	{
-		$ceiling = self::getMaxDecodedPixels($bytesPerPixel);
-		$pixels = $width * $height;
-		$room = self::$_maxDecodedPixels === null ? ImageFile::getDecodingBudget($encoded) : null;
-		if ($pixels > $ceiling || ($room === null ? intdiv($beside, $bytesPerPixel) > $ceiling : $pixels * $bytesPerPixel + $beside > $room)) {
-			throw new \UnexpectedValueException(sprintf('A %dx%d picture exceeds the ceiling of %d pixels a graphics library is given to decode, or takes more than it may, at %d bytes a pixel and %d beside them for %d encoded bytes; raise it with ImageGraphics::setMaxDecodedPixels().', $width, $height, $ceiling, $bytesPerPixel, $beside, $encoded));
+		$limits = ImageFile::getLimits();
+		if (!$limits->allowsDecoding($width * $height, $bytesPerPixel, $beside, $encoded)) {
+			throw new \UnexpectedValueException(sprintf('A %dx%d picture exceeds the ceiling of %d pixels a graphics library is given to decode, or takes more than it may, at %d bytes a pixel and %d beside them for %d encoded bytes; raise it with ImageGraphics::setMaxDecodedPixels().', $width, $height, $limits->getMaxDecodedPixels($bytesPerPixel), $bytesPerPixel, $beside, $encoded));
 		}
 	}
 
@@ -246,8 +231,9 @@ class ImageGraphics
 	 */
 	public static function getDefaultMode(): ?string
 	{
-		if (self::$_defaultMode !== null) {
-			return self::$_defaultMode;
+		$mode = ImageFile::getLimits()->getGraphicsMode();
+		if ($mode !== null) {
+			return $mode;
 		}
 		if (static::hasGd()) {
 			return ImageGraphicsMode::GD;
@@ -267,7 +253,7 @@ class ImageGraphics
 		if ($mode !== null) {
 			static::validateMode($mode);
 		}
-		self::$_defaultMode = $mode;
+		ImageFile::getLimits()->setGraphicsMode($mode);
 	}
 
 	/**
@@ -287,7 +273,6 @@ class ImageGraphics
 			if ($mode === null) {
 				throw new \RuntimeException('No graphics library is available; enable ext-gd or ext-imagick.');
 			}
-			return $mode;
 		}
 		if ($mode !== ImageGraphicsMode::GD && $mode !== ImageGraphicsMode::Imagick) {
 			throw new \InvalidArgumentException(sprintf('\'%s\' is not a supported graphics library; use \'GD\' or \'Imagick\'.', $mode));

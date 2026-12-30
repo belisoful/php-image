@@ -8,6 +8,27 @@ This library is mirrored by [prado-image](https://github.com/belisoful/prado-ima
 carries the same features under its own naming. Entries applying to only one of the two say
 so.
 
+## [Unreleased]
+
+### Added
+
+- **Limits for each application of a process.** The memory budget, every ceiling and the choice
+  of graphics library are now held by a `Limits` object, and `ImageFile::setLimitsResolver()`
+  lets a host that runs several applications in one process answer whose apply. Set once for
+  the process, the limits of one were the limits of all. The static setters work as before, and
+  change the limits that apply where they are called. `Limits::setReserve()` states what a
+  framework holds before a file is read.
+- `StreamIO::registerDecorator()` says what the streams of a class wrap, so that a lazily read
+  file is not written over its own source through one of them.
+
+### Fixed
+
+- **An exception of a stream's own kind reached the caller as it was.** PSR-7 asks a stream for a
+  `\RuntimeException` and holds none to it, and a framework's own went past every `catch` the
+  documentation names. It is now the previous one of a `\RuntimeException`.
+- A graphics library that is chosen and not loaded is refused with the documented exception
+  wherever the default is used.
+
 ## [0.2.1] — 2026-12-29
 
 ### Fixed

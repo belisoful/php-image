@@ -222,7 +222,7 @@ final class SourceRange
 	{
 		// A stream that was closed is no stream to PHP any more, and to the copy it would be
 		// an argument of the wrong kind.  It is a source that can no longer be read.
-		$open = $this->source instanceof StreamInterface ? $this->source->isSeekable() : StreamIO::isResource($this->source);
+		$open = $this->source instanceof StreamInterface ? StreamIO::ask(fn (): bool => $this->source->isSeekable()) : StreamIO::isResource($this->source);
 		if (!$open) {
 			throw new \RuntimeException('The source stream of a range left in it was closed, or no longer seeks.');
 		}

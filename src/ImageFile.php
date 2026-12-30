@@ -255,23 +255,11 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public const BudgetReserve = 0xB00000;
 
-	/** @var ?int The part ceiling set at run time, or null for the budget's. */
-	private static ?int $_maxParts = null;
+	/** @var ?Limits The limits of the process, made when they are first asked for ({@see getDefaultLimits()}). */
+	private static ?Limits $_defaultLimits = null;
 
-	/** @var ?int The file ceiling set at run time, or null for the budget's. */
-	private static ?int $_maxFileSize = null;
-
-	/**
-	 * @var float|int The memory budget: a number of bytes as an integer, or a share of
-	 *   PHP's `memory_limit` as a fraction.
-	 */
-	private static float|int $_budget = self::DefaultBudgetShare;
-
-	/** @var ?string The `memory_limit` setting {@see $_limitBytes} was read from. */
-	private static ?string $_limitText = null;
-
-	/** @var ?int That setting in bytes, or null when it states no limit. */
-	private static ?int $_limitBytes = null;
+	/** @var ?\Closure What tells whose limits apply, or null for the process's ({@see setLimitsResolver()}). */
+	private static ?\Closure $_limitsResolver = null;
 
 	/** @var string The raw image bytes. */
 	private string $_bytes = '';
@@ -332,7 +320,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function getMaxParts(): int
 	{
-		return self::$_maxParts ?? self::getBudgetCeiling(self::BudgetBytesPerPart) ?? self::DefaultMaxParts;
+		return self::getLimits()->getMaxParts();
 	}
 
 	/**
@@ -345,8 +333,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function setMaxParts(?int $parts): void
 	{
-		self::assertCeiling($parts, 'part');
-		self::$_maxParts = $parts;
+		self::getLimits()->setMaxParts($parts);
 	}
 
 	/**
@@ -367,7 +354,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function getMaxFileSize(): ?int
 	{
-		return self::$_maxFileSize ?? self::getBudgetCeiling(self::BudgetBytesPerFileByte);
+		return self::getLimits()->getMaxFileSize();
 	}
 
 	/**
@@ -378,8 +365,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function setMaxFileSize(?int $bytes): void
 	{
-		self::assertCeiling($bytes, 'file');
-		self::$_maxFileSize = $bytes;
+		self::getLimits()->setMaxFileSize($bytes);
 	}
 
 	/**
@@ -531,6 +517,47 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	}
 
 	/**
+	 * Returns the limits that apply to the work being done: what the
+	 * {@see setLimitsResolver() host} answers, else {@see getDefaultLimits() the process's}.
+	 * Every ceiling is asked of these, and the static setters of this class, of
+	 * {@see ImageGraphics} and of {@see PNGImage} change them.
+	 * @return Limits The limits.
+	 */
+	public static function getLimits(): Limits
+	{
+		return (self::$_limitsResolver === null ? null : (self::$_limitsResolver)()) ?? self::getDefaultLimits();
+	}
+
+	/**
+	 * Returns the limits of the process, which apply wherever a host answers with no
+	 * others.  A resolver that needs them asks here, {@see getLimits()} being what asks it.
+	 * @return Limits The limits; the same object each time.
+	 */
+	public static function getDefaultLimits(): Limits
+	{
+		return self::$_defaultLimits ??= new Limits();
+	}
+
+	/**
+	 * Sets what tells whose limits apply, for a host that runs several applications in one
+	 * process, or goes through several files in turns and gives each a share: set once for
+	 * the process, the limits of one were the limits of all.
+	 *
+	 * It is asked for each ceiling, many times a file, so it answers from what it has at
+	 * hand, and with the same object for as long as one file is gone through.
+	 *
+	 * ```php
+	 * ImageFile::setLimitsResolver(fn (): ?Limits => $server->currentApplication()?->imageLimits);
+	 * ```
+	 * @param ?\Closure $resolver Answers the {@see Limits} that apply now, or null for the
+	 *   process's; null for the process's everywhere.
+	 */
+	public static function setLimitsResolver(?\Closure $resolver): void
+	{
+		self::$_limitsResolver = $resolver;
+	}
+
+	/**
 	 * Returns the memory budget: the memory the library sizes its four ceilings on
 	 * untrusted input to.  PHP cannot catch running out of memory, so the library refuses,
 	 * with an exception, what would not fit -- and the budget is what says how much that is:
@@ -573,11 +600,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function getMemoryBudget(): ?int
 	{
-		if (is_int(self::$_budget)) {
-			return self::$_budget;
-		}
-		$limit = self::memoryLimit();
-		return $limit === null ? null : (int) (max(0, $limit - self::BudgetReserve) * self::$_budget);
+		return self::getLimits()->getMemoryBudget();
 	}
 
 	/**
@@ -593,15 +616,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function setMemoryBudget(null|int|string $budget): void
 	{
-		$value = match (true) {
-			$budget === null => self::DefaultBudgetShare,
-			is_int($budget) => $budget,
-			default => self::parseBudget($budget),
-		};
-		if ($value === null || $value < 0 || (is_float($value) && $value > 1)) {
-			throw new \InvalidArgumentException(sprintf('Memory budget \'%s\' is not a number of bytes, a size such as \'256M\', or a share of the memory limit up to \'100%%\'.', $budget));
-		}
-		self::$_budget = $value;
+		self::getLimits()->setMemoryBudget($budget);
 	}
 
 	/**
@@ -612,8 +627,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function getBudgetCeiling(int $bytesPerUnit): ?int
 	{
-		$budget = self::getMemoryBudget();
-		return $budget === null ? null : intdiv($budget, max(1, $bytesPerUnit));
+		return self::getLimits()->getBudgetCeiling($bytesPerUnit);
 	}
 
 	/**
@@ -630,65 +644,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function getDecodingBudget(int $encoded = 0): ?int
 	{
-		$budget = self::getMemoryBudget();
-		if ($budget === null) {
-			return null;
-		}
-		$limit = self::memoryLimit();
-		$room = $limit === null ? 2 * $budget : min(2 * $budget, max($budget, $limit - self::BudgetReserve));
-		return (int) max(0, min(PHP_INT_MAX >> 1, self::DecodingBudgetShare * $budget, $room - self::DecodingBytesPerEncodedByte * $encoded));
-	}
-
-	/**
-	 * Reads a budget written as text.
-	 * @param string $text A share (`'25%'`) or a size (`'256M'`).
-	 * @return null|float|int The share as a fraction, the size in bytes, or null when the
-	 *   text is neither.
-	 */
-	private static function parseBudget(string $text): null|float|int
-	{
-		if (preg_match('/^[\x09-\x0D\x20]*(\d+(?:\.\d+)?)[\x09-\x0D\x20]*%[\x09-\x0D\x20]*$/', $text, $match) === 1) {
-			return (float) $match[1] / 100;
-		}
-		return self::parseSize($text);
-	}
-
-	/**
-	 * Reads a size in the shorthand PHP's own settings use: a whole number of bytes,
-	 * optionally followed by `K`, `M` or `G` for the powers of 1024.
-	 * @param string $text The size.
-	 * @return ?int The bytes, or null when the text is not a size -- which is what `-1`,
-	 *   PHP's way of stating no limit, reads as.
-	 */
-	private static function parseSize(string $text): ?int
-	{
-		if (preg_match('/^[\x09-\x0D\x20]*(\d+)[\x09-\x0D\x20]*([KMG]?)[\x09-\x0D\x20]*$/i', $text, $match) !== 1) {
-			return null;
-		}
-		$unit = 1 << ['' => 0, 'K' => 10, 'M' => 20, 'G' => 30][strtoupper($match[2])];
-		// More than an integer holds is simply as much as one holds.
-		return min((int) $match[1], intdiv(PHP_INT_MAX, $unit)) * $unit;
-	}
-
-	/**
-	 * Returns PHP's `memory_limit`, parsed once for each value the setting takes, and by
-	 * PHP's own reading of it: a sign, hexadecimal, octal and binary numbers and a fraction
-	 * are all spellings PHP runs under, and a reading of its own that took any of them for
-	 * no limit left this library with no ceiling in a process that had one.
-	 * @return ?int The limit in bytes, or null when the process has none, which is `-1`
-	 *   and nothing else: a setting PHP makes nothing of is a limit of nothing, so that
-	 *   what is not understood refuses files instead of allowing every one.
-	 */
-	private static function memoryLimit(): ?int
-	{
-		$text = (string) ini_get('memory_limit');
-		if ($text !== self::$_limitText) {
-			self::$_limitText = $text;
-			// Silenced: what PHP reads with a second thought it reads with a warning.
-			$bytes = @ini_parse_quantity($text);
-			self::$_limitBytes = $bytes === -1 ? null : max(0, $bytes);
-		}
-		return self::$_limitBytes;
+		return self::getLimits()->getDecodingBudget($encoded);
 	}
 
 	/**
@@ -716,24 +672,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function getPartAllowance(int $bytes = 0, ?int $length = null): int
 	{
-		// A length under zero is no length: taken as none, it cannot carry the sums below
-		// past what an integer holds.
-		$bytes = max(0, $bytes);
-		$length = $length === null ? null : max(0, $length);
-		$budget = self::$_maxParts === null ? self::getMemoryBudget() : null;
-		if ($budget === null) {
-			// Added without overflow: a ceiling set to the largest integer, which is how a
-			// caller says there is none, plus the allowance for the length is no integer.
-			$extra = intdiv($length ?? $bytes, self::BytesPerExtraPart);
-			$ceiling = self::getMaxParts();
-			return $ceiling > PHP_INT_MAX - $extra ? PHP_INT_MAX : $ceiling + $extra;
-		}
-		if (self::$_maxFileSize !== null) {
-			$bytes = 0;
-		}
-		// Compared by division, so that a length no budget could pay for cannot overflow.
-		$paid = intdiv($budget, self::BudgetBytesPerFileByte);
-		return $bytes >= $paid ? 0 : intdiv($budget - $bytes * self::BudgetBytesPerFileByte, self::BudgetBytesPerPart);
+		return self::getLimits()->getPartAllowance($bytes, $length);
 	}
 
 	/**
@@ -771,15 +710,7 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 */
 	public static function allowsCost(int $cost, int $bytes = 0): bool
 	{
-		$budget = self::getMemoryBudget();
-		if ($budget === null) {
-			return true;
-		}
-		if (self::$_maxFileSize !== null) {
-			$bytes = 0;
-		}
-		// Compared by division, so that a length no budget could pay for cannot overflow.
-		return $bytes <= intdiv($budget, self::BudgetBytesPerFileByte) && $cost <= $budget - $bytes * self::BudgetBytesPerFileByte;
+		return self::getLimits()->allowsCost($cost, $bytes);
 	}
 
 	/**

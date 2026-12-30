@@ -322,9 +322,6 @@ class PNGImage extends ImageFile
 	 */
 	public const MaxPaletteWork = 1 << 24;
 
-	/** @var ?int The inflation ceiling set at run time, or null for the budget's. */
-	private static ?int $_maxInflatedSize = null;
-
 	/**
 	 * @var string[] The chunk order the PNG specification requires: the header, the
 	 *   colour-space chunks before any palette, the palette and its dependents, then the
@@ -1188,8 +1185,7 @@ class PNGImage extends ImageFile
 	 */
 	public static function getMaxInflatedSize(): int
 	{
-		$own = static::MaxInflatedSize === self::MaxInflatedSize ? null : static::MaxInflatedSize;
-		return self::$_maxInflatedSize ?? $own ?? self::getBudgetCeiling(self::BudgetBytesPerInflatedByte) ?? self::MaxInflatedSize;
+		return self::getLimits()->getMaxInflatedSize(static::MaxInflatedSize === self::MaxInflatedSize ? null : static::MaxInflatedSize);
 	}
 
 	/**
@@ -1202,8 +1198,7 @@ class PNGImage extends ImageFile
 	 */
 	public static function setMaxInflatedSize(?int $bytes): void
 	{
-		self::assertCeiling($bytes, 'inflation');
-		self::$_maxInflatedSize = $bytes;
+		self::getLimits()->setMaxInflatedSize($bytes);
 	}
 
 	/**
