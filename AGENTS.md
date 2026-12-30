@@ -70,7 +70,7 @@
 - This is a new, pre-release library with no published API to preserve, so backward compatibility is NOT a constraint; prefer the better design over a compatible one
 - A full check consists of the 4 checks (in order): `php -l` compile, php-cs-fixer, phpstan, phpunit (all checks must pass successfully)
 - A full check must be done for code to be ready for git commit.
-- The current version of this library is **v0.2.1**: fixes over v0.2.0, which added the AVI, ISO BMFF and JPEG XL containers to v0.1.0. It requires PHP 8.2+ and `psr/http-message` only. Source docblocks carry no `@since` tags, and the version is the same in the sibling repository apart from a sub-fix component. The `major.minor.patch` prefix tracks the git tag, which is what Composer and Packagist read; `composer.json` carries no `version` field.
+- The current version of this library is **v0.2.1**: fixes over v0.2.0, which added the AVI, ISO BMFF and JPEG XL containers to v0.1.0. It requires PHP 8.2+ and `psr/http-message` only. Source docblocks carry no `@since` tags. The `major.minor.patch` prefix tracks the git tag, which is what Composer and Packagist read; `composer.json` carries no `version` field.
 - Classes live under `Belisoful\Image\`, `Belisoful\Image\TIFF\`, `Belisoful\Image\GIF\`, `Belisoful\Image\PNG\`, `Belisoful\Image\ICC\`, `Belisoful\Image\Meta\`, `Belisoful\Image\Meta\Makernote\`, `Belisoful\Image\Compression\`, and the infrastructure namespaces `Belisoful\Image\Stream\` and `Belisoful\Image\Util\` (PSR-4 `Belisoful\Image\` → `src/`).
 - The tag knowledge bases (`EXIFTags`, `MakernoteTags`, `MakernoteTables`, `PhotoshopResourceNames`) are fact tables from the public specs; keep them complete and factual when extending.
 - EXIF rewrites must keep the makernote pinned at its original offset (the `TIFFTag::setPreserveOffset()` invariant). The pin predicate lives in **one** place — `TIFFDocument::isPinned()` — which both `collectPins()` (the compose reservation) and `layoutIfd()` (the actual placement) call, so the reserved-space list can never drift from what the writer pins; do not re-inline that condition. `EXIF`/`TIFFImage` surface those ranges as `getReservedSpaces()`, with `getFreeSpaces()` as the complement over the composed length, so a caller windows the bytes itself; the library ships no stream decorator for this. TIFF files are read-write: keep the `TIFFTag::setExternalData()` strip/tile capture-and-relocate mechanism (and its offsets/byte-counts pairing) intact on any writer change.
@@ -175,13 +175,9 @@
     (`KonicaMinoltaMakernote`) that 100% line coverage would never have revealed.
 - NEVER add/change phpunit command options when unit testing beyond the documented ones (the filter, the diagnostics options listed under Test Diagnostics, and the coverage options of the two gates); only run project unit tests as specified, and never with an option that changes what a test does or how the suite is configured
 
-## Mirror repository — keep in sync
+## prado-image
 
-This repo and **[prado-image](https://github.com/belisoful/prado-image)** (`../prado-image`) are mirrors of one another: the same library, a general standalone PHP library, the sibling being customized for the PRADO framework. They must remain **synchronized in features and function at all times**, including source, tests, the coverage/branch gates, CI workflows, and the `agents/` notes. A task here is not complete until the same change is applied to the sibling.
-
-Differences are limited to the host adaptation — see the table in [CLAUDE.md](CLAUDE.md) for the full mapping (`EXIF` here is `TEXIF` there; `Belisoful\Image\` maps to `Prado\IO\Image\`; SPL exceptions with inline messages map to Prado exceptions with `config/errorMessages.txt` keys). Everything else — class order, method names and signatures, test names, documented invariants — must match file for file.
-
-Versions are identical between the repos except for the sub-fix component (`v0.0.0.x`, the trailing `x`), which may differ; the `major.minor.patch` prefix always matches.
+[prado-image](https://github.com/belisoful/prado-image) (`../prado-image`) is the PRADO 4 extension over this library. Anything about an image format is changed here and nowhere else; what prado-image rests on is listed in [CLAUDE.md](CLAUDE.md).
 
 ## Development Environment
 - PHP 8.2 or higher required

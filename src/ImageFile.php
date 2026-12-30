@@ -248,10 +248,10 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	 * and 17 MiB the classes alone leave no room for one: with every source file loaded
 	 * such a TIFF can still be a fatal error there, as it could with every reserve
 	 * measured, up to 13 MiB; with the classes loaded as they are needed there was none
-	 * from 16 to 19 MiB either.  The PRADO edition of this library reserves 15 MiB: the
-	 * framework its classes stand on holds some 1 MiB more.  Opcache keeps the classes in
-	 * shared memory: every source file loaded then holds 1.9 to 2.1 MiB of the limit, so
-	 * there this leaves room to spare.
+	 * from 16 to 19 MiB either.  prado-image states 15 MiB of its own
+	 * ({@see Limits::setReserve()}), since the framework holds memory as well.  Opcache
+	 * keeps the classes in shared memory: every source file loaded then holds 1.9 to 2.1 MiB
+	 * of the limit, so there this leaves room to spare.
 	 */
 	public const BudgetReserve = 0xB00000;
 

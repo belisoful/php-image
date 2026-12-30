@@ -67,9 +67,7 @@ class ClassOverrideTest extends PHPUnit\Framework\TestCase
 
 	private static function shortName(string $class): string
 	{
-		$name = substr($class, (int) strrpos('\\' . $class, '\\'));
-		// The same lists serve the sibling repository, whose classes carry a T prefix.
-		return $name[0] === 'T' && (in_array(substr($name, 1), self::Plumbing, true) || in_array(substr($name, 1), self::Facades, true)) ? substr($name, 1) : $name;
+		return substr($class, (int) strrpos('\\' . $class, '\\'));
 	}
 
 	private static function isLibraryClass(string $class): bool

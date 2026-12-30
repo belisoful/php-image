@@ -2,8 +2,7 @@
 
 **Status: all five steps of section 6 are landed** (`RIFFList`, `AVIImage`, `BMFFBox`, `JXLImage`, `BMFFFile`). What is left is
 named in section 7. This records
-the scope decision and the plan so a later session does not re-derive them. Keep this file synchronized with
-`../prado-image/agents/working/bmff-riff-containers.md` (see the mirror-repository rule in CLAUDE.md); the names differ, the design does not.
+the scope decision and the plan so a later session does not re-derive them.
 
 ## Scope decision (2026-09-21)
 
@@ -58,8 +57,7 @@ Read-write means each of `AVIImage`, `BMFFFile`, and `JXLImage` must:
   `hasX()` false, a null accepted, a value thrown, and nothing written by the refusal — and a
   compose-and-reparse round trip for every carrier the format does define;
 - round-trip byte-faithfully with no edit;
-- reach full line coverage (the gate is enforced, not advisory) and pass the branch gate;
-- land identically in the sibling repository.
+- reach full line coverage (the gate is enforced, not advisory) and pass the branch gate.
 
 ## 4. The crux: the first containers with internal absolute offsets
 

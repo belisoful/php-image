@@ -193,8 +193,8 @@ causes, and the three things you would fix first. Do not file, publish or send a
   never changes anything.
 - **Lazy readers** (`fromStreamLazy()`, `scanStream()`) are separate code paths from the
   eager ones and are audited separately.
-- **The mirror:** every finding is checked in both `prado-image` and `php-image`; a case
-  that fails in one and not the other is itself a finding.
+- **prado-image** stands on this library and has an audit prompt of its own. The hooks it uses
+  (`ImageFile::setLimitsResolver()`, `StreamIO::registerDecorator()`) are audited here.
 - **After the audit**, each confirmed case becomes a permanent test built in memory
   (`HostileInputTest` holds the first round), sized so that the faulty behaviour would
   be unmistakable while the test itself stays cheap under branch coverage.

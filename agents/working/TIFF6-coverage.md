@@ -53,4 +53,4 @@ is `Belisoful\Image\TIFF\TIFFRaster`, which normalizes any supported form to 8-b
   decode/encode cycle normalizes the raster form even though metadata is preserved exactly.
 - The G3 decoder tolerates fill bits before EOL; the byte-aligned-EOL T4Options variant is
   handled by that tolerance rather than modeled explicitly.
-- Private spaces are offsets: `EXIF`/`TIFFImage` `getReservedSpaces()` + `getFreeSpaces()` (the pinned maker-note/private-IFD ranges and their complement; the caller windows the bytes — the sibling repository bridges the same ranges to its framework's reserved-space stream decorators).
+- Private spaces are offsets: `EXIF`/`TIFFImage` `getReservedSpaces()` + `getFreeSpaces()` (the pinned maker-note/private-IFD ranges and their complement; the caller windows the bytes — prado-image's `TImageStreams` hands the same ranges to its framework's reserved-space stream decorators).

@@ -4,9 +4,8 @@ Notable changes to php-image. Versions follow [semantic versioning](https://semv
 with the caveat that the major version is 0: the API is not frozen, and a minor bump
 may change it.
 
-This library is mirrored by [prado-image](https://github.com/belisoful/prado-image), which
-carries the same features under its own naming. Entries applying to only one of the two say
-so.
+Up to 0.2, [prado-image](https://github.com/belisoful/prado-image) carried the same features under
+its own naming. From 0.3 it requires this library.
 
 ## [Unreleased]
 

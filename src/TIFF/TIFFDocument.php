@@ -145,8 +145,7 @@ class TIFFDocument
 	/**
 	 * How many strips or tiles a lazy read leaves in the source are counted as one part.
 	 * Each is the range of the source it lies in, an object where a held block is a
-	 * string: measured at 90 to 380 bytes, read, scrubbed and written back, and at up to
-	 * 660 in the sibling library, where the range is a framework component.  The most is
+	 * string: measured at 90 to 380 bytes, read, scrubbed and written back.  The most is
 	 * a block that a scrub then cuts short, which is a range made twice.
 	 */
 	public const DeferredBlocksPerPart = 2;
