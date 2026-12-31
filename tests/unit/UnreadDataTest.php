@@ -247,6 +247,47 @@ class UnreadDataTest extends PHPUnit\Framework\TestCase
 		return $round;
 	}
 
+	public function testAPacketThatDoesNotReadIsToldFromNone(): void
+	{
+		// Both answer null to `getXMP()`, and a packet set in the place of the one that did
+		// not read took the rest of what it held with it.
+		$sound = XMP::blank()->toPacketText();
+		$chunk = static fn (string $type, string $data): string => pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data));
+		$png = "\x89PNG\r\n\x1a\n" . $chunk('IHDR', pack('NNC5', 1, 1, 8, 0, 0, 0, 0));
+		$files = [
+			'none' => new JPEGImage(),
+			'PNG, none' => PNGImage::fromString($png . $chunk('tEXt', "Comment\0text")),
+			'PNG, compressed and no zlib stream' => PNGImage::fromString($png . $chunk('iTXt', "XML:com.adobe.xmp\0\x01\0\0\0no stream")),
+			'JPEG XL, none' => JXLImage::fromString(ContainerFixtures::jxl()),
+			'JPEG XL, compressed and not opened' => JXLImage::fromString(ContainerFixtures::jxl() . ContainerFixtures::box('brob', 'xml no stream')),
+			'JPEG XL, Exif compressed' => JXLImage::fromString(ContainerFixtures::jxl() . ContainerFixtures::box('brob', 'Exifno stream')),
+		];
+		$seen = array_map(static fn (ImageFile $file): array => [$file->hasUnreadXMP(), $file->hasXMP()], $files);
+		self::assertSame([[false, false], [false, false], [true, false], [false, false], [true, false], [false, false]], array_values($seen));
+		foreach (['JPEG' => new JPEGImage(), 'PNG' => $files['PNG, none'], 'JPEG XL' => $files['JPEG XL, none']] as $case => $file) {
+			$file->setXmpText('<x:xmpmeta>&nbsp;');
+			self::assertSame([true, false], [$file->hasUnreadXMP(), $file->hasXMP()], $case);
+			$file->setXmpText($sound);
+			self::assertSame([false, true], [$file->hasUnreadXMP(), $file->hasXMP()], $case);
+		}
+
+		// Of a TIFF, one too long to be read out of its source as well.
+		$tiff = new TIFFImage();
+		self::assertFalse($tiff->hasUnreadXMP());
+		$tiff->setXmpText($sound . str_repeat(' ', 5000));
+		self::assertFalse($tiff->hasUnreadXMP());
+		$source = fopen('php://memory', 'w+b');
+		fwrite($source, $tiff->toBinary());
+		ImageFile::setMaxFileSize(4000);
+		try {
+			$lazy = TIFFImage::fromStreamLazy($source);
+			self::assertSame([true, null], [$lazy->hasUnreadXMP(), $lazy->getXmpText()]);
+		} finally {
+			ImageFile::setMaxFileSize(null);
+			fclose($source);
+		}
+	}
+
 	public function testTheUnreadFlagsAreThreeKindsAndPartOfEverything()
 	{
 		self::assertSame(PrivacyCategory::TrailingData | PrivacyCategory::UnreadCarrier | PrivacyCategory::UnknownBlock, PrivacyCategory::Unread);

@@ -669,8 +669,8 @@ class JXLImage extends ImageFile
 	 * and not opened" with this: the `brotli` extension is not loaded, or the box holds
 	 * more than the {@see PNGImage::getMaxInflatedSize() inflation ceiling} allows, or it
 	 * is not a Brotli stream.  Setting a carrier replaces every box of its kind, one that was
-	 * not opened among them and with nothing said, so a caller that sets a new packet where
-	 * {@see getXMP()} answers null asks this first.
+	 * not opened among them and with nothing said, so a caller that sets a new block where
+	 * {@see getEXIF()} answers null asks this first; {@see hasUnreadXMP()} asks it of a packet.
 	 * @param string $type The four-character type the `brob` stands for (e.g. {@see XmlBox}).
 	 * @return bool Whether a `brob` box stands for that type.
 	 */
@@ -682,6 +682,16 @@ class JXLImage extends ImageFile
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * Tells whether the file holds an XMP packet that does not read, one in a compressed box
+	 * that was not opened among them.
+	 * @return bool Whether it does.
+	 */
+	public function hasUnreadXMP(): bool
+	{
+		return parent::hasUnreadXMP() || ($this->getXmpText() === null && $this->getHasBrotliCarrier(self::XmlBox));
 	}
 
 	/**

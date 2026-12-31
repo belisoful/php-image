@@ -1991,7 +1991,7 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 		$cut = $this->still([$infes[0], $infes[1]], fn (int $at): string => $this->fullBox('iloc', "\x44\x40" . pack('n', 2) . $this->row(1, null, $at, [0, 0]) . substr($this->row(2, null, $at, [8, 0]), 0, 9)), '', 'PICTURE!');
 		$file = BMFFFile::fromString($cut);
 		self::assertNull($file->getItemData($file->getItemById(1)));
-		self::assertSame([], $file->getUnreadData());
+		self::assertSame([BMFFFile::UnjudgedMediaData], array_keys($file->getUnreadData()));
 	}
 
 	public function testAProfileThatDoesNotFitInPlaceMovesAPictureThatStatesNoLength(): void
@@ -2526,7 +2526,8 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 
 			self::assertNull($bmff->getEXIF(), "$case: the item reads as holding nothing");
 			self::assertFalse($bmff->getItems()[0]->getIsWritable(), $case);
-			self::assertSame(0, $bmff->clearPrivateData(), $case);
+			self::assertSame(0, $bmff->clearPrivateData(PrivacyCategory::All & ~PrivacyCategory::Unread), $case);
+			self::assertSame([BMFFFile::UnlocatedItems, BMFFFile::UnjudgedMediaData], array_keys($bmff->getUnreadData()), "$case: and it is reported");
 			try {
 				$bmff->setXmpText('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>');
 				self::fail("$case: a write that has to move the item is refused");
@@ -6381,6 +6382,158 @@ class BMFFFileTest extends PHPUnit\Framework\TestCase
 			self::assertStringNotContainsString('SECRET', $file->toBinary());
 		} finally {
 			ImageFile::setMaxParts(null);
+		}
+	}
+
+	public function testItemsADamagedTableGivesNoPlaceAreReportedAndRefuseAScrub(): void
+	{
+		// One byte of the table changed, and the Exif block and the packet read as holding
+		// nothing: a scrub of everything removed nothing, the report was empty, and both
+		// were in the file still.
+		$tiff = pack('N', 0) . $this->exif('SECRET-artist')->toBinary();
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:source="SECRET-packet"/></rdf:RDF></x:xmpmeta>';
+		$infes = [$this->infe(1, 'hvc1'), $this->infe(2, 'Exif'), $this->infe(3, BMFFItem::MimeType, '', BMFFItem::XmpContentType), $this->infe(4, 'XXXX')];
+		$iloc = fn (int $at): string => $this->iloc([[1, $at, 0, 8], [2, $at, 8, strlen($tiff)], [3, $at, 8 + strlen($tiff), strlen($packet)], [4, $at, 0, 0]]);
+		$bytes = $this->still($infes, $iloc, '', 'PICTURE!' . $tiff . $packet);
+		self::assertSame([], BMFFFile::fromString($bytes)->getUnreadData(PrivacyCategory::UnreadCarrier), 'an item of no length in a sound table holds nothing');
+
+		$table = strpos($bytes, 'iloc') + 8;
+		$damaged = [
+			'more extents than the table holds' => [$table + 4 + 18 + 8, "\x8F"],
+			'fields that state no length' => [$table, "\x40"],
+			'more rows than the table holds' => [$table + 2, "\x7F"],
+		];
+		foreach ($damaged as $case => [$at, $byte]) {
+			$bad = substr_replace($bytes, $byte, $at, 1);
+			$source = fopen('php://memory', 'w+b');
+			fwrite($source, $bad);
+			foreach ([BMFFFile::fromString($bad), BMFFFile::fromStreamLazy($source)] as $file) {
+				if ($file->getEXIF() !== null) {
+					continue;   // damaged past the block, which is read and cleaned
+				}
+				self::assertArrayHasKey(BMFFFile::UnlocatedItems, $file->getUnreadData(), $case);
+				self::assertArrayNotHasKey(BMFFFile::UnlocatedItems, $file->getUnreadData(PrivacyCategory::UnknownBlock), $case);
+				try {
+					$file->clearPrivateData();
+					self::fail("$case: a scrub that left the metadata said it was done");
+				} catch (\RuntimeException $e) {
+					self::assertStringContainsString('does not say where every item lies', $e->getMessage(), $case);
+				}
+				self::assertSame($bad, $this->streamed($file), "$case: nothing is changed");
+				self::assertSame(0, $file->clearPrivateData(PrivacyCategory::Location), "$case: a scrub of one category reports what it left");
+			}
+			fclose($source);
+		}
+	}
+
+	public function testMediaDataOfAStillThatNothingDescribesIsReportedAndKept(): void
+	{
+		// The entry of the Exif item damaged and the table with it, or the meta box itself:
+		// no item is left that could be named, and the names in the media data were kept in
+		// silence.
+		$tiff = pack('N', 0) . $this->exif('SECRET-artist')->toBinary();
+		$iloc = fn (int $at): string => $this->iloc([[1, $at, 0, 8], [2, $at, 8, strlen($tiff)]]);
+		$bytes = $this->still([$this->infe(1, 'hvc1'), $this->infe(2, 'Exif')], $iloc, '', 'PICTURE!' . $tiff);
+		$entry = substr_replace($bytes, "\x28", strrpos($bytes, 'infe') + 4, 1);
+		$damaged = [
+			'the entry and the table' => substr_replace($entry, "\x3B", strpos($bytes, 'iloc') + 10, 1),
+			'the meta box' => str_replace('meta', 'mEta', $bytes),
+		];
+		foreach ($damaged as $case => $bad) {
+			$file = BMFFFile::fromString($bad);
+			self::assertArrayHasKey(BMFFFile::UnjudgedMediaData, $file->getUnreadData(), $case);
+			self::assertArrayNotHasKey(BMFFFile::UnjudgedMediaData, $file->getUnreadData(PrivacyCategory::UnreadCarrier), $case);
+			$file->clearPrivateData();
+			$again = BMFFFile::fromString($file->toBinary());
+			self::assertStringContainsString('SECRET-artist', $again->toBinary(), $case);
+			self::assertSame([BMFFFile::UnjudgedMediaData], array_keys($again->getUnreadData()), $case);
+			self::assertSame(0, $again->clearPrivateData(), $case);
+		}
+
+		// Zeros are nothing to report, and the media data of a movie is the movie's.
+		self::assertSame([], BMFFFile::fromString($this->ftyp() . $this->box('mdat', "\0\0\0\0"))->getUnreadData());
+		self::assertSame([], BMFFFile::fromString($this->ftyp() . $this->box('moov', '') . $this->box('mdat', 'media'))->getUnreadData());
+	}
+
+	public function testAnItemAScrubLeavesUnreadIsTakenOutOrTheScrubIsRefused(): void
+	{
+		// The length of the meta box damaged, so that it ends inside the Exif item: what the
+		// box holds past its last child was zeroed, the block no longer read, and the rest of
+		// it stayed with a count of what was removed.
+		$tiff = pack('N', 0) . $this->exif('SECRET-artist')->toBinary();
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:source="SECRET-packet"/></rdf:RDF></x:xmpmeta>';
+		foreach ([[$this->infe(2, 'Exif'), $tiff], [$this->infe(2, BMFFItem::MimeType, '', BMFFItem::XmpContentType), $packet]] as [$infe, $data]) {
+			$iloc = fn (int $at): string => $this->iloc([[1, $at, strlen($data), 8], [2, $at, 0, strlen($data)]]);
+			$bytes = $this->still([$this->infe(1, 'hvc1'), $infe], $iloc, '', $data . 'PICTURE!');
+			$at = strpos($bytes, 'meta') - 4;
+			$bad = substr_replace($bytes, pack('N', unpack('N', $bytes, $at)[1] + 24), $at, 4);
+			$file = BMFFFile::fromString($bad);
+			try {
+				$file->clearPrivateData();
+				self::fail('a scrub that left the metadata said it was done');
+			} catch (\RuntimeException $e) {
+				self::assertStringContainsString('no media data box holds their bytes', $e->getMessage());
+			}
+			self::assertSame($bad, $file->toBinary());
+		}
+
+		// An item of no known type is a picture for as long as a thumbnail is one of it.
+		$iloc = fn (int $at): string => $this->iloc([[1, $at, 0, 8], [2, $at, 8, 8], [3, $at, 16, 8]]);
+		$file = BMFFFile::fromString($this->still([$this->infe(1, 'hvc1'), $this->infe(2, 'zzzz'), $this->infe(3, 'hvc1')], $iloc, $this->fullBox('iref', $this->box('thmb', pack('nnn', 3, 1, 2))), 'PICTURE!SECRET-2THUMB--3'));
+		$file->clearPrivateData();
+		self::assertStringNotContainsString('SECRET', $file->toBinary());
+		$again = BMFFFile::fromString($file->toBinary());
+		self::assertSame([], $again->getUnreadData());
+		self::assertSame(0, $again->clearPrivateData());
+		self::assertSame('PICTURE!', $again->getItemData($again->getItemById(1)));
+	}
+
+	public function testAnUnreadItemBesideAPictureOfNoPlaceRefusesAScrub(): void
+	{
+		// The row of the block is sound and that of the picture is not: the bytes that are
+		// the block's alone cannot be told.
+		$iloc = fn (int $at): string => $this->iloc([[2, $at, 8, 8], [1, $at, 0, 8]]);
+		$bytes = $this->still([$this->infe(1, 'hvc1'), $this->infe(2, 'Exif')], $iloc, '', 'PICTURE!NO BLOCK');
+		$bad = substr_replace($bytes, "\x8F", strpos($bytes, 'iloc') + 8 + 4 + 18 + 8, 1);
+		$file = BMFFFile::fromString($bad);
+		self::assertSame(8, $file->getItemById(2)->getLength());
+		self::assertSame(['metadata items not read'], array_keys($file->getUnreadData(PrivacyCategory::UnreadCarrier)));
+		try {
+			$file->clearPrivateData();
+			self::fail('bytes were zeroed that the picture may be stored in');
+		} catch (\RuntimeException $e) {
+			self::assertStringContainsString('cannot be taken out of the file: its item location table', $e->getMessage());
+		}
+		self::assertSame($bad, $file->toBinary());
+	}
+
+	public function testMetadataInTheItemDataBoxThatGrowsInAScrubIsStoredInTheFile(): void
+	{
+		// A packet can be longer once it was cleaned and written afresh.  In the item data
+		// box it had no room, and the scrub of a sound file was refused.
+		$packet = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" dc:source="SECRET" tiff:Orientation="1"/></rdf:RDF></x:xmpmeta>';
+		$infes = [$this->infe(1, 'hvc1'), $this->infe(2, BMFFItem::MimeType, '', BMFFItem::XmpContentType)];
+		$iloc = fn (int $at): string => $this->fullBox('iloc', "\x44\x40" . pack('n', 2) . $this->row(1, 0, $at, [0, 8]) . $this->row(2, BMFFItem::IdatConstruction, 0, [4, strlen($packet)]), 1);
+		$bytes = $this->still($infes, $iloc, '', 'PICTURE!', $this->box('idat', "\0\0\0\0" . $packet));
+		$file = BMFFFile::fromString($bytes);
+		self::assertSame(1, $file->clearPrivateData());
+		$out = $file->toBinary();
+		self::assertStringNotContainsString('SECRET', $out);
+		$round = BMFFFile::fromString($out);
+		self::assertSame('PICTURE!', $round->getItemData($round->getItemById(1)));
+		self::assertSame(BMFFItem::FileConstruction, $round->getItemById(2)->getConstructionMethod());
+		self::assertStringContainsString('Orientation', (string) $round->getXmpText());
+		self::assertSame(str_repeat("\0", 4 + strlen($packet)), $round->getBox('meta')->getChild('idat')->getPayload(), 'the old packet is gone');
+		self::assertSame([], $round->getUnreadData());
+		self::assertSame(0, $round->clearPrivateData());
+
+		// Outside a scrub an item that does not fit stays where it is, and is refused.
+		$file = BMFFFile::fromString($bytes);
+		try {
+			$file->setXmpText($packet . ' ');
+			self::fail('an item was moved that no scrub asked for');
+		} catch (\RuntimeException $e) {
+			self::assertSame($bytes, $file->toBinary());
 		}
 	}
 

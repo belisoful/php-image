@@ -844,6 +844,23 @@ class BMFFFile extends ImageFile
 	 */
 	public const ItemsPastCeiling = 'items whose extents are past the part ceiling';
 
+	/**
+	 * @var string What {@see getUnreadData()} calls the items that are not pictures and
+	 *   that the item location table places nowhere, where that table does not say where
+	 *   everything lies: it is damaged, or states no lengths.  An Exif block or a packet
+	 *   among them reads as absent, and its bytes cannot be told from the picture's.  No
+	 *   scrub can take them out, so one of unread carriers refuses the file.
+	 */
+	public const UnlocatedItems = 'items the file does not say the place of';
+
+	/**
+	 * @var string What {@see getUnreadData()} calls the media data of a still that says
+	 *   nowhere what lies in it: there is no `meta` box at its top, or the item location
+	 *   table does not say where everything lies.  No reader shows a carrier from it, and
+	 *   what is the picture's and what is not cannot be told, so a scrub keeps it.
+	 */
+	public const UnjudgedMediaData = 'media data not looked into';
+
 	/** @var string The handler type of Apple's keyed metadata. */
 	public const KeyedHandler = 'mdta';
 
@@ -1517,6 +1534,29 @@ class BMFFFile extends ImageFile
 	}
 
 	/**
+	 * Takes out the items that a scrub itself left unread: in a damaged file an item can lie
+	 * over a box or another item, and no longer reads once that is cleaned.  Left, a block
+	 * whose first bytes were zeroed kept the names in the rest of it, and the next scrub
+	 * found it.
+	 * @param int $types The {@see PrivacyCategory} flags of the scrub.
+	 * @throws \RuntimeException When the bytes of one cannot be taken out of the file.
+	 * @return int How many were removed.
+	 */
+	private function removeItemsLeftUnread(int $types): int
+	{
+		$items = $types & PrivacyCategory::UnreadCarrier ? $this->findUnreadItems() : [];
+		if ($types & PrivacyCategory::UnknownBlock) {
+			array_push($items, ...array_filter($this->findItemsOf(PrivacyCategory::UnknownBlock), static fn (BMFFItem $item): bool => $item->getLength() > 0));
+		}
+		$this->blankItems($items);
+		$packet = $types & PrivacyCategory::UnreadCarrier ? $this->findUnreadPacket() : [];
+		foreach ($packet as [, , $remove]) {
+			$remove($types);
+		}
+		return count($items) + count($packet);
+	}
+
+	/**
 	 * Makes free space of the boxes that were where an item was stored as a scrub began and
 	 * are of unknown purpose, or free space that holds data, now that no item is: left, each
 	 * was found by the next scrub.
@@ -1552,6 +1592,7 @@ class BMFFFile extends ImageFile
 	{
 		if ($types & PrivacyCategory::UnreadCarrier) {
 			$this->refuseItemsPastCeiling();
+			$this->refuseUnlocatedItems();
 		}
 		$this->_scrubbing = true;
 		$this->_scrubTypes = $types;
@@ -1561,7 +1602,7 @@ class BMFFFile extends ImageFile
 		$before = $this->keepBoxes();
 		$shared = $this->_keptShared;
 		try {
-			$removed = parent::clearPrivateData($types) + $this->_revealed;
+			$removed = parent::clearPrivateData($types) + $this->_revealed + $this->removeItemsLeftUnread($types);
 			return $removed + $this->removeEmptiedStorage(array_filter($boxes, static fn (BMFFBox $box): bool => isset($storage[spl_object_id($box)])));
 		} catch (\Throwable $e) {
 			$this->restoreBoxes($before);
@@ -1658,8 +1699,10 @@ class BMFFFile extends ImageFile
 			}
 		}
 		// What a scrub cannot write over in the item data box, since a picture that stays is
-		// stored in the same bytes, is stored in the file from then on.
-		$isMoved = $isInside && $shared && !$overwrite && $this->_scrubbing;
+		// stored in the same bytes or since it is longer than it was, as a packet written
+		// afresh can be, is stored in the file from then on.  Not where the bytes are shared
+		// and to be overwritten: the old ones would stay as what the other item holds.
+		$isMoved = $isInside && $this->_scrubbing && !($shared && $overwrite);
 		if ($meta === null || $iloc === null || !$item->getIsWritable($isMoved)) {
 			throw new \RuntimeException(sprintf('The %s item cannot be repointed in place: its extents are not all located in the file.', $item->getType()));
 		}
@@ -1687,7 +1730,7 @@ class BMFFFile extends ImageFile
 			$homes[$e] = $offset >= $end && $slots[$e][1] > 0 ? [null, $offset - $end] : $this->findRangeHome($media, $offset, $offset + $length);
 		}
 		$isPlaced = !in_array(null, array_intersect_key($homes, array_filter(array_column($slots, 1))), true);
-		if ((!$shared || $overwrite) && !$overlaps && $isPlaced && strlen($data) <= $room) {
+		if (!$isMoved && (!$shared || $overwrite) && !$overlaps && $isPlaced && strlen($data) <= $room) {
 			// Written where the old bytes were: the slots keep their size, so nothing moves.
 			// Each box is written once, with the runs of every extent it holds: written an
 			// extent at a time, the runs already held over a payload left in its source were
@@ -1729,7 +1772,7 @@ class BMFFFile extends ImageFile
 		$stored = count($extents) === 1 ? strlen($data) : max(strlen($data), $was);
 		ImageFile::assertHeldSize($this->getHeldSize() + $stored);
 		$layout = $this->layOut();
-		if ($shared && !$overwrite) {
+		if ($isMoved || ($shared && !$overwrite)) {
 			$spans = $this->_scrubbing ? $this->findOwnBytes($item) : [];
 		} else {
 			$spans = [];
@@ -3721,6 +3764,46 @@ class BMFFFile extends ImageFile
 	}
 
 	/**
+	 * Lists the items that are not pictures or parts of one and hold nothing as far as the
+	 * file says, where its item location table does not say where everything lies
+	 * ({@see readExtents()}).  Where the table does say, an item it gives no place has
+	 * none, and media data that no item names is reported as that.  Those past the part
+	 * ceiling are listed as what they are ({@see findItemsPastCeiling()}).
+	 * @return BMFFItem[] The items.
+	 */
+	private function findUnlocatedItems(): array
+	{
+		$iloc = $this->getMetaBox()?->getChild(self::ItemLocationBox);
+		// An entry of no id and no type is one a scrub has emptied.
+		$empty = array_filter($this->getItems(), static fn (BMFFItem $item): bool => $item->getDataLength() === 0 && ($item->getId() !== 0 || $item->getType() !== ''));
+		if ($iloc === null || $empty === [] || $this->readExtents($iloc->getPayload(), ofItems: true) !== null) {
+			return [];
+		}
+		$linked = $this->findPictureItems();
+		$over = array_column($this->_pastCeiling, 0);
+		return array_values(array_filter(
+			$empty,
+			fn (BMFFItem $item): bool => !in_array($item, $over, true)
+				&& ($item->getType() === BMFFItem::ExifType || $item->getIsXmp() || $this->itemCategory($item, $linked) !== 0),
+		));
+	}
+
+	/**
+	 * Refuses a scrub of unread carriers of a file that holds items it does not say the
+	 * place of ({@see UnlocatedItems}), before anything is changed.  Read as holding
+	 * nothing, an Exif block whose row was damaged outlived a full scrub, and no report
+	 * named it.
+	 * @throws \RuntimeException When the file holds such an item.
+	 */
+	private function refuseUnlocatedItems(): void
+	{
+		$items = $this->findUnlocatedItems();
+		if ($items !== []) {
+			throw new \RuntimeException(sprintf('Item %d cannot be removed: the item location table does not say where every item lies.', $items[0]->getId()));
+		}
+	}
+
+	/**
 	 * Works out whether the items past the part ceiling ({@see ItemsPastCeiling}) can be
 	 * taken out, and how, or refuses.  They can be where the file is a still, whose media
 	 * data the item location table alone addresses, and where that table, without their
@@ -4688,6 +4771,24 @@ class BMFFFile extends ImageFile
 			}
 		}
 		return $found;
+	}
+
+	/**
+	 * Finds the media data boxes of a still that hold something, where nothing says what
+	 * ({@see UnjudgedMediaData}).  Nothing is said of a file with a movie box, whatever that
+	 * holds, nor of one whose items past the part ceiling are what the table was not read
+	 * for ({@see ItemsPastCeiling}): those are reported as what they are.
+	 * @return BMFFBox[] The boxes.
+	 */
+	private function findUnjudgedMediaData(): array
+	{
+		if ($this->getBox(self::MovieBox) !== null || !$this->getIsStill() || $this->_pastCeiling !== [] || $this->readUnnamedRuns() !== null) {
+			return [];
+		}
+		return array_values(array_filter(
+			$this->_boxes,
+			static fn (BMFFBox $box): bool => in_array($box->getType(), self::MediaDataTypes, true) && $box->holdsData(0, $box->getPayloadLength()),
+		));
 	}
 
 	/**
@@ -5997,6 +6098,14 @@ class BMFFFile extends ImageFile
 		$lost = $types & PrivacyCategory::UnreadCarrier ? [...$this->locateUnreadBoxes()[0][2], ...$this->locateUnreadBoxes()[1][2]] : [];
 		if ($lost !== []) {
 			$unread[self::UnlocatedData] = self::describeUnread(count($lost), 'box', array_sum(array_map([self::class, 'lengthOf'], $lost)), 'a track or item table of a box not read, whose data the file does not say where all of lies: a scrub takes the box out, and leaves that data where it is');
+		}
+		$unplaced = $types & PrivacyCategory::UnreadCarrier ? $this->findUnlocatedItems() : [];
+		if ($unplaced !== []) {
+			$unread[self::UnlocatedItems] = sprintf('%d of no known length: no pictures, and what they hold is somewhere in the media data, the item location table being damaged or stating no lengths', count($unplaced));
+		}
+		$unjudged = $types & PrivacyCategory::UnknownBlock ? $this->findUnjudgedMediaData() : [];
+		if ($unjudged !== []) {
+			$unread[self::UnjudgedMediaData] = self::describeUnread(count($unjudged), 'box', array_sum(array_map(static fn (BMFFBox $box): int => $box->getPayloadLength(), $unjudged)), 'kept: the file does not say what lies in it, its item location table being damaged or stating no lengths, or there being no items at all');
 		}
 		if ($types & PrivacyCategory::UnreadCarrier) {
 			[$opaque, $kinds] = $this->findOpaqueBoxes();

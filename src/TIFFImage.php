@@ -804,6 +804,16 @@ class TIFFImage extends ImageFile
 	}
 
 	/**
+	 * Tells whether the file holds an XMP packet that does not read, one a lazy read left in
+	 * its source for being longer than may be read whole among them.
+	 * @return bool Whether it does.
+	 */
+	public function hasUnreadXMP(): bool
+	{
+		return parent::hasUnreadXMP() || $this->_exif?->getIfd0()->getTag(EXIF::XmpTag)?->canBeRead() === false;
+	}
+
+	/**
 	 * Sets (or removes, when null) the XMP packet in IFD0's tag 700.
 	 * @param ?string $xmp The packet text, or null to drop the tag.
 	 */

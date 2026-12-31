@@ -7,7 +7,7 @@ may change it.
 Up to 0.2, [prado-image](https://github.com/belisoful/prado-image) carried the same features under
 its own naming. From 0.3 it requires this library.
 
-## [Unreleased]
+## [0.3.0] — 2026-12-30
 
 ### Added
 
@@ -21,6 +21,9 @@ its own naming. From 0.3 it requires this library.
   they were null for every file: the size of the primary item, or that of the movie's first
   picture track in use. It is the size as stored, before a rotation or crop the file asks for,
   as a JPEG's is before its Exif orientation.
+- `ImageFile::hasUnreadXMP()` tells a file that holds an XMP packet that does not read from one
+  that holds none. `getXMP()` answers null for both, and setting a new packet loses the old one.
+- `ImageFile::getLimitsResolver()`, for a host that adds a resolver to the one it found.
 - `StreamIO::registerDecorator()` says what the streams of a class wrap, so that a lazily read
   file is not written over its own source through one of them.
 
@@ -36,7 +39,20 @@ its own naming. From 0.3 it requires this library.
 
 - **An exception of a stream's own kind reached the caller as it was.** PSR-7 asks a stream for a
   `\RuntimeException` and holds none to it, and a framework's own went past every `catch` the
-  documentation names. It is now the previous one of a `\RuntimeException`.
+  documentation names. It is now the previous one of a `\RuntimeException`. So is one thrown by a
+  stream wrapper or filter written in PHP behind a stream resource.
+- **A damaged HEIF or AVIF was scrubbed of nothing, and nothing said so.** With one byte of the
+  item location table wrong, the Exif block and the XMP packet read as holding nothing: a scrub
+  of everything answered 0, `getUnreadData()` was empty, and both were still in the file. They
+  are now reported (`items the file does not say the place of`), and the scrub refuses. Media
+  data that nothing in such a file describes is reported as `media data not looked into`, and an
+  item that a scrub's own changes left unreadable is taken out, or the scrub refused.
+  [GHSA-hhgr-xpgv-qh2q](https://github.com/belisoful/php-image/security/advisories/GHSA-hhgr-xpgv-qh2q),
+  low severity, v0.2.0 and v0.2.1; CVE pending.
+- **A PNG could not be scrubbed or reported on without ext-zlib**: it ended in an `\Error` for a
+  constant the extension defines.
+- A HEIF that keeps its XMP packet in the item data box could not be scrubbed where the clean
+  packet was longer. The packet now moves to the media data.
 - A graphics library that is chosen and not loaded is refused with the documented exception
   wherever the default is used.
 

@@ -64,7 +64,7 @@ class LimitsTest extends TestCase
 		$applications = ['first' => new Limits(), 'second' => new Limits()];
 		$current = null;
 		ImageFile::setLimitsResolver(function () use (&$current, $applications): ?Limits {
-			return $applications[$current] ?? null;
+			return $applications[(string) $current] ?? null;
 		});
 		self::assertSame($process, $this->ceilings(), 'outside of any, those of the process apply');
 
@@ -88,11 +88,14 @@ class LimitsTest extends TestCase
 	{
 		$process = ImageFile::getDefaultLimits();
 		self::assertSame($process, ImageFile::getLimits());
+		self::assertNull(ImageFile::getLimitsResolver());
 		// A host may make an application's limits of a copy, the first time it is asked.
 		$own = null;
 		ImageFile::setLimitsResolver(function () use (&$own): Limits {
 			return $own ??= clone ImageFile::getDefaultLimits();
 		});
+		self::assertInstanceOf(\Closure::class, ImageFile::getLimitsResolver());
+		self::assertSame($process, ImageFile::getDefaultLimits());
 		ImageFile::setMaxParts(7);
 		self::assertSame([$own, 7, ImageFile::DefaultMaxParts], [ImageFile::getLimits(), $own->getMaxParts(), $process->getMaxParts()]);
 		self::assertSame($process, ImageFile::getDefaultLimits());

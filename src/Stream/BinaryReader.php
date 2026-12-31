@@ -101,7 +101,7 @@ class BinaryReader
 		}
 		// Silenced: a stream wrapper that does not answer for its size makes PHP warn, and
 		// "no size" is the answer here.
-		$stat = @fstat($this->_source);
+		$stat = StreamIO::ask(fn (): array|false => @fstat($this->_source));
 		return is_array($stat) ? $stat['size'] : null;
 	}
 
@@ -134,7 +134,7 @@ class BinaryReader
 			StreamIO::ask(fn () => $this->_source->seek($offset, $whence));
 			return;
 		}
-		if (@fseek($this->_source, $offset, $whence) !== 0) {
+		if (StreamIO::ask(fn (): int => @fseek($this->_source, $offset, $whence)) !== 0) {
 			throw new \RuntimeException('Unable to seek to stream position ' . $offset);
 		}
 	}

@@ -137,6 +137,73 @@ class ExtensionUseTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $strays);
 	}
 
+	/**
+	 * Finds the functions that ask whether an extension is there, and name one of its
+	 * constants or call one of its functions before they do.
+	 * @param string $code The file's source.
+	 * @param string $guard The method that asks.
+	 * @param string $names The names of the extension's, as a pattern.
+	 * @return array{0: string[], 1: string[]} The functions that ask too late, and those
+	 *   that use the extension and do not ask.
+	 */
+	private function askingTooLate(string $code, string $guard, string $names): array
+	{
+		$late = $never = [];
+		// Each function's own tokens: from its name to the name of the next.  A closure
+		// belongs to the function it is written in.
+		$function = '';
+		$uses = $asked = null;
+		$close = static function () use (&$function, &$uses, &$asked, &$late, &$never): void {
+			if ($uses !== null && $asked === null) {
+				$never[] = $function;
+			} elseif ($uses !== null && $uses < $asked) {
+				$late[] = $function;
+			}
+		};
+		$tokens = array_values(array_filter(token_get_all($code), static fn ($token): bool => !is_array($token) || !in_array($token[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)));
+		foreach ($tokens as $i => $token) {
+			if (!is_array($token) || !in_array($token[0], [T_STRING, T_NAME_FULLY_QUALIFIED], true)) {
+				continue;
+			}
+			if (is_array($tokens[$i - 1]) && $tokens[$i - 1][0] === T_FUNCTION) {
+				$close();
+				[$function, $uses, $asked] = [$token[1], null, null];
+			} elseif ($token[1] === $guard) {
+				$asked ??= $i;
+			} elseif (preg_match($names, ltrim($token[1], '\\')) === 1) {
+				$uses ??= $i;
+			}
+		}
+		$close();
+		return [$late, $never];
+	}
+
+	public function testAnExtensionIsAskedForBeforeAnythingOfItsIsNamed()
+	{
+		// A constant of zlib's stood ahead of the check for zlib.  With the functions of the
+		// extension disabled its constants are still there, so no test saw it; where the
+		// extension is not installed every report and scrub of a PNG was an `Error`.
+		$names = ['hasZlib' => '/^(ZLIB_|(gz|zlib_|inflate_|deflate_)\w+$)/', 'hasIconv' => '/^iconv/i', 'hasDom' => '/^(DOM|XML_)/', 'hasSimpleXml' => '/^simplexml_/'];
+		// The ones that do not ask are called by one that did.
+		$called = [
+			'PNGImage.php hasZlib' => ['findStreamEnd'],
+			'TIFF/TIFFRaster.php hasZlib' => ['measureDeflate'],
+		];
+		$late = $never = [];
+		foreach (['PNGImage.php' => 'hasZlib', 'TIFF/TIFFRaster.php' => 'hasZlib', 'Util/Utf8Converter.php' => 'hasIconv', 'Meta/EXIFTags.php' => 'hasIconv', 'PhotoshopResource.php' => 'hasIconv'] as $path => $guard) {
+			[$tooLate, $not] = $this->askingTooLate((string) file_get_contents(dirname(__DIR__, 2) . '/src/' . $path), $guard, $names[$guard]);
+			$late["$path $guard"] = $tooLate;
+			$never["$path $guard"] = $not;
+		}
+		self::assertSame([], array_filter($late));
+		self::assertSame($called, array_filter($never));
+
+		// Read as they are meant to be: asked in time, too late, and not at all.
+		$code = '<?php class A { function inTime() { if (!$this->hasZlib()) { return; } $a = ZLIB_ENCODING_RAW; }
+			/* ZLIB_BLOCK */ function late() { $a = \ZLIB_BLOCK; $this->hasZlib(); } function no() { return inflate_init(15); } function none() {} }';
+		self::assertSame([['late'], ['no']], $this->askingTooLate($code, 'hasZlib', $names['hasZlib']));
+	}
+
 	public function testTheReadingToldAnExtensionsNamesFromPhpsOwn()
 	{
 		// The test above is only as good as its reading of a file: this is one that calls

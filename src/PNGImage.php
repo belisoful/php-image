@@ -462,6 +462,24 @@ class PNGImage extends ImageFile
 	}
 
 	/**
+	 * Tells whether the file holds an XMP packet that does not read, one in a chunk that
+	 * does not decode among them: where ext-zlib is not loaded, any compressed one.
+	 * @return bool Whether it does.
+	 */
+	public function hasUnreadXMP(): bool
+	{
+		if ($this->getXmpText() !== null) {
+			return parent::hasUnreadXMP();
+		}
+		foreach ($this->_chunks as $chunk) {
+			if (self::keywordOf($chunk) === self::XmpKeyword) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Sets (or removes, when null) the XMP packet, written as the `iTXt` chunk the XMP
 	 * specification asks for, in the place of the chunk the packet was read from or, in a
 	 * file that had none, before the image data.  The chunk is uncompressed, as the
@@ -2753,6 +2771,10 @@ class PNGImage extends ImageFile
 	 */
 	private function measureImageData(): array
 	{
+		// Asked before anything else: without the extension its constants are not there either.
+		if (!$this->hasZlib()) {
+			return [[], null, [], null];
+		}
 		// The image data, then each frame an animation reaches, as the chunks they are
 		// read from and the bytes of each that are not the stream's: a sequence number.
 		$streams = [[]];
@@ -2786,9 +2808,6 @@ class PNGImage extends ImageFile
 				continue;
 			}
 			$key[] = [$place, $type, $chunk->getDeferredRange() ?? $chunk->getData()];
-		}
-		if (!$this->hasZlib()) {
-			return [[], null, [], null];
 		}
 		if (($this->_measured[0] ?? null) === $key) {
 			return $this->_measured[1];

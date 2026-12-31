@@ -61,7 +61,8 @@ class StreamIO
 	 * exception a caller of this library is told to expect.  PSR-7 asks a stream for a
 	 * `\RuntimeException` and holds none to it: one of a framework's own class, or the error
 	 * a decorator that was closed raises, went past every `catch` its documentation names.
-	 * What was thrown is kept as the previous one.
+	 * A stream resource is no different where PHP code stands behind it, as it does behind a
+	 * stream wrapper or a filter written in PHP.  What was thrown is kept as the previous one.
 	 * @template T
 	 * @param \Closure(): T $call The call.
 	 * @throws \RuntimeException When the stream throws.
@@ -160,8 +161,8 @@ class StreamIO
 		$isStream = $source instanceof StreamInterface;
 		for ($empty = 0; $empty < self::MaxEmptyReads; $empty++) {
 			// A failed read of a resource warns as well as answering false, which is no bytes.
-			$piece = (string) ($isStream ? self::ask(static fn (): string => $source->read($length)) : @fread($source, $length));
-			if ($piece !== '' || ($isStream ? self::ask(static fn (): bool => $source->eof()) : feof($source))) {
+			$piece = (string) self::ask(static fn (): string|false => $isStream ? $source->read($length) : @fread($source, $length));
+			if ($piece !== '' || self::ask(static fn (): bool => $isStream ? $source->eof() : feof($source))) {
 				return $piece;
 			}
 			// PHP says nothing of the time for a `php://temp` stream, which waits for none.
@@ -197,7 +198,7 @@ class StreamIO
 			// square of their count.
 			$slice = $total === 0 ? $bytes : substr($bytes, $total, self::WriteSize);
 			// A write that fails says so with a notice as well as with what it returns.
-			$written = $isStream ? self::ask(static fn (): int => $target->write($slice)) : @fwrite($target, $slice);
+			$written = self::ask(static fn (): int|false => $isStream ? $target->write($slice) : @fwrite($target, $slice));
 			if ($written === false || $written < 1) {
 				throw new \RuntimeException(sprintf('The target stream stopped accepting bytes after %s of %s.', $total, $length));
 			}
@@ -309,7 +310,7 @@ class StreamIO
 		if ($stream instanceof StreamInterface) {
 			$stat = self::statOf($stream);
 		} else {
-			$stat = @fstat($stream);
+			$stat = self::ask(static fn (): array|false => @fstat($stream));
 		}
 		// Streams in memory are all number 0.
 		return $stat !== false && $stat['ino'] !== 0 ? 'file ' . $stat['dev'] . ':' . $stat['ino'] : null;
@@ -424,7 +425,7 @@ class StreamIO
 			return;
 		}
 		// Silenced: the answer is the failure, and it is given as the exception.
-		if (self::isResource($source) && stream_get_meta_data($source)['seekable'] && !@rewind($source)) {
+		if (self::isResource($source) && stream_get_meta_data($source)['seekable'] && !self::ask(static fn (): bool => @rewind($source))) {
 			throw new \RuntimeException('Unable to seek to stream position 0');
 		}
 	}
@@ -482,7 +483,7 @@ class StreamIO
 			}
 			self::ask(static fn () => $source->seek($offset));
 		} elseif (self::isResource($source)) {
-			if (@fseek($source, $offset) !== 0) {   // a non-seekable resource (a pipe) also warns; the return value is enough
+			if (self::ask(static fn (): int => @fseek($source, $offset)) !== 0) {   // a non-seekable resource (a pipe) also warns; the return value is enough
 				throw new \RuntimeException(sprintf('The source stream cannot seek to offset %s.', $offset));
 			}
 		} else {

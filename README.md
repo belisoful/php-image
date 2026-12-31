@@ -805,7 +805,12 @@ say where all of it lies: the box goes, and the data is reported as
 `data of boxes not read that is not located`. An item of a HEIF stored in more extents than the
 part ceiling leaves room for is reported as `items whose extents are past the part ceiling`, an
 unread carrier; a scrub of those takes it out of a still whose other items are all located, and
-otherwise refuses with `\RuntimeException` before anything is changed. A HEIF whose JPEG items
+otherwise refuses with `\RuntimeException` before anything is changed. Where the item location
+table is damaged, or states no lengths, an item it gives no place reads as holding nothing: one
+that is no picture is reported as `items the file does not say the place of`, and a scrub of
+unread carriers, which cannot find it either, refuses in the same way. Where nothing in a HEIF
+says what lies in its media data — that table is damaged, or there is no `meta` box — the data
+is kept and reported as `media data not looked into`. A HEIF whose JPEG items
 lie after the last box and share bytes with another picture cannot be scrubbed: the call
 throws, and the file is as it was.
 
@@ -905,6 +910,9 @@ $jpeg->setXMP($xmp);                                       // extended XMP when 
 $png->setXMP($xmp);                                        // PNG iTXt
 $webp->setXMP($xmp);                                       // WebP XMP chunk (adds VP8X)
 ```
+
+`getXMP()` answers null for a packet that does not read as well as for none, and a new one takes
+its place with all it held: `hasUnreadXMP()` tells the two apart.
 
 `getXMP()` hands each caller a copy of the packet of its own: a change to it is in the file
 once it is given to `setXMP()`, and not before. The text is parsed once until it changes, so

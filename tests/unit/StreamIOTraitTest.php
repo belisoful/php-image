@@ -589,8 +589,9 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 				'php://memory',
 				'PHP://temp',
 				'php://filter/write=string.rot13/resource=' . $path,
-				'compress.zlib://' . $path,
 				'data://text/plain,' . $path,
+				// Without zlib the name is a file's, as PHP reads it.
+				...(in_array('compress.zlib', stream_get_wrappers(), true) ? ['compress.zlib://' . $path] : []),
 			];
 			$jpeg = $this->editedJpeg($path);
 			$lazy = JPEGImage::fromStreamLazy(TestIOHelper::dataResource($original));
@@ -707,9 +708,10 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 				'data://image/jpeg;base64,' . base64_encode((string) file_get_contents($path)),
 				'php://filter/resource=' . $path,
 				'PHP://stdin',
-				'compress.zlib://' . $path,
 				'phar://' . $dir . '/archive.phar/picture.jpg',
 				'http://127.0.0.1:9/picture.jpg',
+				// Without zlib the name is a file's, as PHP reads it.
+				...(in_array('compress.zlib', stream_get_wrappers(), true) ? ['compress.zlib://' . $path] : []),
 			];
 			$opened = [];
 			foreach ($wrapped as $name) {
@@ -1000,6 +1002,51 @@ class StreamIOTraitTest extends PHPUnit\Framework\TestCase
 					$seen[$what] = [$e::class, $e->getMessage(), $e === $thrown || $e->getPrevious() === $thrown];
 				}
 			}
+		}
+		self::assertSame($expected, $seen);
+	}
+
+	public function testWhateverStandsBehindAResourceThrowsIsTheDocumentedExceptionAsWell()
+	{
+		// A resource has code of the host's behind it where its wrapper or its filter is
+		// written in PHP, and what that threw went past the documented exception as a
+		// PSR-7 stream's had.
+		$bytes = $this->jpegBytes();
+		$work = [
+			'stream_read' => static fn ($stream) => JPEGImage::fromStream($stream),
+			'stream_eof' => static fn ($stream) => StreamIO::readAll($stream),
+			'stream_seek' => static fn ($stream) => StreamIO::rewind($stream),
+			'stream_seek ' => static fn ($stream) => StreamIO::copyRange($stream, 1, 4, new TestPsr7Stream()),
+			'stream_seek  ' => static fn ($stream) => (new BinaryReader($stream))->seek(1),
+			'stream_stat' => static fn ($stream) => (new BinaryReader($stream))->getSize(),
+			'stream_stat ' => static fn ($stream) => StreamIO::assertNotSource($stream, new TestPsr7Stream()),
+			'stream_write' => static fn ($stream) => JPEGImage::fromString($bytes)->writeTo($stream),
+		];
+		$seen = $expected = [];
+		stream_wrapper_register('test-throwing', TestThrowingWrapper::class);
+		try {
+			foreach ($work as $method => $run) {
+				foreach ([new \LogicException('of its own'), new \Error('of its own'), new \RuntimeException('of its own')] as $thrown) {
+					$what = $method . ' ' . $thrown::class;
+					$expected[$what] = [\RuntimeException::class, ($thrown instanceof \RuntimeException ? '' : 'The stream could not be read or written: ') . 'of its own', true];
+					TestThrowingWrapper::$bytes = $bytes;
+					TestThrowingWrapper::$method = '';
+					$stream = fopen('test-throwing://picture', 'r+b');
+					fread($stream, 1);
+					TestThrowingWrapper::$method = trim($method);
+					TestThrowingWrapper::$thrown = $thrown;
+					try {
+						$run($stream);
+						$seen[$what] = 'nothing';
+					} catch (\Throwable $e) {
+						$seen[$what] = [$e::class, $e->getMessage(), $e === $thrown || $e->getPrevious() === $thrown];
+					}
+					TestThrowingWrapper::$method = '';
+					fclose($stream);
+				}
+			}
+		} finally {
+			stream_wrapper_unregister('test-throwing');
 		}
 		self::assertSame($expected, $seen);
 	}
@@ -1469,5 +1516,68 @@ class TChunkedWriteStream implements StreamInterface
 	public function getMetadata(?string $key = null)
 	{
 		return $key === null ? [] : null;
+	}
+}
+
+/**
+ * A stream wrapper written in PHP, one operation of which throws once it is told to.
+ */
+class TestThrowingWrapper
+{
+	public static string $bytes = '';
+	public static string $method = '';
+	public static ?\Throwable $thrown = null;
+	/** @var ?resource The context PHP gives a wrapper. */
+	public $context;
+	private int $_at = 0;
+
+	private function may(string $method): void
+	{
+		if (self::$method === $method) {
+			throw self::$thrown;
+		}
+	}
+
+	public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool
+	{
+		return true;
+	}
+
+	public function stream_read(int $length): string
+	{
+		$this->may('stream_read');
+		$piece = self::$method === 'stream_eof' ? '' : substr(self::$bytes, $this->_at, $length);
+		$this->_at += strlen($piece);
+		return $piece;
+	}
+
+	public function stream_eof(): bool
+	{
+		$this->may('stream_eof');
+		return $this->_at >= strlen(self::$bytes);
+	}
+
+	public function stream_seek(int $offset, int $whence): bool
+	{
+		$this->may('stream_seek');
+		$this->_at = $offset;
+		return true;
+	}
+
+	public function stream_tell(): int
+	{
+		return $this->_at;
+	}
+
+	public function stream_stat(): array
+	{
+		$this->may('stream_stat');
+		return [];
+	}
+
+	public function stream_write(string $bytes): int
+	{
+		$this->may('stream_write');
+		return strlen($bytes);
 	}
 }

@@ -559,6 +559,16 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	}
 
 	/**
+	 * Returns what tells whose limits apply, for a host that adds its own and asks the one
+	 * it found where it has no answer.
+	 * @return ?\Closure The resolver, or null when none is set.
+	 */
+	public static function getLimitsResolver(): ?\Closure
+	{
+		return self::$_limitsResolver;
+	}
+
+	/**
 	 * Returns the memory budget: the memory the library sizes its four ceilings on
 	 * untrusted input to.  PHP cannot catch running out of memory, so the library refuses,
 	 * with an exception, what would not fit -- and the budget is what says how much that is:
@@ -1499,6 +1509,18 @@ abstract class ImageFile implements PrivacyScrubbableInterface, ConformableInter
 	public function hasXMP(): bool
 	{
 		return $this->readXmp() !== null;
+	}
+
+	/**
+	 * Tells whether the file holds an XMP packet that does not read, which
+	 * {@see getXMP()} answers as it does one that is not there.  {@see setXMP()} puts a new
+	 * packet in its place, and what it held is gone with nothing said, so a caller that
+	 * makes a packet where {@see getXMP()} answers null asks this first.
+	 * @return bool Whether it does.
+	 */
+	public function hasUnreadXMP(): bool
+	{
+		return $this->readXmp() === null && (string) $this->getXmpText() !== '';
 	}
 
 	/**
